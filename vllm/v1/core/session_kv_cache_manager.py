@@ -678,7 +678,7 @@ class SessionKVCacheManager(KVCacheManager):
             prompt_end = self._prompt_end.pop(request_id, None)
             lineage = self._lineage.pop(request_id, None)
             if node_id is not None:
-                self._kind[node_id] = "final"
+                self._kind.setdefault(node_id, "final")
             if (
                 node_id is not None
                 and prompt_end is not None
@@ -691,7 +691,9 @@ class SessionKVCacheManager(KVCacheManager):
                 self._remove(self.nodes[node_id])
                 node_id = prompt_end
             elif (
-                node_id is not None and prompt_end is not None and prompt_end != node_id
+                node_id not in (None, prompt_end)
+                and prompt_end is not None
+                and prompt_end in self.nodes
             ):
                 self._kind[prompt_end] = "prompt_end"
                 self._alternate[node_id] = prompt_end
@@ -735,6 +737,9 @@ class SessionKVCacheManager(KVCacheManager):
         # A preempted request's chunks stay published but unprotected, as
         # with prefix caching; it re-attaches to them like any new request.
         self._resumed.pop(request_id, None)
+        # A preempted request's prompt-end state stays published like its
+        # other chunks, but is no longer a running request's to protect.
+        self._prompt_end.pop(request_id, None)
         self._attached.pop(request_id, None)
         self._lineage.pop(request_id, None)
         self._own.pop(request_id, None)
@@ -804,13 +809,14 @@ class SessionKVCacheManager(KVCacheManager):
 
     def _num_reclaimable_blocks(self, limit: int) -> int:
         """Count blocks repeated eviction can free, stopping at `limit`: every
-        block only idle nodes reference. Running requests reference their own
-        blocks, so only the attach being allocated needs excluding."""
-        attaching = (
-            {b.block_id for group in self._pending[1].blocks for b in group}
-            if self._pending is not None
-            else set()
-        )
+        block only idle nodes reference, outside the nodes eviction keeps."""
+        attaching = {
+            b.block_id
+            for node_id in self._protected()
+            if node_id in self.nodes
+            for group in self.nodes[node_id].blocks
+            for b in group
+        }
         blocks = self.block_pool.blocks
         count = 0
         for block_id, held in self._held.items():
@@ -944,6 +950,12 @@ class SessionKVCacheManager(KVCacheManager):
         self._orphans.clear()
         self._resumed.clear()
         self._own.clear()
+        self._waiting.clear()
+        self._prompt_end.clear()
+        self._alternate.clear()
+        self._attached.clear()
+        self._kind.clear()
+        self._lineage.clear()
         self.epoch += 1
         # Ids of dropped states are never handed out again.
         self._origin = secrets.randbits(63)

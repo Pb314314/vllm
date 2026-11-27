@@ -161,7 +161,9 @@ class SessionResolver:
     ) -> SessionBinding | None:
         """Continue the session the request names from its latest state, when
         the request's tokens extend that state's content; None otherwise."""
-        if request.session_id is None:
+        if request.session_id is None or request.request_id in self.request_session:
+            # A re-resolve (new states, preemption) keeps the request's
+            # session and is matched: its own chunks may now be the longest.
             return None
         session_id = self.aliases.get((namespace, request.session_id))
         if session_id is None:

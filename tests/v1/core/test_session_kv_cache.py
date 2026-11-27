@@ -1091,6 +1091,91 @@ def test_eviction_drops_the_oldest_state_even_if_it_only_shares_blocks():
     assert newer.end == end
 
 
+def _preempt(h: Harness, request: Request) -> None:
+    h.sched.running.remove(request)
+    h.sched._preempt_request(request, timestamp=0.0)
+    check_invariants(h)
+
+
+def _reply_dropping_turns(h: Harness, extra: list[int], max_tokens: int) -> Request:
+    first = h.add(list(range(40)), session_id="s")
+    h.run(first)
+    mid = h.add(list(first.prompt_token_ids) + list(range(60, 80)), session_id="s")
+    h.run(mid)
+    return h.add(
+        list(mid.prompt_token_ids) + extra, max_tokens=max_tokens, session_id="s"
+    )
+
+
+def test_preempted_hybrid_request_resumes_its_own_prompt_end():
+    """A preempted request's prompt-end state is no longer protected, and the
+    request, re-resolved, resumes from it instead of its session's cursor."""
+    h = Harness(hybrid=True)
+    third = _reply_dropping_turns(h, list(range(300, 500)), max_tokens=50)
+    for _ in range(4):
+        h.step()
+    state = h.store._prompt_end[third.request_id]
+    _preempt(h, third)
+    assert state not in h.store._protected()
+    del h.cached[third.request_id]
+    h.step()
+    assert h.cached[third.request_id] == h.store.nodes[state].end
+    h.run(third, max_steps=300)
+
+
+def test_preempted_hybrid_request_finishes_in_a_tight_pool():
+    h = Harness(hybrid=True, num_blocks=40)
+    third = _reply_dropping_turns(h, list(range(300, 620)), max_tokens=60)
+    for _ in range(4):
+        h.step()
+    _preempt(h, third)
+    h.run(third, max_steps=200)
+
+
+def test_reclaimable_count_leaves_out_states_eviction_keeps():
+    """A running hybrid request's prompt-end state holds its own copied state
+    block; eviction keeps it, so the pre-check must not count it, or eviction
+    empties the store and still fails."""
+    h = Harness(hybrid=True, num_blocks=60)
+    idle = h.add(list(range(1000, 1100)))
+    h.run(idle)
+    running = h.add(list(range(40)), max_tokens=40)
+    for _ in range(3):
+        h.step()
+    state = h.store._prompt_end[running.request_id]
+    kept = {
+        b.block_id
+        for group in h.store.nodes[state].blocks
+        for b in group
+        if not b.is_null and b.ref_cnt == 1
+    }
+    assert kept
+    store = h.store
+    # What the pre-check says eviction can free, eviction must free.
+    promised = store._num_reclaimable_blocks(10**6)
+    assert store._ensure_free_blocks(store.block_pool.get_num_free_blocks() + promised)
+    assert state in store.nodes
+    h.run(running)
+
+
+def test_preempted_fork_keeps_its_session():
+    """A request re-resolved after preemption keeps its session, so no session
+    is left active with no writer to finish it."""
+    h = Harness()
+    prompt = list(range(100, 140))
+    r0 = h.add(prompt, max_tokens=30, session_id="s")
+    h.step()
+    r1 = h.add(prompt, max_tokens=30, session_id="s")
+    h.step()
+    r2 = h.add(prompt, max_tokens=2, session_id="s")
+    h.run(r2)
+    _preempt(h, r1)
+    h.run(r0, r1)
+    assert all(
+        session.state == SessionState.IDLE for session in h.resolver.sessions.values()
+    )
+
+
 def _release(h: Harness, *client_ids: str) -> int:
     freed = h.store.release(h.resolver.release(list(client_ids)))
     check_invariants(h)
