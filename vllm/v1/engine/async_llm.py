@@ -1213,13 +1213,16 @@ class AsyncLLM(EngineClient):
             reset_running_requests, reset_connector
         )
 
-    async def release_sessions(self, session_ids: list[str]) -> int:
-        """Free the session KV states of client sessions that have ended.
+    async def release_sessions(
+        self, session_ids: list[str], cache_salt: str | None = None
+    ) -> int:
+        """Free the session KV states of client sessions that have ended,
+        among requests sent with `cache_salt`.
 
         Returns the number of KV blocks freed now; blocks other states share,
         or that a running request still writes, go once nothing uses them.
         """
-        return await self.engine_core.release_sessions_async(session_ids)
+        return await self.engine_core.release_sessions_async(session_ids, cache_salt)
 
     async def reset_encoder_cache(self) -> None:
         await self.engine_core.reset_encoder_cache_async()

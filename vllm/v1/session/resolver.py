@@ -115,10 +115,10 @@ class SessionResolver:
         self.sessions: dict[int, Session] = {}
         self.cursor_owner: dict[NodeId, int] = {}
         self.aliases: dict[tuple[Hashable, str], int] = {}
-        # States published for each client session id, so a caller can
-        # release a session it knows has ended.
-        self.client_nodes: dict[str, set[NodeId]] = {}
-        self.node_client: dict[NodeId, str] = {}
+        # States published for each client session id, per namespace, so a
+        # caller can release a session it knows has ended.
+        self.client_nodes: dict[tuple[Hashable, str], set[NodeId]] = {}
+        self.node_client: dict[NodeId, tuple[Hashable, str]] = {}
         self.request_session: dict[str, int] = {}
         self._packed: dict[str, bytes] = {}
         self._next_session_id = 1
@@ -127,6 +127,7 @@ class SessionResolver:
         self.resume_anywhere = False
         self.num_resolves = 0
         self.num_continued = 0
+        self.num_direct = 0
         self.resolve_seconds = 0.0
 
     @staticmethod
@@ -140,6 +141,11 @@ class SessionResolver:
         namespace = self.namespace(request)
         tokens = self._packed_tokens(request)
         limit = request.get_max_cache_hit_length()
+        binding = self._direct(request, namespace, tokens, limit)
+        if binding is not None:
+            self.resolve_seconds += time.perf_counter() - start_time
+            self.num_resolves += 1
+            return binding
         path, matched = self._match(namespace, tokens, limit)
         candidates = self._candidates(path, matched)
 
@@ -149,6 +155,38 @@ class SessionResolver:
         self.resolve_seconds += time.perf_counter() - start_time
         self.num_resolves += 1
         return SessionBinding(self.epoch, session_id, candidates, self.seq, matched)
+
+    def _direct(
+        self, request: Request, namespace: Hashable, tokens: bytes, limit: int
+    ) -> SessionBinding | None:
+        """Continue the session the request names from its latest state, when
+        the request's tokens extend that state's content; None otherwise."""
+        if request.session_id is None:
+            return None
+        session_id = self.aliases.get((namespace, request.session_id))
+        if session_id is None:
+            return None
+        session = self.sessions[session_id]
+        if session.cursor is None or session.writer not in (None, request.request_id):
+            # Another request is writing it: this one forks.
+            return None
+        node = self.nodes[session.cursor]
+        end = min(node.end, limit)
+        if len(tokens) < node.end * _ITEMSIZE or tokens[
+            : node.end * _ITEMSIZE
+        ] != self._node_path(node):
+            return None
+        length = self._resume_length(node, end)
+        if not length:
+            return None
+        if self.request_session.get(request.request_id) != session_id:
+            self.num_continued += 1
+        session.state = SessionState.ACTIVE
+        session.writer = request.request_id
+        self.request_session[request.request_id] = session_id
+        self.num_direct += 1
+        candidates = (Candidate(session.cursor, length),)
+        return SessionBinding(self.epoch, session_id, candidates, self.seq, length)
 
     def _packed_tokens(self, request: Request) -> bytes:
         """Pack a request's tokens once; re-resolves only pack new tokens."""
@@ -283,8 +321,9 @@ class SessionResolver:
             else None
         )
         if client_id is not None:
-            self.node_client[event.node_id] = client_id
-            self.client_nodes.setdefault(client_id, set()).add(event.node_id)
+            key = (namespace, client_id)
+            self.node_client[event.node_id] = key
+            self.client_nodes.setdefault(key, set()).add(event.node_id)
         self._add_path(event.node_id, event.tokens)
 
     def _extend(self, event: NodeExtended) -> None:
@@ -371,12 +410,12 @@ class SessionResolver:
             vertex.ends[node_id] = None
             return
         del self.nodes[node_id]
-        client_id = self.node_client.pop(node_id, None)
-        if client_id is not None:
-            published = self.client_nodes[client_id]
+        key = self.node_client.pop(node_id, None)
+        if key is not None:
+            published = self.client_nodes[key]
             published.discard(node_id)
             if not published:
-                del self.client_nodes[client_id]
+                del self.client_nodes[key]
         session_id = self.cursor_owner.pop(node_id, None)
         if session_id is not None:
             self._retire_cursor(self.sessions[session_id])
@@ -421,14 +460,17 @@ class SessionResolver:
             if self.aliases.get(key) == session.session_id:
                 del self.aliases[key]
 
-    def release(self, client_ids: list[str]) -> list[NodeId]:
-        """Forget the sessions a caller names as ended and return the states
-        they published, for the store to free."""
+    def release(
+        self, client_ids: list[str], namespace: Hashable = (None, None)
+    ) -> list[NodeId]:
+        """Forget the sessions a caller names as ended, within its namespace
+        (cache salt, LoRA), and return the states they published, for the
+        store to free."""
         released: set[NodeId] = set()
         for client_id in client_ids:
-            released |= self.client_nodes.pop(client_id, set())
+            released |= self.client_nodes.pop((namespace, client_id), set())
             for session in list(self.sessions.values()):
-                if session.client_id != client_id:
+                if session.client_id != client_id or session.namespace != namespace:
                     continue
                 self.aliases.pop((session.namespace, client_id), None)
                 session.client_id = None
@@ -456,6 +498,7 @@ class SessionResolver:
         return {
             "resolves": self.num_resolves,
             "continued_sessions": self.num_continued,
+            "direct_resolves": self.num_direct,
             "resolve_seconds": self.resolve_seconds,
             "nodes": len(self.nodes),
             "sessions": len(self.sessions),

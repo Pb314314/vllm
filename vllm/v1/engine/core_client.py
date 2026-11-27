@@ -325,7 +325,9 @@ class EngineCoreClient(ABC):
     ) -> bool:
         raise NotImplementedError
 
-    async def release_sessions_async(self, session_ids: list[str]) -> int:
+    async def release_sessions_async(
+        self, session_ids: list[str], cache_salt: str | None = None
+    ) -> int:
         raise NotImplementedError
 
     async def reset_encoder_cache_async(self) -> None:
@@ -1428,8 +1430,13 @@ class AsyncMPClient(MPClient):
             )
         )
 
-    async def release_sessions_async(self, session_ids: list[str]) -> int:
-        return sum(await self.call_utility_all_async("release_sessions", session_ids))
+    async def release_sessions_async(
+        self, session_ids: list[str], cache_salt: str | None = None
+    ) -> int:
+        freed = await self.call_utility_all_async(
+            "release_sessions", session_ids, cache_salt
+        )
+        return sum(freed)
 
     async def reset_encoder_cache_async(self) -> None:
         await self.call_utility_async("reset_encoder_cache")

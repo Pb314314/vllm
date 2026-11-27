@@ -108,7 +108,11 @@ class Harness:
         self.states: dict[int, int] = {}
 
     def add(
-        self, tokens: list[int], max_tokens: int = 3, session_id: str | None = None
+        self,
+        tokens: list[int],
+        max_tokens: int = 3,
+        session_id: str | None = None,
+        cache_salt: str | None = None,
     ) -> Request:
         params = SamplingParams(max_tokens=max_tokens, ignore_eos=True)
         params.update_from_generation_config({}, EOS_TOKEN_ID)
@@ -118,6 +122,7 @@ class Harness:
             sampling_params=params,
             pooling_params=None,
             session_id=session_id,
+            cache_salt=cache_salt,
         )
         self._next += 1
         request.session_binding = self.resolver.resolve(request)
@@ -844,6 +849,70 @@ def test_store_events_round_trip_through_msgpack():
     binding = h.resolver.resolve(h.add(list(range(40)) + [1]))
     encoded = msgspec.msgpack.encode(binding)
     assert msgspec.msgpack.decode(encoded, type=SessionBinding) == binding
+
+
+def test_session_id_continues_its_session_directly():
+    """A request naming its session resumes from that session's latest state
+    without matching from the root, reusing exactly what matching would."""
+    h = Harness()
+    first = h.add(list(range(100, 140)), session_id="s")
+    h.run(first)
+    second = h.add(history(first) + list(range(200, 210)), session_id="s")
+    assert h.resolver.num_direct == 1
+    h.step()
+    assert h.cached[second.request_id] == 32
+    assert h.session(second) is h.session(first)
+    h.run(second)
+
+
+def test_session_id_with_rewritten_history_falls_back_to_matching():
+    """A client that rewrites its history (dropped reasoning, edited tool
+    output) no longer extends the session's state: the request is matched
+    like any other and reuses the prefix it still shares."""
+    h = Harness()
+    first = h.add(list(range(100, 164)), session_id="s")
+    h.run(first)
+    rewritten = history(first)[:40] + list(range(900, 930))
+    second = h.add(rewritten, session_id="s")
+    assert h.resolver.num_direct == 0
+    h.step()
+    assert h.cached[second.request_id] == 32
+    h.run(second)
+
+
+def test_session_id_is_scoped_by_cache_salt():
+    """Two tenants using the same session id never continue or release each
+    other's sessions."""
+    h = Harness()
+    tokens = list(range(100, 164))
+    mine = h.add(tokens, session_id="s", cache_salt="a")
+    h.run(mine)
+    theirs = h.add(history(mine) + [1, 2], session_id="s", cache_salt="b")
+    assert h.resolver.num_direct == 0
+    h.step()
+    assert h.cached[theirs.request_id] == 0
+    h.run(theirs)
+    assert h.store.release(h.resolver.release(["s"], ("b", None))) > 0
+    check_invariants(h)
+    again = h.add(history(mine) + [3], session_id="s", cache_salt="a")
+    assert h.resolver.num_direct == 1
+    h.step()
+    assert h.cached[again.request_id] == 64
+    h.run(again)
+
+
+def test_session_id_on_a_busy_session_forks():
+    """A second request naming a session whose request is still running
+    cannot continue it; it is matched and gets a session of its own."""
+    h = Harness()
+    first = h.add(list(range(100, 164)), session_id="s")
+    h.run(first)
+    base = history(first)
+    child = h.add(base + [1, 1], max_tokens=10, session_id="s")
+    sibling = h.add(base + [2, 2], max_tokens=2, session_id="s")
+    assert h.resolver.num_direct == 1
+    assert h.session(sibling) is not h.session(child)
+    h.run(child, sibling)
 
 
 def _release(h: Harness, *client_ids: str) -> int:
