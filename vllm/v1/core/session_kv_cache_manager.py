@@ -618,6 +618,11 @@ class SessionKVCacheManager(KVCacheManager):
                 if committed is not None and request.status in _COMMITTED
                 else None
             )
+            if node_id is not None:
+                # A state is published when its prefill starts but used until
+                # its request stops; count recency from then, as prefix caching
+                # does by freeing a request's blocks to the LRU tail.
+                self.nodes.move_to_end(node_id)
             self._emit(lambda seq: RequestFinished(seq, request_id, node_id))
             resumed, length = self._resumed.get(request_id, (None, 0))
             if (

@@ -936,6 +936,21 @@ def test_eviction_spares_the_state_a_queued_request_resumes_from():
     h.run(queued)
 
 
+def test_recency_counts_from_when_a_request_stops():
+    """A long request publishes its state early but uses it until it stops;
+    LRU must not evict it before states whose requests stopped earlier."""
+    h = Harness()
+    long = h.add(list(range(100, 164)), max_tokens=20)
+    h.step()
+    short = h.add(list(range(500, 564)), max_tokens=2)
+    h.step()
+    long_state = h.store._own[long.request_id].node_id
+    short_state = h.store._own[short.request_id].node_id
+    h.run(short)
+    h.run(long)
+    assert list(h.store.nodes) == [short_state, long_state]
+
+
 def _release(h: Harness, *client_ids: str) -> int:
     freed = h.store.release(h.resolver.release(list(client_ids)))
     check_invariants(h)
