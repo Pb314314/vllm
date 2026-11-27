@@ -623,6 +623,13 @@ class SessionKVCacheManager(KVCacheManager):
                 # its request stops; count recency from then, as prefix caching
                 # does by freeing a request's blocks to the LRU tail.
                 self.nodes.move_to_end(node_id)
+                node = self.nodes[node_id]
+                if node.commit_points is None:
+                    # Attention-only states resume only at aligned positions:
+                    # the partial blocks past the last one are never read.
+                    aligned = node.end - node.end % self.resume_alignment
+                    if 0 < aligned < node.end:
+                        self._cut(node, aligned)
             self._emit(lambda seq: RequestFinished(seq, request_id, node_id))
             resumed, length = self._resumed.get(request_id, (None, 0))
             if (
@@ -772,23 +779,40 @@ class SessionKVCacheManager(KVCacheManager):
         return False
 
     def _trims_whole_nodes(self) -> bool:
-        return self.commit_points_only or len(self.block_sizes) > 1
+        # A hybrid state resumes only at its commit points; anything else can
+        # give up its tail like prefix caching, in every group at once.
+        return self.commit_points_only
 
     def _trim(self, node: _Node, num_blocks: int) -> int:
-        """Free up to `num_blocks` of `node`'s exclusive tail."""
-        blocks = node.blocks[0]
-        keep = len(blocks)
-        while (
-            keep and len(blocks) - keep < num_blocks and blocks[keep - 1].ref_cnt == 1
-        ):
-            keep -= 1
-        freed = len(blocks) - keep
-        if not freed:
+        """Free up to about `num_blocks` of `node`'s exclusive tail, cutting
+        every positional group back to the same resume position."""
+        managers = self.coordinator.single_type_managers
+        groups = [
+            (manager.block_size, blocks)
+            for manager, blocks in zip(managers, node.blocks)
+            if self._positional(manager) and not self._stateful(manager)
+        ]
+        alignment = self.resume_alignment
+        end = node.end
+        freed = 0
+        while freed < num_blocks and end > 0:
+            lower = (end - 1) // alignment * alignment
+            tail = [
+                block
+                for size, blocks in groups
+                for block in blocks[cdiv(lower, size) : cdiv(end, size)]
+                if not block.is_null
+            ]
+            if any(block.ref_cnt != 1 for block in tail):
+                break
+            freed += len(tail)
+            end = lower
+        if end == node.end:
             return 0
-        if not keep:
+        if end == 0:
             self._remove(node)
             return freed
-        self._cut(node, keep * self.block_sizes[0])
+        self._cut(node, end)
         self.num_evicted_blocks += freed
         return freed
 

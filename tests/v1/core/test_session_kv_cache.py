@@ -55,6 +55,7 @@ class Harness:
         window_block: int = BLOCK,
         ring: bool = False,
         compress_ratio: int = 1,
+        second_block: int | None = None,
         **kwargs,
     ):
         def spec(block_size: int, tokens_per_state: int = 1) -> AttentionSpec:
@@ -81,6 +82,10 @@ class Harness:
                     num_speculative_blocks=num_speculative_blocks,
                 ),
             ]
+        if second_block is not None:
+            # A second attention group with another block size (DeepSeek V4.1
+            # has seven, of 8 to 128 tokens).
+            groups = [attention, full_layer(spec(second_block))]
         if ring:
             # A ring buffer: the open group of a compressed cache (DeepSeek V4.1
             # compressor state, GLM-5.3-Flash indexer tail).
@@ -93,7 +98,9 @@ class Harness:
             block_size=BLOCK,
             max_model_len=2048,
             kv_cache_groups=groups,
-            scheduler_block_size=2048 if hybrid else None,
+            scheduler_block_size=(
+                2048 if hybrid else 2 * BLOCK if second_block is not None else None
+            ),
             **kwargs,
         )
         self.store: SessionKVCacheManager = self.sched.kv_cache_manager  # type: ignore[assignment]
@@ -612,20 +619,18 @@ def test_waiting_request_match_does_not_preempt_running_requests():
     assert running.num_preemptions == 0
 
 
-def test_continued_attention_state_frees_its_unread_partial_block():
-    """Attention resumes are block aligned, so a continuation recomputes the
-    earlier state's partial last block; once it finishes, the earlier state
-    is dropped and that block freed without any eviction."""
+def test_continued_attention_state_is_dropped_without_eviction():
+    """A continuation that covers the earlier state replaces it once it
+    finishes, freeing nothing through eviction."""
     h = Harness()
     first = h.add(list(range(40)))
     h.run(first)
     earlier = h.store.nodes[h.session(first).cursor]
-    partial = earlier.blocks[0][-1]
+    assert earlier.end % BLOCK == 0
     second = h.add(history(first) + list(range(300, 340)))
     h.run(second)
     assert earlier.node_id not in h.store.nodes
-    assert partial.ref_cnt == 0
-    assert h.store.num_evicted_blocks == 1
+    assert h.store.num_evicted_blocks == 0
     third = h.add(history(second) + [1])
     h.step()
     assert h.cached[third.request_id] == len(history(second)) // BLOCK * BLOCK
@@ -983,6 +988,38 @@ def test_recency_counts_from_when_a_request_stops():
     h.run(short)
     h.run(long)
     assert list(h.store.nodes) == [short_state, long_state]
+
+
+def test_finished_attention_state_drops_its_partial_block():
+    """Attention-only states resume at block boundaries, so a finished state
+    keeps no block past its last one, as prefix caching caches full blocks
+    only."""
+    h = Harness()
+    first = h.add(list(range(100, 140)))
+    h.run(first)
+    (state,) = h.store.nodes.values()
+    assert state.end == 32
+    second = h.add(history(first) + list(range(200, 210)))
+    h.step()
+    assert h.cached[second.request_id] == 32
+    h.run(second)
+
+
+def test_eviction_trims_every_group_back_to_one_position():
+    """With several attention groups, eviction gives up a state's tail in all
+    of them at once instead of dropping the whole state."""
+    h = Harness(second_block=2 * BLOCK)
+    first = h.add(list(range(100, 228)), max_tokens=1)
+    h.run(first)
+    (state,) = h.store.nodes.values()
+    end = state.end
+    assert h.store._evict(1)
+    assert state.node_id in h.store.nodes
+    assert 0 < state.end < end and state.end % (2 * BLOCK) == 0
+    again = h.add(history(first)[: state.end] + [1, 2])
+    h.step()
+    assert h.cached[again.request_id] == state.end
+    h.run(again)
 
 
 def _release(h: Harness, *client_ids: str) -> int:
