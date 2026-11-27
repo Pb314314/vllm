@@ -1071,6 +1071,26 @@ def test_running_request_keeps_its_prompt_end_state():
     h.run(running)
 
 
+def test_eviction_drops_the_oldest_state_even_if_it_only_shares_blocks():
+    """When a turn drops the previous reply (reasoning templates), the older
+    state shares its whole prefix with the newer one and has no tail left to
+    trim. Eviction must still take it first, as prefix caching evicts by age,
+    instead of trimming younger states that are about to be reused."""
+    h = Harness()
+    first = h.add(list(range(100, 196)), max_tokens=3)
+    h.run(first)
+    second = h.add(list(range(100, 164)) + list(range(300, 360)))
+    h.run(second)
+    older, newer = list(h.store.nodes.values())
+    assert older.end == 96 and newer.end > older.end
+    while older.end > 64:  # its own tail goes first
+        assert h.store._evict(1)
+    end = newer.end
+    assert h.store._evict(1)
+    assert older.node_id not in h.store.nodes
+    assert newer.end == end
+
+
 def _release(h: Harness, *client_ids: str) -> int:
     freed = h.store.release(h.resolver.release(list(client_ids)))
     check_invariants(h)

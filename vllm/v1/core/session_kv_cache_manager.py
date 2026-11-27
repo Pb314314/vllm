@@ -850,21 +850,15 @@ class SessionKVCacheManager(KVCacheManager):
     def _evict_from(
         self, nodes: Iterable[_Node], protected: set[NodeId], num_blocks: int
     ) -> bool:
-        first_idle = None
         for node in nodes:
             if node.node_id in protected:
                 continue
-            if self._trims_whole_nodes():
+            if self._trims_whole_nodes() or not self._trim(node, num_blocks):
+                # The least recently used idle state goes, as prefix caching
+                # evicts by age alone: if it has no exclusive tail left, its
+                # blocks are shared, and dropping it leaves them to the states
+                # sharing them, whose tails become trimmable in turn.
                 self._remove(node)
-                return True
-            if first_idle is None:
-                first_idle = node
-            if self._trim(node, num_blocks):
-                return True
-        if first_idle is not None:
-            # Every idle node only shares blocks; dropping the least recently
-            # used one leaves them to the others.
-            self._remove(first_idle)
             return True
         return False
 
