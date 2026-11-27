@@ -196,7 +196,13 @@ class SessionResolver:
         if num_packed > len(tokens):
             packed, num_packed = b"", 0
         if num_packed < len(tokens):
-            packed += pack_tokens(tokens[num_packed:])
+            buffer = request._all_token_ids
+            if isinstance(buffer, array) and buffer.itemsize == _ITEMSIZE:
+                # A TokenBuffer: copy the new ids as raw bytes, no Python ints.
+                with memoryview(buffer) as view:
+                    packed += view[num_packed:].tobytes()
+            else:
+                packed += pack_tokens(tokens[num_packed:])
             self._packed[request.request_id] = packed
         return packed
 
