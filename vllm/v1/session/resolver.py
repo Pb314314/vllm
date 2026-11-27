@@ -167,6 +167,7 @@ class SessionResolver:
         if session_id is None:
             return None
         session = self.sessions[session_id]
+        assert session.client_id == request.session_id
         if session.cursor is None or session.writer not in (None, request.request_id):
             # Another request is writing it: this one forks.
             return None
@@ -282,6 +283,9 @@ class SessionResolver:
             session = self.sessions[owner]
             if session.state != SessionState.IDLE:
                 continue
+            if client_id is not None and session.client_id not in (None, client_id):
+                # Another client's session: this request forks it.
+                continue
             if chosen is None or owner == preferred:
                 chosen = session
         if chosen is None:
@@ -291,6 +295,7 @@ class SessionResolver:
         else:
             self.num_continued += 1
         if client_id is not None:
+            chosen.client_id = client_id
             self.aliases[namespace, client_id] = chosen.session_id
         chosen.state = SessionState.ACTIVE
         chosen.writer = request.request_id

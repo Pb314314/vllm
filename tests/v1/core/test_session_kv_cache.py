@@ -902,6 +902,40 @@ def test_session_id_is_scoped_by_cache_salt():
     h.run(again)
 
 
+def test_session_id_naming_an_anonymous_session_takes_it_over():
+    """A request with a session id that continues a session without one names
+    it, so ending that session later drops the id with it."""
+    h = Harness()
+    first = h.add(list(range(100, 164)))
+    h.run(first)
+    named = h.add(history(first) + [1, 2], session_id="s")
+    assert h.session(named) is h.session(first)
+    h.run(named)
+    session = h.session(named)
+    assert session is not None and session.client_id == "s"
+    _release(h, "s")
+    again = h.add(history(named) + [3], session_id="s")
+    assert h.resolver.num_direct == 0
+    h.run(again)
+
+
+def test_session_id_never_continues_another_clients_session():
+    """A request whose tokens extend another client's session forks it rather
+    than taking over that client's id."""
+    h = Harness()
+    first = h.add(list(range(100, 164)), session_id="a")
+    h.run(first)
+    other = h.add(history(first) + [1, 2], session_id="b")
+    assert h.session(other) is not h.session(first)
+    h.run(other)
+    # The fork's state covers `first`'s, so it replaced it; "a" still reuses it.
+    again = h.add(history(first) + [5], session_id="a")
+    assert h.session(again) is not h.session(other)
+    h.step()
+    assert h.cached[again.request_id] == 64
+    h.run(again)
+
+
 def test_session_id_on_a_busy_session_forks():
     """A second request naming a session whose request is still running
     cannot continue it; it is matched and gets a session of its own."""
