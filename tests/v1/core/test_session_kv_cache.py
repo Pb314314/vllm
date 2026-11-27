@@ -127,6 +127,7 @@ class Harness:
         self._next += 1
         request.session_binding = self.resolver.resolve(request)
         self.sched.add_request(request)
+        self.store.note_waiting(request)
         return request
 
     def step(self):
@@ -913,6 +914,26 @@ def test_session_id_on_a_busy_session_forks():
     assert h.resolver.num_direct == 1
     assert h.session(sibling) is not h.session(child)
     h.run(child, sibling)
+
+
+def test_eviction_spares_the_state_a_queued_request_resumes_from():
+    """LRU would evict the oldest idle state even when a queued request is
+    about to resume from it; the store takes other states first."""
+    h = Harness()
+    first = h.add(list(range(100, 164)), session_id="a")
+    h.run(first)
+    other = h.add(list(range(500, 564)), session_id="b")
+    h.run(other)
+    queued = h.add(history(first) + [1], session_id="a")
+    assert queued.session_binding is not None
+    state = queued.session_binding.candidates[0].node_id
+    assert next(iter(h.store.nodes)) == state  # least recently used
+    end = h.store.nodes[state].end
+    assert h.store._evict(1)
+    assert h.store.nodes[state].end == end
+    h.step()
+    assert h.cached[queued.request_id] == 64
+    h.run(queued)
 
 
 def _release(h: Harness, *client_ids: str) -> int:

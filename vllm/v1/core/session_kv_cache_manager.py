@@ -21,9 +21,10 @@ Invariants:
 """
 
 import math
+import os
 import secrets
 from collections import Counter, OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from vllm.config import VllmConfig
@@ -214,6 +215,13 @@ class SessionKVCacheManager(KVCacheManager):
         self._next_node_id = 1
         # Least recently used first.
         self.nodes: OrderedDict[NodeId, _Node] = OrderedDict()
+        # Queued requests and the state each is bound to resume from.
+        # Experiment knob (not a supported setting): VLLM_SESSION_PROTECT_WAITING=0
+        # restores plain LRU.
+        self.protect_waiting = (
+            os.environ.get("VLLM_SESSION_PROTECT_WAITING", "1") == "1"
+        )
+        self._waiting: dict[str, NodeId] = {}
         self._listeners: list[Callable[[StoreEvent], None]] = []
         self._rebind: Callable[[Request], SessionBinding] | None = None
         # The attach just handed to the scheduler, protected from eviction
@@ -383,6 +391,7 @@ class SessionKVCacheManager(KVCacheManager):
         pending, self._pending = self._pending, None
         if new_blocks is None:
             return None
+        self._waiting.pop(request.request_id, None)
         num_scheduled_end = request.num_computed_tokens + num_new_tokens
         if pending is not None:
             _, node, length = pending
@@ -590,6 +599,7 @@ class SessionKVCacheManager(KVCacheManager):
 
     def free(self, request: Request) -> None:
         request_id = request.request_id
+        self._waiting.pop(request_id, None)
         if self._pending is not None and self._pending[0] == request_id:
             self._pending = None
         if request.is_finished():
@@ -708,13 +718,38 @@ class SessionKVCacheManager(KVCacheManager):
                     break
         return count
 
+    def note_waiting(self, request: Request) -> None:
+        """A request entered the queue bound to resume from a state: keep that
+        state out of eviction while anything else can go, since the request
+        is about to read it."""
+        binding = request.session_binding
+        if self.protect_waiting and binding is not None and binding.candidates:
+            self._waiting[request.request_id] = binding.candidates[0].node_id
+
     def _evict(self, num_blocks: int) -> bool:
         """Free blocks of the least recently used idle node: its exclusive tail,
         like prefix caching's block LRU, in attention-only models with one KV
-        cache group; the whole node otherwise."""
+        cache group; the whole node otherwise. States queued requests will
+        resume from go last, those queued latest first."""
         protected = self._protected()
+        if self._waiting:
+            if self._evict_from(
+                self.nodes.values(), protected | set(self._waiting.values()), num_blocks
+            ):
+                return True
+            queued = dict.fromkeys(reversed(self._waiting.values()))
+            return self._evict_from(
+                (self.nodes[n] for n in queued if n in self.nodes),
+                protected,
+                num_blocks,
+            )
+        return self._evict_from(self.nodes.values(), protected, num_blocks)
+
+    def _evict_from(
+        self, nodes: Iterable[_Node], protected: set[NodeId], num_blocks: int
+    ) -> bool:
         first_idle = None
-        for node in self.nodes.values():
+        for node in nodes:
             if node.node_id in protected:
                 continue
             if self._trims_whole_nodes():

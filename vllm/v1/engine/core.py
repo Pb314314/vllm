@@ -612,6 +612,9 @@ class EngineCore:
         if self.session_resolver is not None:
             request.session_binding = self.session_resolver.resolve(request)
         self.scheduler.add_request(request)
+        if self.session_resolver is not None:
+            store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
+            store.note_waiting(request)
         if request.abort_immediately:
             # Immediately abort so the connector's request_finished hook runs
             # to free any pre-admission KV-transfer resources.
