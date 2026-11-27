@@ -1022,6 +1022,55 @@ def test_eviction_trims_every_group_back_to_one_position():
     h.run(again)
 
 
+def test_hybrid_turn_that_drops_the_reply_resumes_at_the_prompt_end():
+    """Reasoning templates drop a turn's thinking from the next prompt, so a
+    hybrid final state no longer matches; the prompt-end state does. Once a
+    session shows this, its turns keep only their prompt-end state."""
+    h = Harness(hybrid=True)
+    first = h.add(list(range(40)), max_tokens=3)
+    h.run(first)
+    prompt = list(first.prompt_token_ids)
+    second = h.add(prompt + list(range(300, 310)))
+    h.step()
+    assert h.cached[second.request_id] == len(prompt)
+    h.run(second)
+    ends = {node.end for node in h.store.nodes.values()}
+    assert len(second.prompt_token_ids) in ends
+    assert second.num_computed_tokens not in ends
+    third = h.add(list(second.prompt_token_ids) + [7, 8])
+    h.step()
+    assert h.cached[third.request_id] == len(second.prompt_token_ids)
+    h.run(third)
+
+
+def test_hybrid_turn_that_keeps_the_reply_drops_the_prompt_end_state():
+    """A session whose next turn resumes from the final state no longer needs
+    its prompt-end state, and its later turns save none."""
+    h = Harness(hybrid=True)
+    first = h.add(list(range(40)), max_tokens=3)
+    h.run(first)
+    assert {n.end for n in h.store.nodes.values()} == {40, first.num_computed_tokens}
+    second = h.add(history(first) + list(range(300, 310)))
+    h.step()
+    assert h.cached[second.request_id] == first.num_computed_tokens
+    h.run(second)
+    ends = {node.end for node in h.store.nodes.values()}
+    assert 40 not in ends
+    assert len(second.prompt_token_ids) not in ends
+
+
+def test_running_request_keeps_its_prompt_end_state():
+    """While a hybrid request decodes, the state at its prompt end is the only
+    one a reply-dropping next turn could resume from: eviction keeps it."""
+    h = Harness(hybrid=True)
+    running = h.add(list(range(40)), max_tokens=20)
+    for _ in range(3):
+        h.step()
+    (state,) = h.store._prompt_end.values()
+    assert state in h.store._protected()
+    h.run(running)
+
+
 def _release(h: Harness, *client_ids: str) -> int:
     freed = h.store.release(h.resolver.release(list(client_ids)))
     check_invariants(h)
@@ -1091,7 +1140,7 @@ def test_sliding_window_state_keeps_only_the_window_before_commit_points():
     h = Harness(sliding_window=32)
     first = h.add(list(range(100, 400)), max_tokens=3)
     h.run(first)
-    (node,) = h.store.nodes.values()
+    node = max(h.store.nodes.values(), key=lambda n: n.end)
     window = [b for b in node.blocks[1] if not b.is_null]
     assert len(window) <= 32 // BLOCK + 2
     assert len(node.blocks[0]) == cdiv(node.end, BLOCK)

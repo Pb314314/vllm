@@ -207,6 +207,12 @@ class SessionKVCacheManager(KVCacheManager):
         self.save_at_prefill_end = self.commit_points_only and (
             self.speculative_state or self.commit_alignment > 1
         )
+        # Hybrid models otherwise save the prompt end too, until a session
+        # shows which state its next turns resume from (experiment knob).
+        self.save_prompt_end = (
+            self.commit_points_only
+            and os.environ.get("VLLM_SESSION_SAVE_PROMPT_END", "1") == "1"
+        )
 
         self.epoch = 0
         self.seq = 0
@@ -222,6 +228,20 @@ class SessionKVCacheManager(KVCacheManager):
             os.environ.get("VLLM_SESSION_PROTECT_WAITING", "1") == "1"
         )
         self._waiting: dict[str, NodeId] = {}
+        # A hybrid request's prompt-end state and its final state: the next
+        # turn resumes from one (the final one if it kept the reply, the
+        # prompt-end one if its template dropped reasoning); the other goes.
+        self._prompt_end: dict[str, NodeId] = {}
+        self._alternate: dict[NodeId, NodeId] = {}
+        # The state each running request resumed from when it was scheduled.
+        self._attached: dict[str, NodeId] = {}
+        # Which of a pair each state is, and which kind each running request
+        # resumed from: its session's next turns most likely do the same.
+        self._kind: dict[NodeId, str] = {}
+        self._lineage: dict[str, str] = {}
+        # Engine-wide: which kind turns resumed from lately (one chat template
+        # usually serves every session), for first turns with no lineage.
+        self._resumed_kinds: Counter[str] = Counter()
         self._listeners: list[Callable[[StoreEvent], None]] = []
         self._rebind: Callable[[Request], SessionBinding] | None = None
         # The attach just handed to the scheduler, protected from eviction
@@ -301,6 +321,14 @@ class SessionKVCacheManager(KVCacheManager):
         else:
             if binding.candidates:
                 self.num_stale_bindings += 1
+        if found is not None and found[0].node_id in self._kind:
+            kind = self._kind[found[0].node_id]
+            if request.request_id not in self._lineage:
+                self._resumed_kinds[kind] += 1
+                if self._resumed_kinds.total() > 256:
+                    for key in self._resumed_kinds:
+                        self._resumed_kinds[key] //= 2
+            self._lineage[request.request_id] = kind
         checkpoint = self._checkpoint_position(
             request, min(binding.match_length, limit), found[1] if found else 0
         )
@@ -336,10 +364,20 @@ class SessionKVCacheManager(KVCacheManager):
         prefill_end = self._prefill_save_point(request)
         return prefill_end if prefill_end > resume else 0
 
+    def _wants_prompt_end(self, request: Request) -> bool:
+        lineage = self._lineage.get(request.request_id)
+        if lineage is not None:
+            return lineage == "prompt_end"
+        kinds = self._resumed_kinds
+        # Unknown session: follow what turns did lately, both until known.
+        return kinds["prompt_end"] * 10 >= kinds["final"] or kinds.total() < 32
+
     def _prefill_save_point(self, request: Request) -> int:
         """Where a hybrid request saves its state at the end of its prefill,
         when its final state will not be usable; 0 otherwise."""
-        if not self.save_at_prefill_end:
+        if not self.save_at_prefill_end and not (
+            self.save_prompt_end and self._wants_prompt_end(request)
+        ):
             return 0
         end = request.num_prompt_tokens
         return end - end % self.commit_alignment
@@ -397,6 +435,10 @@ class SessionKVCacheManager(KVCacheManager):
             _, node, length = pending
             num_scheduled_end += length
             self._resumed[request.request_id] = (node, length)
+            self._attached[request.request_id] = node.node_id
+            kind = self._kind.get(node.node_id)
+            if kind is not None:
+                self._lineage[request.request_id] = kind
             self.nodes.move_to_end(node.node_id)
             self.num_attached_requests += 1
             self.num_attached_tokens += length
@@ -413,8 +455,11 @@ class SessionKVCacheManager(KVCacheManager):
             # others, or where its prefill state must be saved; save a copy
             # of its state before this step advances it.
             checkpoint = self._publish(request, boundary)
-            if checkpoint is not None:
+            if checkpoint is not None and (
                 self._seal(request, checkpoint, boundary, copy=True)
+                and boundary == prefill_end
+            ):
+                self._prompt_end[request.request_id] = checkpoint.node_id
             if prefill_end > boundary == request.shared_prefix_boundary:
                 # The scheduler stops each prefill chunk at this boundary;
                 # after the divergence, stop next where the prefill ends.
@@ -630,8 +675,48 @@ class SessionKVCacheManager(KVCacheManager):
                     aligned = node.end - node.end % self.resume_alignment
                     if 0 < aligned < node.end:
                         self._cut(node, aligned)
+            prompt_end = self._prompt_end.pop(request_id, None)
+            lineage = self._lineage.pop(request_id, None)
+            if node_id is not None:
+                self._kind[node_id] = "final"
+            if (
+                node_id is not None
+                and prompt_end is not None
+                and prompt_end != node_id
+                and lineage == "prompt_end"
+                and prompt_end in self.nodes
+            ):
+                # This session's turns drop the reply: keep the prompt end only.
+                self._kind[prompt_end] = "prompt_end"
+                self._remove(self.nodes[node_id])
+                node_id = prompt_end
+            elif (
+                node_id is not None and prompt_end is not None and prompt_end != node_id
+            ):
+                self._kind[prompt_end] = "prompt_end"
+                self._alternate[node_id] = prompt_end
+                self._alternate[prompt_end] = node_id
+                if prompt_end in self.nodes:
+                    # Under pressure the final state goes first: it holds the
+                    # reply's KV, and losing it costs only recomputing the
+                    # reply; the prompt-end state holds little and is the only
+                    # one a turn that drops the reply can resume from.
+                    self.nodes.move_to_end(prompt_end)
             self._emit(lambda seq: RequestFinished(seq, request_id, node_id))
             resumed, length = self._resumed.get(request_id, (None, 0))
+            attached = self._attached.pop(request_id, None)
+            if attached is not None and node_id is not None:
+                other = self._alternate.pop(attached, None)
+                if other is not None:
+                    self._alternate.pop(other, None)
+                    unused = self.nodes.get(other)
+                    if (
+                        unused is not None
+                        and unused not in self._own.values()
+                        and other not in self._waiting.values()
+                        and (self._pending is None or self._pending[1] is not unused)
+                    ):
+                        self._remove(unused)
             if (
                 node_id is not None
                 and resumed is not None
@@ -650,6 +735,8 @@ class SessionKVCacheManager(KVCacheManager):
         # A preempted request's chunks stay published but unprotected, as
         # with prefix caching; it re-attaches to them like any new request.
         self._resumed.pop(request_id, None)
+        self._attached.pop(request_id, None)
+        self._lineage.pop(request_id, None)
         self._own.pop(request_id, None)
         super().free(request)
         if self._orphans:
@@ -708,6 +795,9 @@ class SessionKVCacheManager(KVCacheManager):
         """Nodes eviction must keep: the attach being allocated, whose blocks
         the request does not hold yet, and the nodes running requests write."""
         protected = {node.node_id for node in self._own.values()}
+        # A running request's prompt-end state: its session's next turn may
+        # resume only from there.
+        protected.update(self._prompt_end.values())
         if self._pending is not None:
             protected.add(self._pending[1].node_id)
         return protected
@@ -834,6 +924,10 @@ class SessionKVCacheManager(KVCacheManager):
 
     def _remove(self, node: _Node) -> None:
         del self.nodes[node.node_id]
+        self._kind.pop(node.node_id, None)
+        other = self._alternate.pop(node.node_id, None)
+        if other is not None:
+            self._alternate.pop(other, None)
         self._orphans.discard(node.node_id)
         freed = sum(
             b.ref_cnt == 1 for group in node.blocks for b in group if not b.is_null
