@@ -30,6 +30,7 @@ from vllm.v1.session.protocol import (
     StoreEvent,
     StoreReset,
 )
+from vllm.v1.utils import tensor_data
 
 MAX_CANDIDATES = 4
 _ITEMSIZE = 4
@@ -46,17 +47,27 @@ def _item_key(identifier: str) -> int:
 def pack_request_tokens(request: Request, start: int, end: int) -> bytes:
     """Pack positions `[start, end)` of a request's content. Inside a
     multimodal item, the placeholder token is replaced by a key of the item's
-    content and the offset in it, in the negative range no token id uses, so
-    two prompts match only as far as their tokens and their media agree."""
+    content and the offset in it, and a prompt-embedding row by a key of the
+    row, in the negative range no token id uses, so two prompts match only as
+    far as their tokens, media and embeddings agree."""
     buffer = request._all_token_ids
     if isinstance(buffer, array) and buffer.itemsize == _ITEMSIZE:
         # A TokenBuffer: copy the ids as raw bytes, no Python ints.
         with memoryview(buffer) as view:
-            if not request.mm_features:
+            if not request.mm_features and request.prompt_embeds is None:
                 return view[start:end].tobytes()
             keys = array("i", view[start:end].tobytes())
     else:
         keys = array("i", request.all_token_ids[start:end])
+    embeds = request.prompt_embeds
+    if embeds is not None:
+        is_token = request.prompt_is_token_ids
+        for pos in range(start, min(end, len(embeds))):
+            if is_token is None or not is_token[pos]:
+                digest = hashlib.blake2b(
+                    tensor_data(embeds[pos]), digest_size=4
+                ).digest()
+                keys[pos - start] = -1 - (int.from_bytes(digest) & 0x7FFFFFFE)
     for feature in request.mm_features:
         offset, length = feature.mm_position.offset, feature.mm_position.length
         lo, hi = max(offset, start), min(offset + length, end)
@@ -69,7 +80,14 @@ def pack_request_tokens(request: Request, start: int, end: int) -> bytes:
 
 def cut_to_item_start(request: Request, length: int) -> int:
     """Resume points never fall inside a multimodal item: the item is then
-    recomputed whole, and a key collision can never reuse part of one."""
+    recomputed whole, and a key collision can never reuse part of one. A match
+    ending on a prompt-embedding row gives that row up, so a row is reused only
+    when the row after it matched as well."""
+    embeds = request.prompt_embeds
+    if embeds is not None and 0 < length <= len(embeds):
+        is_token = request.prompt_is_token_ids
+        if is_token is None or not is_token[length - 1]:
+            return length - 1
     for feature in request.mm_features:
         offset = feature.mm_position.offset
         if offset < length < offset + feature.mm_position.length:
@@ -187,7 +205,7 @@ class SessionResolver:
             return binding
         path, matched = self._match(namespace, tokens, limit)
         candidates = self._candidates(path, matched)
-        if request.mm_features:
+        if request.mm_features or request.prompt_embeds is not None:
             matched = cut_to_item_start(request, matched)
             candidates = tuple(
                 Candidate(c.node_id, length)

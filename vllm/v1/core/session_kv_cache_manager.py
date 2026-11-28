@@ -107,8 +107,6 @@ def validate_session_cache_config(vllm_config: VllmConfig) -> None:
 
 
 def validate_session_request(request: Request) -> None:
-    if request.prompt_embeds is not None:
-        raise ValueError("Session KV cache does not support prompt embeddings yet")
     if request.resumable:
         raise ValueError("Session KV cache does not support streaming input yet")
 
