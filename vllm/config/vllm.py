@@ -1629,6 +1629,17 @@ class VllmConfig:
             self.num_hash_lookahead_tokens = self._resolve_num_hash_lookahead_tokens()
             return
 
+        if (
+            self.cache_config.session_cache
+            and self.kv_transfer_config is not None
+            and self.model_config is not None
+            and self.model_config.is_hybrid
+        ):
+            raise ValueError(
+                "--session-cache does not support KV connectors with hybrid "
+                "(recurrent-state) models yet; use it with attention-only models "
+                "or use prefix caching."
+            )
         self._resolve_specialized_decode_switch()
         self._resolve_mm_encoder_only()
 
