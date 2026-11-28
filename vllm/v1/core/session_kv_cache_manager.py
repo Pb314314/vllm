@@ -821,6 +821,7 @@ class SessionKVCacheManager(KVCacheManager):
                     if 0 < aligned < node.end:
                         self._cut(node, aligned)
             prompt_end = self._prompt_end.pop(request_id, None)
+            wants_prompt_end = self._wants_prompt_end(request)
             lineage = self._lineage.pop(request_id, None)
             if node_id is not None:
                 self._kind.setdefault(node_id, "final")
@@ -835,6 +836,14 @@ class SessionKVCacheManager(KVCacheManager):
                 self._kind[prompt_end] = "prompt_end"
                 self._remove(self.nodes[node_id])
                 node_id = prompt_end
+            elif (
+                node_id not in (None, prompt_end)
+                and prompt_end in self.nodes
+                and not wants_prompt_end
+            ):
+                # Turns keep the reply: the prompt-end state was saved only in
+                # case the final one could not be (speculative decoding).
+                self._remove(self.nodes[prompt_end])
             elif (
                 node_id not in (None, prompt_end)
                 and prompt_end is not None

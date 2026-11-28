@@ -1461,3 +1461,20 @@ def test_hybrid_parallel_copies_of_a_prompt_resume_one_token_short():
     h.run(*copies)
     cached = [h.cached[r.request_id] for r in copies]
     assert cached[:2] == [0, 0] and cached[2:] == [len(prompt) - 1] * 4
+
+
+def test_hybrid_spec_session_keeping_replies_drops_its_prompt_end_states():
+    """Under speculative decoding a hybrid request saves a prompt-end state in
+    case its final state cannot be rebuilt; once the session's turns are known
+    to keep the reply and the final state was saved, that copy is dropped so
+    states do not take twice the memory."""
+    h = Harness(hybrid=True, num_speculative_blocks=2)
+    first = h.add(list(range(40)), max_tokens=5)
+    h.run(first)
+    h.step()
+    second = h.add(history(first) + list(range(300, 310)), max_tokens=5)
+    h.run(second)
+    assert h.cached[second.request_id] == first.num_computed_tokens
+    ends = {node.end for node in h.store.nodes.values()}
+    assert second.num_computed_tokens in ends
+    assert len(second.prompt_token_ids) not in ends
