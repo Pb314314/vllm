@@ -26,6 +26,10 @@ class _InputOptions(TypedDict):
     cache_salt: NotRequired[str]
     """Optional cache salt to be used for prefix caching."""
 
+    session_checkpoints: NotRequired[list[int]]
+    """Prompt positions a session KV cache keeps a state at (where a chat's
+    system messages end), set by the chat renderer."""
+
 
 class TokensInput(_InputOptions):
     """Represents token-based input to the engine."""
