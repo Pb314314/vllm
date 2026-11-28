@@ -246,6 +246,7 @@ class SessionKVCacheManager(KVCacheManager):
             os.environ.get("VLLM_SESSION_OCCUPANCY_S", "0")
         )
         self._next_occupancy = 0.0
+        self._debug_counts: dict[str, int] = {}
         self.protect_waiting = (
             os.environ.get("VLLM_SESSION_PROTECT_WAITING", "1") == "1"
         )
@@ -806,13 +807,25 @@ class SessionKVCacheManager(KVCacheManager):
             end = min(request.num_computed_tokens, request.num_tokens)
             if request.status in _PUBLISHED and end > 0:
                 committed = self._publish(request, end)
+                if committed is None:
+                    self._count("final_publish_failed")
                 if committed is not None and self.commit_points_only:
                     if not self.speculative_state:
                         self._seal(request, committed, end, copy=False)
                     elif (accepted := self._final_accepted(request, end)) is not None:
-                        self._seal(
-                            request, committed, end, copy=True, num_accepted=accepted
+                        self._count(
+                            "final_sealed"
+                            if self._seal(
+                                request,
+                                committed,
+                                end,
+                                copy=True,
+                                num_accepted=accepted,
+                            )
+                            else "final_seal_failed"
                         )
+                    else:
+                        self._count("final_not_rebuildable")
                     if end not in (committed.commit_points or ()):
                         committed = None
             node_id = (
@@ -1063,6 +1076,8 @@ class SessionKVCacheManager(KVCacheManager):
         for node in nodes:
             if node.node_id in protected:
                 continue
+            if self._debug_counts is not None:
+                self._count(f"evict_{self._kind.get(node.node_id, 'other')}")
             if self._trims_whole_nodes() or not self._trim(node, num_blocks):
                 # The least recently used idle state goes, as prefix caching
                 # evicts by age alone: if it has no exclusive tail left, its
@@ -1169,6 +1184,9 @@ class SessionKVCacheManager(KVCacheManager):
         self._emit(lambda seq: StoreReset(seq, self.epoch))
         return super().reset_prefix_cache()
 
+    def _count(self, key: str) -> None:
+        self._debug_counts[key] = self._debug_counts.get(key, 0) + 1
+
     def _log_occupancy(self) -> None:
         """Where the block pool goes (debug knob VLLM_SESSION_OCCUPANCY_S):
         blocks only states hold, blocks running requests hold, free blocks."""
@@ -1179,13 +1197,14 @@ class SessionKVCacheManager(KVCacheManager):
         held = {b.block_id for n in self.nodes.values() for g in n.blocks for b in g}
         logger.info(
             "Session KV occupancy: free %d, states only %d, running %d "
-            "(shared with states %d), requests %d, nodes %d",
+            "(shared with states %d), requests %d, nodes %d, %s",
             self.block_pool.get_num_free_blocks(),
             len(held - running),
             len(running),
             len(held & running),
             len(next(iter(self.coordinator.single_type_managers)).req_to_blocks),
             len(self.nodes),
+            self._debug_counts,
         )
 
     def session_stats(self) -> dict[str, int]:
