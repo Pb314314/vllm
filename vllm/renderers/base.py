@@ -965,6 +965,7 @@ class BaseRenderer(ABC, Generic[_T]):
             model_config.multimodal_config
             and model_config.multimodal_config.mm_processor_cache_gb == 0
             and not self.config.cache_config.enable_prefix_caching
+            and not self.config.cache_config.session_cache
         ):
             mm_uuid_items = dict(mm_uuid_items)
             for modality, data_count in mm_data_items.get_all_counts().items():
