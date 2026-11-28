@@ -3,6 +3,7 @@
 
 import asyncio
 import itertools
+import json
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from collections.abc import Sequence as GenericSequence
@@ -75,6 +76,8 @@ from vllm.tokenizers import TokenizerLike
 from vllm.utils.collection_utils import as_list
 from vllm.utils.gc_utils import untracked_list
 from vllm.utils.serial_utils import numpy2base64
+from vllm.v1.core.session_kv_cache_manager import SESSION_CHECKPOINT_HINT
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 
 logger = init_logger(__name__)
 
@@ -158,6 +161,8 @@ class OpenAIServingChat(GenerateBaseServing):
 
         self.online_renderer = online_renderer
         self.response_role = response_role
+        # Leading system messages, rendered, by content (session KV cache).
+        self._system_prompt_tokens: dict[str, list[int]] = {}
         self.chat_template = chat_template
         self.chat_template_content_format: Final = chat_template_content_format
         self.trust_request_chat_template = trust_request_chat_template
@@ -313,6 +318,67 @@ class OpenAIServingChat(GenerateBaseServing):
             self._create_chat_completion(request, raw_request), request, raw_request
         )
 
+    def _system_prompt_hint(
+        self,
+        request: ChatCompletionRequest,
+        prompt_token_ids: list[int] | None,
+        chat_template_kwargs: dict[str, Any],
+    ) -> KvHintsEnvelope | None:
+        """With the session KV cache, mark where the leading system (or
+        developer) messages end, so hybrid models keep a state there the first
+        time a system prompt is seen and later requests resume all of it."""
+        if not prompt_token_ids or not self.model_config.is_hybrid:
+            return None
+        if not self.engine_client.vllm_config.cache_config.session_cache:
+            return None
+        leading = []
+        for message in request.messages:
+            if message.get("role") not in ("system", "developer"):
+                break
+            leading.append(message)
+        if not leading or len(leading) == len(request.messages):
+            return None
+        key = json.dumps(
+            [leading, request.tools, chat_template_kwargs], sort_keys=True, default=str
+        )
+        rendered = self._system_prompt_tokens.get(key)
+        if rendered is None:
+            kwargs = {"tools": request.tools, **chat_template_kwargs}
+            kwargs.update(tokenize=True, add_generation_prompt=False)
+            rendered = []
+            # Some templates insist on a user message: the placeholder one
+            # diverges from the real prompt right after the shared header.
+            for messages in (leading, [*leading, {"role": "user", "content": ""}]):
+                try:
+                    out = self.renderer.tokenizer.apply_chat_template(
+                        messages, **kwargs
+                    )
+                except Exception:
+                    logger.debug("system prompt hint: rendering failed", exc_info=True)
+                    continue
+                rendered = out if isinstance(out, list) else list(out["input_ids"])
+                break
+            if len(self._system_prompt_tokens) >= 256:
+                self._system_prompt_tokens.pop(next(iter(self._system_prompt_tokens)))
+            self._system_prompt_tokens[key] = rendered
+        end = 0
+        for a, b in zip(rendered, prompt_token_ids):
+            if a != b:
+                break
+            end += 1
+        logger.debug("system prompt hint: %d of %d tokens", end, len(prompt_token_ids))
+        if not 0 < end < len(prompt_token_ids):
+            return None
+        return KvHintsEnvelope(
+            "1",
+            request.request_id or "",
+            [
+                KvHintAction(
+                    "system", SESSION_CHECKPOINT_HINT, "1", {"positions": [end]}
+                )
+            ],
+        )
+
     async def _create_chat_completion(
         self,
         request: ChatCompletionRequest,
@@ -417,6 +483,9 @@ class OpenAIServingChat(GenerateBaseServing):
                     priority=self._get_priority(request, raw_request),
                     data_parallel_rank=data_parallel_rank,
                     session_id=session_id,
+                    kv_hints=self._system_prompt_hint(
+                        request, prompt_token_ids, chat_template_kwargs
+                    ),
                     **self._engine_reasoning_kwargs(
                         request, parser, chat_template_kwargs, prompt_token_ids
                     ),

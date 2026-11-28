@@ -1552,3 +1552,34 @@ def test_hybrid_second_request_resumes_a_shared_prefix_at_a_block_boundary():
     h.step()
     assert h.cached[third.request_id] == len(system)
     h.run(third)
+
+
+def test_hybrid_hinted_system_prompt_end_resumes_from_the_second_request():
+    """A chat frontend marks where the system message ends; the first request
+    keeps a state there, so the second request resumes the whole system
+    prompt instead of a block-aligned part of it."""
+    from vllm.v1.core.session_kv_cache_manager import SESSION_CHECKPOINT_HINT
+    from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+
+    def add(tokens):
+        params = SamplingParams(max_tokens=2, ignore_eos=True)
+        params.update_from_generation_config({}, EOS_TOKEN_ID)
+        hints = KvHintsEnvelope(
+            "1",
+            f"m{h._next}",
+            [KvHintAction("sys", SESSION_CHECKPOINT_HINT, "1", {"positions": [100]})],
+        )
+        request = Request(f"h{h._next}", tokens, params, None, kv_hints=hints)
+        h._next += 1
+        request.session_binding = h.resolver.resolve(request)
+        h.sched.add_request(request)
+        return request
+
+    h = Harness(hybrid=True)
+    system = list(range(1000, 1100))
+    first = add(system + list(range(3000, 3060)))
+    h.run(first)
+    second = add(system + list(range(4000, 4060)))
+    h.step()
+    assert h.cached[second.request_id] == len(system)
+    h.run(second)

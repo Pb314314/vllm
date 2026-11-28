@@ -229,6 +229,8 @@ class Request:
         # Session KV cache, hybrid models: when nonzero, the prefill also
         # saves its recurrent state at multiples of this many tokens.
         self.checkpoint_block = 0
+        # ... and at these prompt positions (session cache KV hints).
+        self.checkpoint_positions: tuple[int, ...] = ()
         # DeepSeek-V4.1 only: SWA bounded replay. The request holds no
         # sliding-window KV below this position; 0 when nothing replays.
         self.replay_start = 0

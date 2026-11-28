@@ -64,6 +64,27 @@ _MAX_CHECKPOINT_GAP = 256
 
 logger = init_logger(__name__)
 
+# KV hint action carrying prompt positions to keep a state at (the end of a
+# chat's system message), set by the chat frontend.
+SESSION_CHECKPOINT_HINT = "session_checkpoint"
+
+
+def hinted_positions(request: Request) -> tuple[int, ...]:
+    hints = request.kv_hints
+    if hints is None:
+        return ()
+    return tuple(
+        sorted(
+            {
+                int(p)
+                for action in hints.actions
+                if action.action_type == SESSION_CHECKPOINT_HINT
+                for p in action.payload.get("positions", ())
+            }
+        )
+    )
+
+
 # Longest prompt tail (generation prompt) a prompt-end state skips.
 _MAX_PROMPT_TAIL = 64
 
@@ -392,6 +413,15 @@ class SessionKVCacheManager(KVCacheManager):
         checkpoint = self._checkpoint_position(
             request, min(binding.match_length, limit), found[1] if found else 0
         )
+        if self.commit_points_only:
+            # Positions the client marks as shared (a system message's end):
+            # keep a state there unless one already holds it.
+            resume = found[1] if found is not None else 0
+            request.checkpoint_positions = tuple(
+                p
+                for p in hinted_positions(request)
+                if resume < p < request.num_prompt_tokens
+            )
         if found is None:
             request.checkpoint_block = self.checkpoint_block
             return self.empty_kv_cache_blocks, 0, checkpoint
@@ -566,6 +596,7 @@ class SessionKVCacheManager(KVCacheManager):
                     and boundary % request.checkpoint_block == 0
                     and boundary < request.num_prompt_tokens
                 )
+                or boundary in request.checkpoint_positions
             )
             and not self._resumable_at(request, boundary)
         ):

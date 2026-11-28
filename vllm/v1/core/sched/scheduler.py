@@ -712,6 +712,10 @@ class Scheduler(SchedulerInterface):
         boundary = request.shared_prefix_boundary
         if start < boundary < end:
             end = boundary
+        for position in request.checkpoint_positions:
+            if start < position < end:
+                end = position
+                break
         if block := request.checkpoint_block:
             # Save states at block-aligned chunk ends and at the last block
             # boundary inside the prompt.
