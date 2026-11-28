@@ -255,6 +255,10 @@ def check_invariants(h: Harness) -> None:
     # Endpoints of state rebuilds queued for the next step.
     for _, slots, _, dst in store._state_copies:
         expected.update(b.block_id for b in [*slots, dst])
+    # Endpoints of block copies queued for the next step.
+    for manager in store.coordinator.single_type_managers:
+        for source, dst in manager._pending_cow_copies:
+            expected.update(b.block_id for b in (source, dst))
     for block in store.block_pool.blocks:
         if not block.is_null:
             assert block.ref_cnt == expected[block.block_id], block.block_id
@@ -399,7 +403,8 @@ def test_intermediate_hybrid_state_is_evicted_without_its_descendant():
     later = h.store.nodes[h.session(second).cursor]
     assert later.end > earlier.end
     (state,) = earlier.blocks[1]
-    h.store._remove(earlier)
+    # The next turn continued from it, so it is already gone.
+    assert earlier.node_id not in h.store.nodes
     assert state.ref_cnt == 0
     third = h.add(history(second) + [7, 8])
     h.step()
@@ -1478,3 +1483,36 @@ def test_hybrid_spec_session_keeping_replies_drops_its_prompt_end_states():
     ends = {node.end for node in h.store.nodes.values()}
     assert second.num_computed_tokens in ends
     assert len(second.prompt_token_ids) not in ends
+
+
+def test_hybrid_spec_session_supersedes_its_previous_states():
+    """A speculative hybrid request saves a prompt-end copy while it runs; at
+    finish the state it attached to (the previous turn's) still goes, so a
+    session keeps its latest states only instead of one per turn."""
+    h = Harness(hybrid=True, num_speculative_blocks=2)
+    request = h.add(list(range(40)), max_tokens=5)
+    h.run(request)
+    finals = [request.num_computed_tokens]
+    for turn in range(3):
+        h.step()
+        request = h.add(
+            history(request) + list(range(300 + 20 * turn, 310 + 20 * turn))
+        )
+        h.run(request)
+        assert h.cached[request.request_id] == finals[-1]
+        finals.append(request.num_computed_tokens)
+    ends = {node.end for node in h.store.nodes.values()}
+    assert not ends & set(finals[:-1])
+
+
+def test_hybrid_spec_with_ring_resumes_where_it_stopped():
+    """A model with a ring buffer (GLM-5.3-Flash's indexer tail) also keeps
+    its final state under speculative decoding: the ring is copied whole."""
+    h = Harness(hybrid=True, ring=True, num_speculative_blocks=2)
+    first = h.add(list(range(40)), max_tokens=5)
+    h.run(first)
+    h.step()
+    second = h.add(history(first) + list(range(300, 310)))
+    h.step()
+    assert h.cached[second.request_id] == first.num_computed_tokens
+    h.run(second)

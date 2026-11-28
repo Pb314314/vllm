@@ -214,10 +214,9 @@ class SessionKVCacheManager(KVCacheManager):
         # speculative block or off the commit alignment, so it also saves a
         # state where its prefill ends (rounded down to the alignment).
         # A speculative request's final state is rebuilt from its speculative
-        # blocks (`_final_accepted`); rings and dim-first conv states are not.
+        # blocks (`_final_accepted`); dim-first conv states are not.
         self.final_speculative_state = (
             self.speculative_state
-            and not self._ring_groups
             and not is_conv_state_dim_first()
             and os.environ.get("VLLM_SESSION_SPEC_FINAL_STATE", "1") == "1"
         )
@@ -278,6 +277,9 @@ class SessionKVCacheManager(KVCacheManager):
         # blocks itself. Like prefix caching, a waiting request's match never
         # keeps running requests from growing.
         self._pending: tuple[str, _Node, int] | None = None
+        # The node and position each running request attached to when it was
+        # scheduled.
+        self._attach_point: dict[str, tuple[_Node, int]] = {}
         # The node and position each running request resumed at.
         self._resumed: dict[str, tuple[_Node, int]] = {}
         # The node each running request publishes and extends as it computes.
@@ -509,6 +511,7 @@ class SessionKVCacheManager(KVCacheManager):
             _, node, length = pending
             num_scheduled_end += length
             self._resumed[request.request_id] = (node, length)
+            self._attach_point[request.request_id] = (node, length)
             self._attached[request.request_id] = node.node_id
             kind = self._kind.get(node.node_id)
             if kind is not None:
@@ -619,13 +622,21 @@ class SessionKVCacheManager(KVCacheManager):
 
     def _covers(self, node: _Node, length: int) -> bool:
         """Whether a request that resumed `node` at `length` now holds every
-        position the node can be resumed at: true for an attention-only node
-        resumed at its last block boundary that no request still writes."""
+        position the node can be resumed at: an attention-only node resumed at
+        its last block boundary, or a hybrid one at its last commit point (a
+        hybrid request normally extends the node it resumed in place, but not
+        once it saved a copy on the way), that no request still writes or is
+        about to read. A hybrid node must be a turn's own final or prompt-end
+        state: a checkpoint where requests diverge serves every request that
+        shares the prefix."""
         return (
-            node.commit_points is None
-            and node.node_id in self.nodes
+            node.node_id in self.nodes
+            and (node.commit_points is None or node.node_id in self._kind)
             and length == node.resume_length(node.end, self.resume_alignment)
             and node not in self._own.values()
+            and node.node_id not in self._waiting.values()
+            and node.node_id not in self._prompt_end.values()
+            and (self._pending is None or self._pending[1] is not node)
         )
 
     def _seal(
@@ -684,6 +695,14 @@ class SessionKVCacheManager(KVCacheManager):
                 states = []
                 for g in recurrent:
                     manager = managers[g]
+                    if self._is_ring(manager):
+                        # Its capacity exceeds the compression ratio by the
+                        # speculative lookahead: drafts never overwrite the
+                        # open group's committed keys.
+                        states.append(
+                            [manager.copy_block(manager.req_to_blocks[request_id][0])]
+                        )
+                        continue
                     slots = manager.req_to_blocks[request_id][
                         : 1 + manager.num_speculative_blocks
                     ]
@@ -884,7 +903,9 @@ class SessionKVCacheManager(KVCacheManager):
                     # one a turn that drops the reply can resume from.
                     self.nodes.move_to_end(prompt_end)
             self._emit(lambda seq: RequestFinished(seq, request_id, node_id))
-            resumed, length = self._resumed.get(request_id, (None, 0))
+            # The state the request attached to: a prompt-end or divergence
+            # copy saved meanwhile replaces it in `_resumed`.
+            resumed, length = self._attach_point.get(request_id, (None, 0))
             attached = self._attached.pop(request_id, None)
             if attached is not None and node_id is not None:
                 other = self._alternate.pop(attached, None)
@@ -923,6 +944,7 @@ class SessionKVCacheManager(KVCacheManager):
         self._lineage.pop(request_id, None)
         self._own.pop(request_id, None)
         self._stops.pop(request_id, None)
+        self._attach_point.pop(request_id, None)
         super().free(request)
         if self._orphans:
             self._free_orphans()
@@ -1170,6 +1192,7 @@ class SessionKVCacheManager(KVCacheManager):
         self._copy_sources.clear()
         self._orphans.clear()
         self._resumed.clear()
+        self._attach_point.clear()
         self._own.clear()
         self._waiting.clear()
         self._prompt_end.clear()
