@@ -92,7 +92,6 @@ _MAX_PROMPT_TAIL = 64
 def validate_session_cache_config(vllm_config: VllmConfig) -> None:
     unsupported = {
         "KV connectors": vllm_config.kv_transfer_config is not None,
-        "EC connectors": vllm_config.ec_transfer_config is not None,
         "KV cache events": (
             vllm_config.kv_events_config is not None
             and vllm_config.kv_events_config.enable_kv_cache_events
