@@ -1199,6 +1199,14 @@ class Scheduler(SchedulerInterface):
                         request.shared_prefix_boundary,
                         hit_diverged,
                     ) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
+                    if (
+                        self.stop_at_shared_prefix_boundary
+                        and self.kv_cache_manager.defer_to_shared_state(  # type: ignore[attr-defined]
+                            request, num_new_local_computed_tokens
+                        )
+                    ):
+                        skip_request(request_queue)
+                        continue
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:

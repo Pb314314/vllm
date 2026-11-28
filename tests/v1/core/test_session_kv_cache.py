@@ -1448,7 +1448,7 @@ def test_hybrid_cohort_resumes_a_checkpoint_before_its_copy_runs():
         for i in range(6)
     ]
     h.run(*requests)
-    assert [h.cached[r.request_id] for r in requests] == [0] * 4 + [1200] * 2
+    assert [h.cached[r.request_id] for r in requests] == [0, 0] + [1200] * 4
 
 
 def test_hybrid_resent_prompt_resumes_one_token_short():

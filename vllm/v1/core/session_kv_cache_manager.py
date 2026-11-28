@@ -947,6 +947,25 @@ class SessionKVCacheManager(KVCacheManager):
                     break
         return count
 
+    def defer_to_shared_state(self, request: Request, num_computed: int) -> bool:
+        """Whether a hybrid request should wait a step instead of computing a
+        prefix it shares with a request that stops and saves its state there
+        in this step, as requests arriving together with one system prompt
+        do; it then resumes from that state."""
+        binding = request.session_binding
+        if not self.commit_points_only or binding is None:
+            return False
+        shared = binding.match_length
+        if shared - num_computed < self.min_checkpoint_gap:
+            return False
+        saving = {node.node_id: rid for rid, node in self._own.items()}
+        for node_id, overshoot in binding.overshoot:
+            rid = saving.get(node_id)
+            if not overshoot and rid is not None and rid in self._scheduled_from:
+                # Its chunk this step ends where this request diverges.
+                return True
+        return False
+
     def note_waiting(self, request: Request) -> None:
         """A request entered the queue bound to resume from a state: keep that
         state out of eviction while anything else can go, since the request
@@ -956,6 +975,8 @@ class SessionKVCacheManager(KVCacheManager):
             self._waiting[request.request_id] = binding.candidates[0].node_id
         if self.save_prompt_end and binding is not None:
             for node_id, overshoot in binding.overshoot:
+                if not overshoot:
+                    continue
                 # Prompt-end states end a little short of their prompt's end.
                 tail = overshoot + self._prompt_offset.get(node_id, 0)
                 if tail <= _MAX_PROMPT_TAIL and self._kind.get(node_id) == "prompt_end":

@@ -41,7 +41,8 @@ class SessionBinding:
     seq: int
     # Longest prefix this request shares with any state, resumable or not.
     match_length: int = 0
-    # States the match stopped inside of, with how many tokens they go on.
+    # States the match stopped inside of or at the end of, with how many
+    # tokens they go on.
     overshoot: tuple[tuple[NodeId, int], ...] = ()
 
 

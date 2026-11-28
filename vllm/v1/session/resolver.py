@@ -194,7 +194,7 @@ class SessionResolver:
             tuple(
                 (node_id, self.nodes[node_id].end - matched)
                 for node_id in path[-1].ends
-                if self.nodes[node_id].end > matched
+                if self.nodes[node_id].end >= matched
             )
             if path
             else ()
