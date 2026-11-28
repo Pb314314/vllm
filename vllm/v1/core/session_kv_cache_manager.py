@@ -96,7 +96,6 @@ def validate_session_cache_config(vllm_config: VllmConfig) -> None:
             vllm_config.kv_events_config is not None
             and vllm_config.kv_events_config.enable_kv_cache_events
         ),
-        "LoRA": vllm_config.lora_config is not None,
         "encoder-decoder models": vllm_config.model_config.is_encoder_decoder,
         "pipeline parallelism": (
             vllm_config.parallel_config.pipeline_parallel_size > 1
