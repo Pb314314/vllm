@@ -23,11 +23,13 @@ Invariants:
 import math
 import os
 import secrets
+import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable
 from typing import Any
 
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -59,6 +61,8 @@ _PUBLISHED = (*_COMMITTED, RequestStatus.FINISHED_ABORTED)
 # it is saved, for models whose attention block is larger than this.
 _MAX_CHECKPOINT_GAP = 256
 
+
+logger = init_logger(__name__)
 
 # Longest prompt tail (generation prompt) a prompt-end state skips.
 _MAX_PROMPT_TAIL = 64
@@ -237,6 +241,11 @@ class SessionKVCacheManager(KVCacheManager):
         # Queued requests and the state each is bound to resume from.
         # Experiment knob (not a supported setting): VLLM_SESSION_PROTECT_WAITING=0
         # restores plain LRU.
+        # Debug knob: log block pool occupancy every this many seconds.
+        self._occupancy_interval = float(
+            os.environ.get("VLLM_SESSION_OCCUPANCY_S", "0")
+        )
+        self._next_occupancy = 0.0
         self.protect_waiting = (
             os.environ.get("VLLM_SESSION_PROTECT_WAITING", "1") == "1"
         )
@@ -374,6 +383,9 @@ class SessionKVCacheManager(KVCacheManager):
         self,
     ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:
         # Called once at the end of every scheduling step.
+        if self._occupancy_interval and time.monotonic() >= self._next_occupancy:
+            self._next_occupancy = time.monotonic() + self._occupancy_interval
+            self._log_occupancy()
         self._unsettled.clear()
         self._copy_sources.clear()
         self._scheduled_from.clear()
@@ -1156,6 +1168,25 @@ class SessionKVCacheManager(KVCacheManager):
         self._next_node_id = 1
         self._emit(lambda seq: StoreReset(seq, self.epoch))
         return super().reset_prefix_cache()
+
+    def _log_occupancy(self) -> None:
+        """Where the block pool goes (debug knob VLLM_SESSION_OCCUPANCY_S):
+        blocks only states hold, blocks running requests hold, free blocks."""
+        running: set[int] = set()
+        for manager in self.coordinator.single_type_managers:
+            for blocks in manager.req_to_blocks.values():
+                running.update(b.block_id for b in blocks if not b.is_null)
+        held = {b.block_id for n in self.nodes.values() for g in n.blocks for b in g}
+        logger.info(
+            "Session KV occupancy: free %d, states only %d, running %d "
+            "(shared with states %d), requests %d, nodes %d",
+            self.block_pool.get_num_free_blocks(),
+            len(held - running),
+            len(running),
+            len(held & running),
+            len(next(iter(self.coordinator.single_type_managers)).req_to_blocks),
+            len(self.nodes),
+        )
 
     def session_stats(self) -> dict[str, int]:
         held = {b.block_id for n in self.nodes.values() for g in n.blocks for b in g}
