@@ -194,6 +194,10 @@ class Request:
         self.last_sched_seq = 0
 
         self.spec_token_ids: list[int] = []
+        # The position whose recurrent state the first speculative state block
+        # holds after the last applied step (later blocks hold the next
+        # positions); None when unknown (a stale output).
+        self.spec_state_start: int | None = 0
         self.num_computed_tokens = 0
         self.cache_salt: str | None = cache_salt
 

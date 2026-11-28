@@ -28,6 +28,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy
@@ -204,6 +205,14 @@ class SessionKVCacheManager(KVCacheManager):
         # A hybrid request's own final state is unusable when it sits in a
         # speculative block or off the commit alignment, so it also saves a
         # state where its prefill ends (rounded down to the alignment).
+        # A speculative request's final state is rebuilt from its speculative
+        # blocks (`_final_accepted`); rings and dim-first conv states are not.
+        self.final_speculative_state = (
+            self.speculative_state
+            and not self._ring_groups
+            and not is_conv_state_dim_first()
+            and os.environ.get("VLLM_SESSION_SPEC_FINAL_STATE", "1") == "1"
+        )
         self.save_at_prefill_end = self.commit_points_only and (
             self.speculative_state or self.commit_alignment > 1
         )
@@ -256,6 +265,10 @@ class SessionKVCacheManager(KVCacheManager):
         # Checkpoints whose recurrent state is copied with this step's
         # batched block copies: not a copy source until the step is sent.
         self._unsettled: set[NodeId] = set()
+        # Speculative final states rebuilt with this step's block copies:
+        # `(group, speculative blocks, num_accepted_tokens, destination)`.
+        self._state_copies: list[tuple[int, list[KVCacheBlock], int, KVCacheBlock]] = []
+        self._sent_state_copies: list[tuple[int, tuple[int, ...], int, int]] = []
         # States of released sessions that a running request still writes,
         # removed once it stops.
         self._orphans: set[NodeId] = set()
@@ -348,7 +361,22 @@ class SessionKVCacheManager(KVCacheManager):
         # Called once at the end of every scheduling step.
         self._unsettled.clear()
         self._scheduled_from.clear()
-        return super().take_kv_cache_block_copies()
+        copies, retained = super().take_kv_cache_block_copies()
+        self._sent_state_copies = [
+            (g, tuple(b.block_id for b in slots), n, dst.block_id)
+            for g, slots, n, dst in self._state_copies
+        ]
+        for _, slots, _, dst in self._state_copies:
+            retained.extend(slots)
+            retained.append(dst)
+        self._state_copies = []
+        return copies, retained
+
+    def take_mamba_state_copies(
+        self,
+    ) -> list[tuple[int, tuple[int, ...], int, int]]:
+        copies, self._sent_state_copies = self._sent_state_copies, []
+        return copies
 
     def _checkpoint_position(self, request: Request, shared: int, resume: int) -> int:
         """Where a hybrid request should first stop a prefill chunk and save
@@ -539,10 +567,19 @@ class SessionKVCacheManager(KVCacheManager):
             and node not in self._own.values()
         )
 
-    def _seal(self, request: Request, node: _Node, end: int, copy: bool) -> bool:
+    def _seal(
+        self,
+        request: Request,
+        node: _Node,
+        end: int,
+        copy: bool,
+        num_accepted: int | None = None,
+    ) -> bool:
         """Make a hybrid request's own node resumable at its end `end` by
         giving it the recurrent state there: a copy if the request computes
-        past it, else the request's own state. A sealed node never changes."""
+        past it, else the request's own state. With `num_accepted`, the state
+        is rebuilt from the speculative blocks of the step that accepted that
+        many drafts. A sealed node never changes."""
         request_id = request.request_id
         if (
             node is not self._own.get(request_id)
@@ -573,10 +610,23 @@ class SessionKVCacheManager(KVCacheManager):
         if copy:
             if not self._ensure_free_blocks(sum(map(len, states))):
                 return False
-            states = [
-                [managers[g].copy_block(block) for block in group]
-                for g, group in zip(recurrent, states)
-            ]
+            if num_accepted is None:
+                states = [
+                    [managers[g].copy_block(block) for block in group]
+                    for g, group in zip(recurrent, states)
+                ]
+            else:
+                states = []
+                for g in recurrent:
+                    manager = managers[g]
+                    slots = manager.req_to_blocks[request_id][
+                        : 1 + manager.num_speculative_blocks
+                    ]
+                    dst = manager.block_pool.get_new_blocks(1)[0]
+                    for block in slots:
+                        block.ref_cnt += 1
+                    self._state_copies.append((g, slots, num_accepted + 1, dst))
+                    states.append([dst])
             self._unsettled.add(node.node_id)
         self._hold([b for group in states for b in group])
         for g, group in zip(recurrent, states):
@@ -590,6 +640,28 @@ class SessionKVCacheManager(KVCacheManager):
         self._publish_seq = self.seq + 1
         self._emit(lambda seq: NodeExtended(seq, node.node_id, end, end, b"", (end,)))
         return True
+
+    def _final_accepted(self, request: Request, end: int) -> int | None:
+        """Drafts accepted up to token `end` in the last step, when the
+        speculative blocks still hold the state there: nothing is in flight to
+        overwrite them."""
+        start = request.spec_state_start
+        if (
+            not self.final_speculative_state
+            or start is None
+            or end > request.num_computed_tokens
+            or request.num_output_placeholders
+            or request.num_in_flight_tokens
+        ):
+            return None
+        accepted = end - start
+        managers = self.coordinator.single_type_managers
+        if accepted < 0 or any(
+            isinstance(m, MambaManager) and accepted > m.num_speculative_blocks
+            for m in managers
+        ):
+            return None
+        return accepted
 
     def _window(
         self, request: Request, end: int, group: int
@@ -656,6 +728,10 @@ class SessionKVCacheManager(KVCacheManager):
                 if committed is not None and self.commit_points_only:
                     if not self.speculative_state:
                         self._seal(request, committed, end, copy=False)
+                    elif (accepted := self._final_accepted(request, end)) is not None:
+                        self._seal(
+                            request, committed, end, copy=True, num_accepted=accepted
+                        )
                     if end not in (committed.commit_points or ()):
                         committed = None
             node_id = (

@@ -321,6 +321,11 @@ class SchedulerOutput:
     # CoW copies to apply after zeroing new blocks and before forward.
     kv_cache_block_copies: list[KVCacheBlockCopy] | None = None
 
+    # Recurrent states to rebuild after a speculative step, applied after the
+    # block copies: `(group_id, state_block_ids, num_accepted_tokens,
+    # dst_block_id)`, read the way the next speculative step would read them.
+    mamba_state_copies: list[tuple[int, tuple[int, ...], int, int]] | None = None
+
     # Scheduler-local; always None by the time this reaches a worker.
     kv_connector_block_state: KVConnectorBlockState | None = None
 

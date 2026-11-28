@@ -153,6 +153,10 @@ class Harness:
                 self.states[copy.dst_block_id] = state
             else:
                 self.states.pop(copy.dst_block_id, None)
+        # The simulated model keeps a speculative step's state per accepted
+        # count in the speculative blocks, like the real kernels.
+        for _, block_ids, num_accepted_tokens, dst in output.mamba_state_copies or ():
+            self.states[dst] = self.states[block_ids[num_accepted_tokens - 1]]
         # Within a step every attention layer writes all tokens' KV before any
         # request reads it; a recurrent state is read before it is updated.
         spans = []
@@ -248,6 +252,9 @@ def check_invariants(h: Harness) -> None:
     for manager in store.coordinator.single_type_managers:
         for blocks in manager.req_to_blocks.values():
             expected.update(b.block_id for b in blocks if not b.is_null)
+    # Endpoints of state rebuilds queued for the next step.
+    for _, slots, _, dst in store._state_copies:
+        expected.update(b.block_id for b in [*slots, dst])
     for block in store.block_pool.blocks:
         if not block.is_null:
             assert block.ref_cnt == expected[block.block_id], block.block_id
@@ -716,14 +723,30 @@ def test_hybrid_running_prompt_lets_a_concurrent_request_save_the_divergence():
 
 def test_hybrid_with_speculative_state_resumes_where_its_prefill_ended():
     """Under speculative decoding a hybrid request's final state sits in a
-    speculative block chosen by acceptance, so it saves a copy where its
-    prefill ends and a continuation resumes there."""
+    speculative block chosen by acceptance. Where the store cannot rebuild it,
+    the prefill-end copy is what a continuation resumes from."""
     h = Harness(hybrid=True, num_speculative_blocks=2)
+    h.store.final_speculative_state = False
     first = h.add(list(range(40)), max_tokens=5)
     h.run(first)
     second = h.add(history(first) + list(range(300, 310)))
     h.step()
     assert h.cached[second.request_id] == 40
+    h.run(second)
+
+
+def test_hybrid_with_speculative_state_resumes_where_it_stopped():
+    """A speculative request's final state is rebuilt from the block its last
+    step's acceptance selects, so a continuation resumes where it stopped."""
+    h = Harness(hybrid=True, num_speculative_blocks=2)
+    first = h.add(list(range(40)), max_tokens=5)
+    h.run(first)
+    # The rebuild runs with the next step; a request scheduled in that same
+    # step cannot copy from it yet and resumes at the prefill end instead.
+    h.step()
+    second = h.add(history(first) + list(range(300, 310)))
+    h.step()
+    assert h.cached[second.request_id] == first.num_computed_tokens
     h.run(second)
 
 

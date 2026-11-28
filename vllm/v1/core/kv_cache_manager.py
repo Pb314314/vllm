@@ -930,6 +930,13 @@ class KVCacheManager:
         retained_blocks = [block for pair in pending_copies for block in pair]
         return copies, retained_blocks
 
+    def take_mamba_state_copies(
+        self,
+    ) -> list[tuple[int, tuple[int, ...], int, int]]:
+        """Drain recurrent-state rebuilds; their endpoints are returned by
+        `take_kv_cache_block_copies`, which runs first."""
+        return []
+
     def take_boundary_state_offloads(
         self,
     ) -> dict[str, list[tuple[int, int, int]]]:

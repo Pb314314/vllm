@@ -1809,7 +1809,8 @@ class Scheduler(SchedulerInterface):
         kv_cache_block_copies, cow_retained_blocks = (
             self.kv_cache_manager.take_kv_cache_block_copies()
         )
-        if kv_cache_block_copies:
+        mamba_state_copies = self.kv_cache_manager.take_mamba_state_copies()
+        if kv_cache_block_copies or mamba_state_copies:
             # The copies run with this step's execution; the first non-empty
             # step at or after it gets seq `sched_step_seq + 1` (0-token steps
             # do not advance the seq), and its completion implies the copies
@@ -1847,6 +1848,7 @@ class Scheduler(SchedulerInterface):
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
             has_sync_kv_loads=has_sync_kv_loads,
             kv_cache_block_copies=pending_kv_cache_block_copies,
+            mamba_state_copies=mamba_state_copies or None,
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
@@ -2539,6 +2541,11 @@ class Scheduler(SchedulerInterface):
             ):
                 # Not a prefill chunk, so this step added placeholders.
                 request.num_output_placeholder_steps -= 1
+            request.spec_state_start = (
+                request.num_computed_tokens
+                if not (output_is_stale or scheduled_spec_token_ids)
+                else None
+            )
             if scheduled_spec_token_ids and (
                 generated_token_ids or self.num_sampled_tokens_per_step == 0
             ):
@@ -2561,6 +2568,9 @@ class Scheduler(SchedulerInterface):
                         request.num_computed_tokens -= num_rejected
                     if request.num_output_placeholders > 0:
                         request.num_output_placeholders -= num_rejected
+                    request.spec_state_start = (
+                        request.num_computed_tokens - num_accepted
+                    )
 
                 spec_decoding_stats = self.make_spec_decoding_stats(
                     spec_decoding_stats,

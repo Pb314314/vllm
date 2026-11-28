@@ -54,6 +54,7 @@ from vllm.distributed.parallel_state import (
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     initialize_mamba_ssu_backend,
 )
@@ -194,6 +195,7 @@ from vllm.v1.worker.gpu.ubatch_utils import (
     maybe_build_ubatch_runner,
 )
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
+from vllm.v1.worker.mamba_utils import copy_accepted_mamba_states, get_mamba_groups
 from vllm.v1.worker.replayssm_utils import get_replayssm_block_copy_tensors
 from vllm.v1.worker.utils import (
     KVBlockZeroer,
@@ -901,6 +903,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     def _init_kv_zero_meta(self) -> None:
         """Build KV-block zeroing metadata; invoked from gpu_worker."""
+        self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
         self.kv_block_zeroer = KVBlockZeroer(
             self.device,
             attn_groups_iter=(g for groups in self.attn_groups for g in groups),
@@ -1407,6 +1410,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 [*self.kv_caches, *self.replayssm_block_copy_tensors],
                 self.kv_cache_config.num_blocks,
                 scheduler_output.kv_cache_block_copies,
+            )
+        if scheduler_output.mamba_state_copies:
+            if self._mamba_state_copy_funcs is None:
+                mamba_types = {
+                    spec.mamba_type for spec in get_mamba_groups(self.kv_cache_config)
+                }
+                self._mamba_state_copy_funcs = self.model.get_mamba_state_copy_funcs(
+                    mamba_types
+                )
+            copy_accepted_mamba_states(
+                self.kv_cache_config,
+                self.compilation_config.static_forward_context,
+                self._mamba_state_copy_funcs,
+                scheduler_output.mamba_state_copies,
             )
 
     def gather_batch_req_state(
