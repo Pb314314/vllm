@@ -45,6 +45,13 @@ BLOCK = 16
 SAMPLED = 7
 
 
+@pytest.fixture(autouse=True)
+def _strict_session_cache(monkeypatch):
+    """Any state the store fails to save, other than for memory pressure or a
+    format limit, is an error in these tests."""
+    monkeypatch.setenv("VLLM_SESSION_STRICT", "1")
+
+
 class Harness:
     def __init__(
         self,

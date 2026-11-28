@@ -230,6 +230,13 @@ class SessionKVCacheManager(KVCacheManager):
             and not is_conv_state_dim_first()
             and os.environ.get("VLLM_SESSION_SPEC_FINAL_STATE", "1") == "1"
         )
+        if self.speculative_state and not self.final_speculative_state:
+            logger.warning(
+                "Session KV cache: a hybrid request's final state cannot be "
+                "saved under speculative decoding with this configuration "
+                "(dim-first conv state layout or VLLM_SESSION_SPEC_FINAL_STATE"
+                "=0); each turn recomputes the previous reply."
+            )
         self.save_at_prefill_end = self.commit_points_only and (
             self.speculative_state or self.commit_alignment > 1
         )
@@ -256,6 +263,9 @@ class SessionKVCacheManager(KVCacheManager):
         )
         self._next_occupancy = 0.0
         self._debug_counts: dict[str, int] = {}
+        # Tests and model bring-up: any unexpected fallback is an error.
+        self._strict = os.environ.get("VLLM_SESSION_STRICT", "0") == "1"
+        self._seal_failure = ""
         self.protect_waiting = (
             os.environ.get("VLLM_SESSION_PROTECT_WAITING", "1") == "1"
         )
@@ -563,10 +573,12 @@ class SessionKVCacheManager(KVCacheManager):
             # others, or where its prefill state must be saved; save a copy
             # of its state before this step advances it.
             checkpoint = self._publish(request, boundary)
-            if checkpoint is not None and (
-                self._seal(request, checkpoint, boundary, copy=True)
-                and boundary == prefill_end
-            ):
+            sealed = checkpoint is not None and self._seal(
+                request, checkpoint, boundary, copy=True
+            )
+            if not sealed:
+                self._seal_fallback("checkpoint", checkpoint is None)
+            if sealed and boundary == prefill_end:
                 self._prompt_end[request.request_id] = checkpoint.node_id
                 prompt = request.prompt_token_ids or ()
                 self._prompt_tail_tokens[checkpoint.node_id] = (
@@ -679,11 +691,12 @@ class SessionKVCacheManager(KVCacheManager):
         is rebuilt from the speculative blocks of the step that accepted that
         many drafts. A sealed node never changes."""
         request_id = request.request_id
-        if (
-            node is not self._own.get(request_id)
-            or node.end != end
-            or end % self.commit_alignment
-        ):
+        if end % self.commit_alignment:
+            # Compressed caches complete a state only at whole groups.
+            self._seal_failure = "unaligned"
+            return False
+        if node is not self._own.get(request_id) or node.end != end:
+            self._seal_failure = "not_own_node"
             return False
         managers = self.coordinator.single_type_managers
         recurrent = [
@@ -698,15 +711,18 @@ class SessionKVCacheManager(KVCacheManager):
             for g in recurrent
         ]
         if any(block.is_null for group in states for block in group):
+            self._seal_failure = "null_state_block"
             return False
         windows: list[list[KVCacheBlock]] = []
         for g in self._window_groups:
             window = self._window(request, end, g)
             if window is None:
+                self._seal_failure = "window_incomplete"
                 return False
             windows.append(window)
         if copy:
             if not self._ensure_free_blocks(sum(map(len, states))):
+                self._seal_failure = "no_free_blocks"
                 return False
             if num_accepted is None:
                 if not self._ring_groups:
@@ -772,14 +788,13 @@ class SessionKVCacheManager(KVCacheManager):
                 and start == end
             ):
                 return 0
+            self._fallback("spec_final_in_flight_after_rejection", expected=True)
             return None
-        if (
-            not self.final_speculative_state
-            or start is None
-            or end > request.num_computed_tokens
-            or request.num_output_placeholders
-            or request.num_in_flight_tokens
-        ):
+        if not self.final_speculative_state:
+            self._fallback("spec_final_disabled", expected=True)
+            return None
+        if start is None or end > request.num_computed_tokens:
+            self._fallback("spec_final_position_unknown")
             return None
         accepted = end - start
         managers = self.coordinator.single_type_managers
@@ -787,6 +802,7 @@ class SessionKVCacheManager(KVCacheManager):
             isinstance(m, MambaManager) and accepted > m.num_speculative_blocks
             for m in managers
         ):
+            self._fallback("spec_final_accepted_out_of_range")
             return None
         return accepted
 
@@ -853,24 +869,20 @@ class SessionKVCacheManager(KVCacheManager):
             if request.status in _PUBLISHED and end > 0:
                 committed = self._publish(request, end)
                 if committed is None:
-                    self._count("final_publish_failed")
+                    self._fallback("final_publish_failed")
                 if committed is not None and self.commit_points_only:
                     if not self.speculative_state:
-                        self._seal(request, committed, end, copy=False)
+                        sealed = self._seal(request, committed, end, copy=False)
                     elif (accepted := self._final_accepted(request, end)) is not None:
-                        self._count(
-                            "final_sealed"
-                            if self._seal(
-                                request,
-                                committed,
-                                end,
-                                copy=True,
-                                num_accepted=accepted,
-                            )
-                            else "final_seal_failed"
+                        sealed = self._seal(
+                            request, committed, end, copy=True, num_accepted=accepted
                         )
                     else:
-                        self._count("final_not_rebuildable")
+                        sealed = None
+                    if sealed is not None:
+                        self._count("final_sealed")
+                        if not sealed:
+                            self._seal_fallback("final", False)
                     if end not in (committed.commit_points or ()):
                         committed = None
             node_id = (
@@ -1236,6 +1248,30 @@ class SessionKVCacheManager(KVCacheManager):
     def _count(self, key: str) -> None:
         self._debug_counts[key] = self._debug_counts.get(key, 0) + 1
 
+    def _seal_fallback(self, kind: str, not_published: bool) -> None:
+        reason = "not_published" if not_published else self._seal_failure
+        # Memory pressure and whole-group alignment are capacity and format
+        # limits, not lost states.
+        self._fallback(
+            f"{kind}_{reason}", expected=reason in ("no_free_blocks", "unaligned")
+        )
+
+    def _fallback(self, reason: str, expected: bool = False) -> None:
+        """A state the store meant to save could not be saved: a request will
+        recompute more than it should. Counted in the session stats, logged
+        once per reason, and an error under VLLM_SESSION_STRICT=1 unless it is
+        a known limitation (`expected`)."""
+        key = f"fallback_{reason}"
+        self._count(key)
+        if self._debug_counts[key] == 1:
+            (logger.info if expected else logger.warning)(
+                "Session KV cache could not save a state (%s); requests recompute "
+                "instead. Counted in the session stats.",
+                reason,
+            )
+        if self._strict and not expected:
+            raise RuntimeError(f"Session KV cache fallback: {reason}")
+
     def _log_occupancy(self) -> None:
         """Where the block pool goes (debug knob VLLM_SESSION_OCCUPANCY_S):
         blocks only states hold, blocks running requests hold, free blocks."""
@@ -1265,4 +1301,5 @@ class SessionKVCacheManager(KVCacheManager):
             "attached_tokens": self.num_attached_tokens,
             "stale_bindings": self.num_stale_bindings,
             "evicted_blocks": self.num_evicted_blocks,
+            **self._debug_counts,
         }
