@@ -1434,3 +1434,18 @@ def test_hybrid_learns_the_prompt_tail_later_turns_drop():
     h.step()
     assert h.cached[third.request_id] == len(turn)
     h.run(third)
+
+
+def test_hybrid_cohort_resumes_a_checkpoint_before_its_copy_runs():
+    """Requests that arrive together share a system prompt. The first step's
+    requests save a checkpoint where they diverge; the next step's requests
+    resume from it at once, from the saving request's own state blocks,
+    before the checkpoint's copy has run."""
+    h = Harness(hybrid=True, max_num_batched_tokens=4096, num_blocks=2000)
+    system = list(range(1000, 2200))
+    requests = [
+        h.add(system + [5000 + 50 * i + j for j in range(40)], max_tokens=2)
+        for i in range(6)
+    ]
+    h.run(*requests)
+    assert [h.cached[r.request_id] for r in requests] == [0] * 4 + [1200] * 2

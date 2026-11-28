@@ -273,6 +273,8 @@ class SessionKVCacheManager(KVCacheManager):
         # Checkpoints whose recurrent state is copied with this step's
         # batched block copies: not a copy source until the step is sent.
         self._unsettled: set[NodeId] = set()
+        # Their recurrent state blocks before the copy, by group.
+        self._copy_sources: dict[NodeId, dict[int, list[KVCacheBlock]]] = {}
         # Speculative final states rebuilt with this step's block copies:
         # `(group, speculative blocks, num_accepted_tokens, destination)`.
         self._state_copies: list[tuple[int, list[KVCacheBlock], int, KVCacheBlock]] = []
@@ -330,7 +332,10 @@ class SessionKVCacheManager(KVCacheManager):
         found = None
         for candidate in binding.candidates:
             node = self.nodes.get(candidate.node_id)
-            if node is None or node.node_id in self._unsettled:
+            if node is None or (
+                node.node_id in self._unsettled
+                and node.node_id not in self._copy_sources
+            ):
                 continue
             length = node.resume_length(
                 min(candidate.length - self.draft_lookahead, limit),
@@ -368,6 +373,7 @@ class SessionKVCacheManager(KVCacheManager):
     ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:
         # Called once at the end of every scheduling step.
         self._unsettled.clear()
+        self._copy_sources.clear()
         self._scheduled_from.clear()
         copies, retained = super().take_kv_cache_block_copies()
         self._sent_state_copies = [
@@ -460,7 +466,8 @@ class SessionKVCacheManager(KVCacheManager):
             return []
         if self._is_ring(manager):
             return list(node.blocks[group][:1])
-        return list(node.blocks[group][: cdiv(length, self.block_sizes[group])])
+        blocks = self._copy_sources.get(node.node_id, {}).get(group, node.blocks[group])
+        return list(blocks[: cdiv(length, self.block_sizes[group])])
 
     # ------------------------------------------------------------- allocation
     def allocate_slots(
@@ -636,6 +643,10 @@ class SessionKVCacheManager(KVCacheManager):
             if not self._ensure_free_blocks(sum(map(len, states))):
                 return False
             if num_accepted is None:
+                if not self._ring_groups:
+                    # Until the copies run, the request's own state blocks
+                    # still hold this state: resume from them meanwhile.
+                    self._copy_sources[node.node_id] = dict(zip(recurrent, states))
                 states = [
                     [managers[g].copy_block(block) for block in group]
                     for g, group in zip(recurrent, states)
@@ -1057,6 +1068,7 @@ class SessionKVCacheManager(KVCacheManager):
         self.nodes.clear()
         self._pending = None
         self._unsettled.clear()
+        self._copy_sources.clear()
         self._orphans.clear()
         self._resumed.clear()
         self._own.clear()
