@@ -698,6 +698,23 @@ class SessionKVCacheManager(KVCacheManager):
         speculative blocks still hold the state there: nothing is in flight to
         overwrite them."""
         start = request.spec_state_start
+        if self.final_speculative_state and (
+            request.num_output_placeholders or request.num_in_flight_tokens
+        ):
+            # Async scheduling: the next step is in flight and overwrites the
+            # speculative blocks. When the last applied step accepted all its
+            # drafts, the in-flight step starts at the request's last token,
+            # so its first block then holds the state after it; otherwise its
+            # positions were scheduled for drafts that were rejected.
+            in_flight_start = request.num_computed_tokens - request.num_in_flight_tokens
+            if (
+                request.num_output_placeholder_steps == 1
+                and end == request.num_tokens
+                and in_flight_start == end - 1
+                and start == end
+            ):
+                return 0
+            return None
         if (
             not self.final_speculative_state
             or start is None
