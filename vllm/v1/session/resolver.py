@@ -48,7 +48,15 @@ def pack_request_tokens(request: Request, start: int, end: int) -> bytes:
     multimodal item, the placeholder token is replaced by a key of the item's
     content and the offset in it, in the negative range no token id uses, so
     two prompts match only as far as their tokens and their media agree."""
-    keys = array("i", request.all_token_ids[start:end])
+    buffer = request._all_token_ids
+    if isinstance(buffer, array) and buffer.itemsize == _ITEMSIZE:
+        # A TokenBuffer: copy the ids as raw bytes, no Python ints.
+        with memoryview(buffer) as view:
+            if not request.mm_features:
+                return view[start:end].tobytes()
+            keys = array("i", view[start:end].tobytes())
+    else:
+        keys = array("i", request.all_token_ids[start:end])
     for feature in request.mm_features:
         offset, length = feature.mm_position.offset, feature.mm_position.length
         lo, hi = max(offset, start), min(offset + length, end)
@@ -248,15 +256,7 @@ class SessionResolver:
         if num_packed > len(tokens):
             packed, num_packed = b"", 0
         if num_packed < len(tokens):
-            buffer = request._all_token_ids
-            if request.mm_features:
-                packed += pack_request_tokens(request, num_packed, len(tokens))
-            elif isinstance(buffer, array) and buffer.itemsize == _ITEMSIZE:
-                # A TokenBuffer: copy the new ids as raw bytes, no Python ints.
-                with memoryview(buffer) as view:
-                    packed += view[num_packed:].tobytes()
-            else:
-                packed += pack_tokens(tokens[num_packed:])
+            packed += pack_request_tokens(request, num_packed, len(tokens))
             self._packed[request.request_id] = packed
         return packed
 
