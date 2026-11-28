@@ -708,10 +708,17 @@ class Scheduler(SchedulerInterface):
     def _stop_at_shared_prefix_boundary(
         request: Request, start: int, num_new_tokens: int
     ) -> int:
+        end = start + num_new_tokens
         boundary = request.shared_prefix_boundary
-        if start < boundary < start + num_new_tokens:
-            return boundary - start
-        return num_new_tokens
+        if start < boundary < end:
+            end = boundary
+        if block := request.checkpoint_block:
+            # Save states at block-aligned chunk ends and at the last block
+            # boundary inside the prompt.
+            aligned = min(end, request.num_prompt_tokens - 1) // block * block
+            if start < aligned < end:
+                end = aligned
+        return end - start
 
     def _get_local_prefix_cache_hit(
         self, request: Request, max_cache_hit_length: int | None = None

@@ -1077,7 +1077,11 @@ def test_hybrid_turn_that_keeps_the_reply_drops_the_prompt_end_state():
     h = Harness(hybrid=True)
     first = h.add(list(range(40)), max_tokens=3)
     h.run(first)
-    assert {n.end for n in h.store.nodes.values()} == {40, first.num_computed_tokens}
+    assert {n.end for n in h.store.nodes.values()} == {
+        32,
+        40,
+        first.num_computed_tokens,
+    }
     second = h.add(history(first) + list(range(300, 310)))
     h.step()
     assert h.cached[second.request_id] == first.num_computed_tokens
@@ -1458,14 +1462,17 @@ def test_hybrid_cohort_resumes_a_checkpoint_before_its_copy_runs():
 
 def test_hybrid_parallel_copies_of_a_prompt_resume_one_token_short():
     """Copies of one prompt sent together (parallel samples) always recompute
-    their last token; the second copy saves a state one token short of the
-    end and the others wait for it and resume there."""
+    their last token. The first saves block-aligned states, so the second
+    resumes at the last block boundary and saves a state one token short of
+    the end only if that is worth a state; here the rest resume at the same
+    boundary."""
     h = Harness(hybrid=True, max_num_batched_tokens=4096, num_blocks=2000)
     prompt = list(range(100, 1300))
     copies = [h.add(prompt, max_tokens=2) for _ in range(6)]
     h.run(*copies)
     cached = [h.cached[r.request_id] for r in copies]
-    assert cached[:2] == [0, 0] and cached[2:] == [len(prompt) - 1] * 4
+    aligned = (len(prompt) - 1) // BLOCK * BLOCK
+    assert cached == [0] + [aligned] * 5
 
 
 def test_hybrid_spec_session_keeping_replies_drops_its_prompt_end_states():
@@ -1516,3 +1523,25 @@ def test_hybrid_spec_with_ring_resumes_where_it_stopped():
     h.step()
     assert h.cached[second.request_id] == first.num_computed_tokens
     h.run(second)
+
+
+def test_hybrid_second_request_resumes_a_shared_prefix_at_a_block_boundary():
+    """Like prefix caching, the first prefill of a new prefix saves hybrid
+    states at block-aligned positions, so the second request that shares only
+    a system prompt resumes at its last block boundary, not from scratch."""
+    h = Harness(hybrid=True)
+    system = list(range(1000, 1000 + 100))
+    # The last block boundary inside the first prompt falls in the system
+    # prompt, as with a short first user message.
+    first = h.add(system + list(range(3000, 3010)), max_tokens=2)
+    h.run(first)
+    second = h.add(system + list(range(4000, 4060)), max_tokens=2)
+    h.step()
+    assert h.cached[second.request_id] == len(system) // BLOCK * BLOCK
+    h.run(second)
+    # The second saved a state where the two diverge: later requests resume
+    # the whole system prompt.
+    third = h.add(system + list(range(5000, 5060)), max_tokens=2)
+    h.step()
+    assert h.cached[third.request_id] == len(system)
+    h.run(third)

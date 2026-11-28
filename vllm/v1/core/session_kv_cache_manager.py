@@ -184,6 +184,16 @@ class SessionKVCacheManager(KVCacheManager):
         # share common system prompts; shorter spans (such as a chat
         # template's header) are recomputed.
         self.min_checkpoint_gap = min(*positional, _MAX_CHECKPOINT_GAP)
+        # A hybrid prefill of a prefix no state holds also saves states at
+        # multiples of the attention block, as prefix caching does, so a
+        # request sharing only part of it (a system prompt) resumes at the
+        # same block-aligned position prefix caching would.
+        self.checkpoint_block = (
+            max(positional)
+            if self.commit_points_only
+            and os.environ.get("VLLM_SESSION_ALIGNED_CHECKPOINTS", "1") == "1"
+            else 0
+        )
         # Attention-only models resume at block boundaries and recompute the
         # rest of the block, which is cheaper than copying it. Hybrid models
         # must resume exactly at a commit point, copying the boundary blocks.
@@ -373,7 +383,9 @@ class SessionKVCacheManager(KVCacheManager):
             request, min(binding.match_length, limit), found[1] if found else 0
         )
         if found is None:
+            request.checkpoint_block = self.checkpoint_block
             return self.empty_kv_cache_blocks, 0, checkpoint
+        request.checkpoint_block = 0
 
         node, length = found
         self._pending = (request.request_id, node, length)
@@ -418,7 +430,14 @@ class SessionKVCacheManager(KVCacheManager):
         if not self.commit_points_only:
             return 0
         shared -= shared % self.commit_alignment
-        if shared - resume >= self.min_checkpoint_gap:
+        if shared - resume >= self.min_checkpoint_gap or (
+            # Resumed at a block-aligned prefill checkpoint: the exact
+            # divergence (a system prompt's end) serves every later request.
+            self.checkpoint_block
+            and resume
+            and resume % self.checkpoint_block == 0
+            and shared > resume
+        ):
             return shared
         prefill_end = self._prefill_save_point(request)
         return prefill_end if prefill_end > resume else 0
@@ -525,11 +544,18 @@ class SessionKVCacheManager(KVCacheManager):
         if (
             self.commit_points_only
             and boundary
-            and boundary
-            in (
-                request.shared_prefix_boundary,
-                prefill_end,
-                self._stops.pop(request.request_id, None),
+            and (
+                boundary
+                in (
+                    request.shared_prefix_boundary,
+                    prefill_end,
+                    self._stops.pop(request.request_id, None),
+                )
+                or (
+                    request.checkpoint_block
+                    and boundary % request.checkpoint_block == 0
+                    and boundary < request.num_prompt_tokens
+                )
             )
             and not self._resumable_at(request, boundary)
         ):
