@@ -257,6 +257,8 @@ class SessionKVCacheManager(KVCacheManager):
         self._resumed_kinds: Counter[str] = Counter()
         # Engine-wide: how many trailing prompt tokens later turns dropped.
         self._prompt_tails: Counter[int] = Counter()
+        # How far each prompt-end state ends short of its prompt's end.
+        self._prompt_offset: dict[NodeId, int] = {}
         # Divergence points a request's prefill stopped at before moving on.
         self._stops: dict[str, int] = {}
         self._listeners: list[Callable[[StoreEvent], None]] = []
@@ -421,7 +423,10 @@ class SessionKVCacheManager(KVCacheManager):
             self.save_prompt_end and self._wants_prompt_end(request)
         ):
             return 0
-        end = request.num_prompt_tokens - self._prompt_tail()
+        # One token short of the prompt end at least: a resent prompt (retries,
+        # parallel samples) resumes at most there, since its last token is
+        # always recomputed, and a continuation then recomputes one more token.
+        end = request.num_prompt_tokens - max(self._prompt_tail(), 1)
         return max(end - end % self.commit_alignment, 0)
 
     def _prompt_tail(self) -> int:
@@ -515,6 +520,9 @@ class SessionKVCacheManager(KVCacheManager):
                 and boundary == prefill_end
             ):
                 self._prompt_end[request.request_id] = checkpoint.node_id
+                self._prompt_offset[checkpoint.node_id] = (
+                    request.num_prompt_tokens - boundary
+                )
         if (
             self.commit_points_only
             and num_scheduled_end == request.shared_prefix_boundary < prefill_end
@@ -947,7 +955,9 @@ class SessionKVCacheManager(KVCacheManager):
         if self.protect_waiting and binding is not None and binding.candidates:
             self._waiting[request.request_id] = binding.candidates[0].node_id
         if self.save_prompt_end and binding is not None:
-            for node_id, tail in binding.overshoot:
+            for node_id, overshoot in binding.overshoot:
+                # Prompt-end states end a little short of their prompt's end.
+                tail = overshoot + self._prompt_offset.get(node_id, 0)
                 if tail <= _MAX_PROMPT_TAIL and self._kind.get(node_id) == "prompt_end":
                     # The next turn kept all of an earlier prompt but its last
                     # `tail` tokens: a chat template's generation prompt that
@@ -1046,6 +1056,7 @@ class SessionKVCacheManager(KVCacheManager):
     def _remove(self, node: _Node) -> None:
         del self.nodes[node.node_id]
         self._kind.pop(node.node_id, None)
+        self._prompt_offset.pop(node.node_id, None)
         other = self._alternate.pop(node.node_id, None)
         if other is not None:
             self._alternate.pop(other, None)

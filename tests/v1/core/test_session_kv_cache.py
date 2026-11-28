@@ -731,7 +731,7 @@ def test_hybrid_with_speculative_state_resumes_where_its_prefill_ended():
     h.run(first)
     second = h.add(history(first) + list(range(300, 310)))
     h.step()
-    assert h.cached[second.request_id] == 40
+    assert h.cached[second.request_id] == 39
     h.run(second)
 
 
@@ -1055,14 +1055,14 @@ def test_hybrid_turn_that_drops_the_reply_resumes_at_the_prompt_end():
     prompt = list(first.prompt_token_ids)
     second = h.add(prompt + list(range(300, 310)))
     h.step()
-    assert h.cached[second.request_id] == len(prompt)
+    assert h.cached[second.request_id] == len(prompt) - 1
     h.run(second)
     ends = {node.end for node in h.store.nodes.values()}
-    assert len(second.prompt_token_ids) in ends
+    assert len(second.prompt_token_ids) - 1 in ends
     assert second.num_computed_tokens not in ends
     third = h.add(list(second.prompt_token_ids) + [7, 8])
     h.step()
-    assert h.cached[third.request_id] == len(second.prompt_token_ids)
+    assert h.cached[third.request_id] == len(second.prompt_token_ids) - 1
     h.run(third)
 
 
@@ -1072,14 +1072,14 @@ def test_hybrid_turn_that_keeps_the_reply_drops_the_prompt_end_state():
     h = Harness(hybrid=True)
     first = h.add(list(range(40)), max_tokens=3)
     h.run(first)
-    assert {n.end for n in h.store.nodes.values()} == {40, first.num_computed_tokens}
+    assert {n.end for n in h.store.nodes.values()} == {39, first.num_computed_tokens}
     second = h.add(history(first) + list(range(300, 310)))
     h.step()
     assert h.cached[second.request_id] == first.num_computed_tokens
     h.run(second)
     ends = {node.end for node in h.store.nodes.values()}
-    assert 40 not in ends
-    assert len(second.prompt_token_ids) not in ends
+    assert 39 not in ends
+    assert len(second.prompt_token_ids) - 1 not in ends
 
 
 def test_running_request_keeps_its_prompt_end_state():
@@ -1333,7 +1333,7 @@ def test_hybrid_spec_decode_resume_one_token_before_prefill_end():
     h.run(first)
     second = h.add(list(range(40)) + [999])
     h.step()
-    assert h.cached[second.request_id] == 40
+    assert h.cached[second.request_id] == 39
     h.run(second)
 
 
@@ -1409,7 +1409,7 @@ def test_multimodal_prompts_match_only_as_far_as_their_media(hybrid: bool):
         )
         binding = h.resolver.resolve(request)
         best = max((c.length for c in binding.candidates), default=0)
-        reach = expected if hybrid else expected - expected % BLOCK
+        reach = expected - 1 if hybrid else expected - expected % BLOCK
         if images == ["dog"] and hybrid:
             # A hybrid state resumes only at its commit points.
             reach = 0
@@ -1449,3 +1449,17 @@ def test_hybrid_cohort_resumes_a_checkpoint_before_its_copy_runs():
     ]
     h.run(*requests)
     assert [h.cached[r.request_id] for r in requests] == [0] * 4 + [1200] * 2
+
+
+def test_hybrid_resent_prompt_resumes_one_token_short():
+    """A prompt sent again (a retry, parallel samples) always recomputes its
+    last token, so a hybrid resumes it from the prompt-end state saved one
+    token short of the end."""
+    h = Harness(hybrid=True)
+    prompt = list(range(100, 400))
+    first = h.add(prompt, max_tokens=3)
+    h.run(first)
+    again = h.add(prompt, max_tokens=3)
+    h.step()
+    assert h.cached[again.request_id] == len(prompt) - 1
+    h.run(again)
