@@ -256,9 +256,9 @@ class SessionKVCacheManager(KVCacheManager):
         # usually serves every session), for first turns with no lineage.
         self._resumed_kinds: Counter[str] = Counter()
         # Engine-wide: how many trailing prompt tokens later turns dropped.
-        self._prompt_tails: Counter[int] = Counter()
-        # How far each prompt-end state ends short of its prompt's end.
-        self._prompt_offset: dict[NodeId, int] = {}
+        self._prompt_tails: Counter[tuple[int, ...]] = Counter()
+        # The prompt tokens each prompt-end state ends short of.
+        self._prompt_tail_tokens: dict[NodeId, tuple[int, tuple[int, ...]]] = {}
         # Divergence points a request's prefill stopped at before moving on.
         self._stops: dict[str, int] = {}
         self._listeners: list[Callable[[StoreEvent], None]] = []
@@ -423,18 +423,24 @@ class SessionKVCacheManager(KVCacheManager):
             self.save_prompt_end and self._wants_prompt_end(request)
         ):
             return 0
-        # One token short of the prompt end at least: a resent prompt (retries,
-        # parallel samples) resumes at most there, since its last token is
-        # always recomputed, and a continuation then recomputes one more token.
-        end = request.num_prompt_tokens - max(self._prompt_tail(), 1)
+        # Not one token short for resent prompts: stopping the prefill there
+        # costs every request a step. Copies sent together (parallel samples)
+        # resume where they diverge, one token short, from the checkpoint the
+        # second one saves there.
+        end = request.num_prompt_tokens - self._prompt_tail(request)
         return max(end - end % self.commit_alignment, 0)
 
-    def _prompt_tail(self) -> int:
-        """The prompt tail most later turns drop, once it is the majority."""
+    def _prompt_tail(self, request: Request) -> int:
+        """How many trailing tokens of this prompt later turns drop: the tail
+        most later turns dropped, once it is the majority and this prompt
+        ends with it."""
         if not self._prompt_tails:
             return 0
         tail, count = self._prompt_tails.most_common(1)[0]
-        return tail if 2 * count > self._prompt_tails.total() else 0
+        if 2 * count <= self._prompt_tails.total():
+            return 0
+        prompt = request.prompt_token_ids or ()
+        return len(tail) if tuple(prompt[-len(tail) :]) == tail else 0
 
     @staticmethod
     def _windowed(manager: Any) -> bool:
@@ -520,8 +526,10 @@ class SessionKVCacheManager(KVCacheManager):
                 and boundary == prefill_end
             ):
                 self._prompt_end[request.request_id] = checkpoint.node_id
-                self._prompt_offset[checkpoint.node_id] = (
-                    request.num_prompt_tokens - boundary
+                prompt = request.prompt_token_ids or ()
+                self._prompt_tail_tokens[checkpoint.node_id] = (
+                    len(prompt) - boundary,
+                    tuple(prompt[-_MAX_PROMPT_TAIL:]),
                 )
         if (
             self.commit_points_only
@@ -978,12 +986,18 @@ class SessionKVCacheManager(KVCacheManager):
                 if not overshoot:
                     continue
                 # Prompt-end states end a little short of their prompt's end.
-                tail = overshoot + self._prompt_offset.get(node_id, 0)
-                if tail <= _MAX_PROMPT_TAIL and self._kind.get(node_id) == "prompt_end":
+                record = self._prompt_tail_tokens.get(node_id)
+                if record is None or self._kind.get(node_id) != "prompt_end":
+                    continue
+                short, suffix = record
+                tail = short + overshoot
+                if tail <= len(suffix):
                     # The next turn kept all of an earlier prompt but its last
-                    # `tail` tokens: a chat template's generation prompt that
-                    # history does not repeat (an empty reasoning block).
-                    self._prompt_tails[tail] += 1
+                    # tokens: a chat template's generation prompt that history
+                    # does not repeat (an empty reasoning block). Learned by
+                    # content, so prompts that merely diverge late (parallel
+                    # samples) never agree on one.
+                    self._prompt_tails[suffix[-tail:]] += 1
                     break
 
     def _evict(self, num_blocks: int) -> bool:
@@ -1077,7 +1091,7 @@ class SessionKVCacheManager(KVCacheManager):
     def _remove(self, node: _Node) -> None:
         del self.nodes[node.node_id]
         self._kind.pop(node.node_id, None)
-        self._prompt_offset.pop(node.node_id, None)
+        self._prompt_tail_tokens.pop(node.node_id, None)
         other = self._alternate.pop(node.node_id, None)
         if other is not None:
             self._alternate.pop(other, None)
