@@ -12,6 +12,7 @@ wrong.
 """
 
 import enum
+import hashlib
 import time
 from array import array
 from collections.abc import Hashable, Sequence
@@ -36,6 +37,36 @@ _ITEMSIZE = 4
 
 def pack_tokens(tokens: Sequence[int]) -> bytes:
     return array("i", tokens).tobytes()
+
+
+def _item_key(identifier: str) -> int:
+    return int.from_bytes(hashlib.blake2b(identifier.encode(), digest_size=4).digest())
+
+
+def pack_request_tokens(request: Request, start: int, end: int) -> bytes:
+    """Pack positions `[start, end)` of a request's content. Inside a
+    multimodal item, the placeholder token is replaced by a key of the item's
+    content and the offset in it, in the negative range no token id uses, so
+    two prompts match only as far as their tokens and their media agree."""
+    keys = array("i", request.all_token_ids[start:end])
+    for feature in request.mm_features:
+        offset, length = feature.mm_position.offset, feature.mm_position.length
+        lo, hi = max(offset, start), min(offset + length, end)
+        if lo < hi:
+            base = _item_key(feature.identifier)
+            for pos in range(lo, hi):
+                keys[pos - start] = -1 - ((base + pos - offset) & 0x7FFFFFFE)
+    return keys.tobytes()
+
+
+def cut_to_item_start(request: Request, length: int) -> int:
+    """Resume points never fall inside a multimodal item: the item is then
+    recomputed whole, and a key collision can never reuse part of one."""
+    for feature in request.mm_features:
+        offset = feature.mm_position.offset
+        if offset < length < offset + feature.mm_position.length:
+            return offset
+    return length
 
 
 def _common_prefix(a: bytes, b: bytes) -> int:
@@ -148,13 +179,31 @@ class SessionResolver:
             return binding
         path, matched = self._match(namespace, tokens, limit)
         candidates = self._candidates(path, matched)
+        if request.mm_features:
+            matched = cut_to_item_start(request, matched)
+            candidates = tuple(
+                Candidate(c.node_id, length)
+                for c in candidates
+                if (length := cut_to_item_start(request, c.length))
+            )
 
         session_id = self.request_session.get(request.request_id)
         if session_id is None:
             session_id = self._assign_session(request, namespace, candidates)
+        overshoot = (
+            tuple(
+                (node_id, self.nodes[node_id].end - matched)
+                for node_id in path[-1].ends
+                if self.nodes[node_id].end > matched
+            )
+            if path
+            else ()
+        )
         self.resolve_seconds += time.perf_counter() - start_time
         self.num_resolves += 1
-        return SessionBinding(self.epoch, session_id, candidates, self.seq, matched)
+        return SessionBinding(
+            self.epoch, session_id, candidates, self.seq, matched, overshoot
+        )
 
     def _direct(
         self, request: Request, namespace: Hashable, tokens: bytes, limit: int
@@ -179,7 +228,7 @@ class SessionResolver:
             : node.end * _ITEMSIZE
         ] != self._node_path(node):
             return None
-        length = self._resume_length(node, end)
+        length = self._resume_length(node, cut_to_item_start(request, end))
         if not length:
             return None
         if self.request_session.get(request.request_id) != session_id:
@@ -200,7 +249,9 @@ class SessionResolver:
             packed, num_packed = b"", 0
         if num_packed < len(tokens):
             buffer = request._all_token_ids
-            if isinstance(buffer, array) and buffer.itemsize == _ITEMSIZE:
+            if request.mm_features:
+                packed += pack_request_tokens(request, num_packed, len(tokens))
+            elif isinstance(buffer, array) and buffer.itemsize == _ITEMSIZE:
                 # A TokenBuffer: copy the new ids as raw bytes, no Python ints.
                 with memoryview(buffer) as view:
                     packed += view[num_packed:].tobytes()

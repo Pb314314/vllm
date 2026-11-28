@@ -49,7 +49,7 @@ from vllm.v1.session.protocol import (
     StoreEvent,
     StoreReset,
 )
-from vllm.v1.session.resolver import pack_tokens
+from vllm.v1.session.resolver import pack_request_tokens
 
 _COMMITTED = (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED)
 # Aborted requests (including stop strings, which the frontend aborts) still
@@ -58,6 +58,10 @@ _PUBLISHED = (*_COMMITTED, RequestStatus.FINISHED_ABORTED)
 # Provisional: the longest shared span a hybrid divergence must have before
 # it is saved, for models whose attention block is larger than this.
 _MAX_CHECKPOINT_GAP = 256
+
+
+# Longest prompt tail (generation prompt) a prompt-end state skips.
+_MAX_PROMPT_TAIL = 64
 
 
 def validate_session_cache_config(vllm_config: VllmConfig) -> None:
@@ -80,8 +84,8 @@ def validate_session_cache_config(vllm_config: VllmConfig) -> None:
 
 
 def validate_session_request(request: Request) -> None:
-    if request.prompt_embeds is not None or request.mm_features:
-        raise ValueError("Session KV cache only supports text token prompts")
+    if request.prompt_embeds is not None:
+        raise ValueError("Session KV cache does not support prompt embeddings yet")
     if request.resumable:
         raise ValueError("Session KV cache does not support streaming input yet")
 
@@ -251,6 +255,10 @@ class SessionKVCacheManager(KVCacheManager):
         # Engine-wide: which kind turns resumed from lately (one chat template
         # usually serves every session), for first turns with no lineage.
         self._resumed_kinds: Counter[str] = Counter()
+        # Engine-wide: how many trailing prompt tokens later turns dropped.
+        self._prompt_tails: Counter[int] = Counter()
+        # Divergence points a request's prefill stopped at before moving on.
+        self._stops: dict[str, int] = {}
         self._listeners: list[Callable[[StoreEvent], None]] = []
         self._rebind: Callable[[Request], SessionBinding] | None = None
         # The attach just handed to the scheduler, protected from eviction
@@ -407,8 +415,15 @@ class SessionKVCacheManager(KVCacheManager):
             self.save_prompt_end and self._wants_prompt_end(request)
         ):
             return 0
-        end = request.num_prompt_tokens
-        return end - end % self.commit_alignment
+        end = request.num_prompt_tokens - self._prompt_tail()
+        return max(end - end % self.commit_alignment, 0)
+
+    def _prompt_tail(self) -> int:
+        """The prompt tail most later turns drop, once it is the majority."""
+        if not self._prompt_tails:
+            return 0
+        tail, count = self._prompt_tails.most_common(1)[0]
+        return tail if 2 * count > self._prompt_tails.total() else 0
 
     @staticmethod
     def _windowed(manager: Any) -> bool:
@@ -476,7 +491,12 @@ class SessionKVCacheManager(KVCacheManager):
         if (
             self.commit_points_only
             and boundary
-            and boundary in (request.shared_prefix_boundary, prefill_end)
+            and boundary
+            in (
+                request.shared_prefix_boundary,
+                prefill_end,
+                self._stops.pop(request.request_id, None),
+            )
             and not self._resumable_at(request, boundary)
         ):
             # The previous chunk stopped where this request diverges from
@@ -488,10 +508,15 @@ class SessionKVCacheManager(KVCacheManager):
                 and boundary == prefill_end
             ):
                 self._prompt_end[request.request_id] = checkpoint.node_id
-            if prefill_end > boundary == request.shared_prefix_boundary:
-                # The scheduler stops each prefill chunk at this boundary;
-                # after the divergence, stop next where the prefill ends.
-                request.shared_prefix_boundary = prefill_end
+        if (
+            self.commit_points_only
+            and num_scheduled_end == request.shared_prefix_boundary < prefill_end
+        ):
+            # The scheduler stops each prefill chunk at this boundary: once a
+            # chunk reaches the divergence, stop next where the prefill state
+            # is saved.
+            self._stops[request.request_id] = num_scheduled_end
+            request.shared_prefix_boundary = prefill_end
         # Like prefix caching, publish each prompt chunk from the step that
         # computes it: every attention layer writes all tokens' KV before any
         # request in the batch reads it, and a preempted request can resume
@@ -548,7 +573,7 @@ class SessionKVCacheManager(KVCacheManager):
         self.nodes[node.node_id] = node
         self._own[request.request_id] = node
         self._publish_seq = self.seq + 1
-        tokens = pack_tokens(request.all_token_ids[:end])
+        tokens = pack_request_tokens(request, 0, end)
         self._emit(
             lambda seq: NodePublished(
                 seq, node.node_id, end, tokens, commit_points, request.request_id
@@ -710,7 +735,7 @@ class SessionKVCacheManager(KVCacheManager):
             blocks.extend(added)
         start, node.end = node.end, end
         self._publish_seq = self.seq + 1
-        tokens = pack_tokens(request.all_token_ids[start:end])
+        tokens = pack_request_tokens(request, start, end)
         self._emit(lambda seq: NodeExtended(seq, node.node_id, start, end, tokens))
         return node
 
@@ -819,6 +844,7 @@ class SessionKVCacheManager(KVCacheManager):
         self._attached.pop(request_id, None)
         self._lineage.pop(request_id, None)
         self._own.pop(request_id, None)
+        self._stops.pop(request_id, None)
         super().free(request)
         if self._orphans:
             self._free_orphans()
@@ -909,6 +935,14 @@ class SessionKVCacheManager(KVCacheManager):
         binding = request.session_binding
         if self.protect_waiting and binding is not None and binding.candidates:
             self._waiting[request.request_id] = binding.candidates[0].node_id
+        if self.save_prompt_end and binding is not None:
+            for node_id, tail in binding.overshoot:
+                if tail <= _MAX_PROMPT_TAIL and self._kind.get(node_id) == "prompt_end":
+                    # The next turn kept all of an earlier prompt but its last
+                    # `tail` tokens: a chat template's generation prompt that
+                    # history does not repeat (an empty reasoning block).
+                    self._prompt_tails[tail] += 1
+                    break
 
     def _evict(self, num_blocks: int) -> bool:
         """Free blocks of the least recently used idle node: its exclusive tail,

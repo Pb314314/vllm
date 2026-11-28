@@ -1351,3 +1351,86 @@ def test_attention_candidates_prefer_states_reaching_the_match():
     path, matched = resolver._match(None, pack_tokens(tokens + [5]), 1000)
     candidates = resolver._candidates(path, matched)
     assert candidates[0] == Candidate(NodeId(1, 1), 1000)
+
+
+def _image(identifier: str, offset: int, length: int):
+    from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+
+    return MultiModalFeatureSpec(
+        data=None,
+        modality="image",
+        identifier=identifier,
+        mm_position=PlaceholderRange(offset=offset, length=length),
+    )
+
+
+IMAGE_TOKEN = 9
+
+
+class _TextScheduled(Request):
+    """The harness model has no encoder: placeholders are scheduled as text."""
+
+    num_encoder_inputs = property(lambda self: 0)  # type: ignore[assignment]
+
+
+def _add_with_images(h: Harness, prefix: list[int], images: list[str], suffix):
+    tokens, features = list(prefix), []
+    for identifier in images:
+        features.append(_image(identifier, len(tokens), 40))
+        tokens += [IMAGE_TOKEN] * 40
+    tokens += suffix
+    params = SamplingParams(max_tokens=3, ignore_eos=True)
+    params.update_from_generation_config({}, EOS_TOKEN_ID)
+    request = _TextScheduled(f"m{h._next}", tokens, params, None, mm_features=features)
+    h._next += 1
+    request.session_binding = h.resolver.resolve(request)
+    h.sched.add_request(request)
+    return request
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_multimodal_prompts_match_only_as_far_as_their_media(hybrid: bool):
+    """Prompts with the same placeholder tokens but different images share
+    nothing past the first image they differ in; the same image is reused."""
+    import vllm.v1.session.resolver as resolver
+
+    prefix = list(range(100, 132))
+    h = Harness(hybrid=hybrid)
+    first = _add_with_images(h, prefix, ["cat"], list(range(200, 230)))
+    h.run(first)
+    for images, expected in ((["dog"], 32), (["cat"], 32 + 40 + 30)):
+        tokens = list(prefix) + [IMAGE_TOKEN] * 40 + list(range(200, 230))
+        request = Request(
+            request_id=f"q{images[0]}{hybrid}",
+            prompt_token_ids=tokens + [7, 8],
+            sampling_params=first.sampling_params,
+            pooling_params=None,
+            mm_features=[_image(images[0], 32, 40)],
+        )
+        binding = h.resolver.resolve(request)
+        best = max((c.length for c in binding.candidates), default=0)
+        reach = expected if hybrid else expected - expected % BLOCK
+        if images == ["dog"] and hybrid:
+            # A hybrid state resumes only at its commit points.
+            reach = 0
+        assert best <= expected and resolver.cut_to_item_start(request, best) == best
+        assert best >= reach
+
+
+def test_hybrid_learns_the_prompt_tail_later_turns_drop():
+    """Chat templates can end a prompt with tokens history does not repeat
+    (an empty reasoning block). Once turns show it, hybrid prompt-end states
+    are saved before that tail, so the next turn resumes there."""
+    gen_prompt = [5, 6, 7, 8]
+    h = Harness(hybrid=True)
+    base = list(range(100, 400))
+    first = h.add(base + gen_prompt, max_tokens=3)
+    h.run(first)
+    turn = base + list(range(500, 540))
+    second = h.add(turn + gen_prompt, max_tokens=3)
+    h.run(second)
+    assert h.store._prompt_tail() == len(gen_prompt)
+    third = h.add(turn + list(range(600, 640)) + gen_prompt)
+    h.step()
+    assert h.cached[third.request_id] == len(turn)
+    h.run(third)
