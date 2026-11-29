@@ -1218,6 +1218,12 @@ class Scheduler(SchedulerInterface):
                     ):
                         skip_request(request_queue)
                         continue
+                    if (
+                        self.cache_config.session_cache
+                        and self.kv_cache_manager.wait_for_live_sessions(request)  # type: ignore[attr-defined]
+                    ):
+                        skip_request(request_queue)
+                        continue
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:

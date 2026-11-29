@@ -24,7 +24,7 @@ import math
 import os
 import secrets
 import time
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from typing import Any
@@ -290,6 +290,20 @@ class SessionKVCacheManager(KVCacheManager):
         # sessions come back to evicted states (`_thrashing`): where nothing
         # thrashes it would only delay admissions.
         self.state_reserve = float(os.environ.get("VLLM_SESSION_STATE_RESERVE", "0.7"))
+        # Admission policy under memory pressure (experiment knob): "liveness"
+        # lets a request that starts a new session evict only the states of
+        # inactive sessions and keeps `live_budget` of the pool for live
+        # sessions and running requests; "reserve" is the idle-state reserve.
+        self.admission = os.environ.get("VLLM_SESSION_ADMISSION", "reserve")
+        self.live_budget = float(os.environ.get("VLLM_SESSION_LIVE_BUDGET", "0.9"))
+        self._clock = time.monotonic
+        # When each node was last used (LRU order of `nodes` is the same).
+        self._touched: dict[NodeId, float] = {}
+        # Idle gaps after which sessions came back, newest last; a session
+        # idle for twice their 95th percentile is taken as inactive.
+        self._return_gaps: deque[float] = deque(maxlen=512)
+        self._horizon: float | None = None
+        self._new_sessions_wait = False
         # Block-aligned checkpoints made for new prefixes, how many were resumed
         # from, and those not yet resumed from.
         self._aligned_made = 0
@@ -464,6 +478,7 @@ class SessionKVCacheManager(KVCacheManager):
         if self._occupancy_interval and time.monotonic() >= self._next_occupancy:
             self._next_occupancy = time.monotonic() + self._occupancy_interval
             self._log_occupancy()
+        self._new_sessions_wait = False
         self._unsettled.clear()
         self._copy_sources.clear()
         self._scheduled_from.clear()
@@ -633,7 +648,9 @@ class SessionKVCacheManager(KVCacheManager):
             kind = self._kind.get(node.node_id)
             if kind is not None:
                 self._lineage[request.request_id] = kind
-            self.nodes.move_to_end(node.node_id)
+            if lost is False and node.node_id in self._touched:
+                self._note_return(self._clock() - self._touched[node.node_id])
+            self._touch(node.node_id)
             self.num_attached_requests += 1
             self.num_attached_tokens += length
         self._scheduled_from[request.request_id] = num_scheduled_end - num_new_tokens
@@ -745,6 +762,7 @@ class SessionKVCacheManager(KVCacheManager):
         node = _Node(node_id, end, blocks, commit_points)
         self._next_node_id += 1
         self.nodes[node.node_id] = node
+        self._touched[node.node_id] = self._clock()
         self._own[request.request_id] = node
         self._publish_seq = self.seq + 1
         tokens = pack_request_tokens(request, 0, end)
@@ -991,7 +1009,7 @@ class SessionKVCacheManager(KVCacheManager):
                 # A state is published when its prefill starts but used until
                 # its request stops; count recency from then, as prefix caching
                 # does by freeing a request's blocks to the LRU tail.
-                self.nodes.move_to_end(node_id)
+                self._touch(node_id)
                 node = self.nodes[node_id]
                 if node.commit_points is None:
                     # Attention-only states resume only at aligned positions:
@@ -1036,7 +1054,7 @@ class SessionKVCacheManager(KVCacheManager):
                     # reply's KV, and losing it costs only recomputing the
                     # reply; the prompt-end state holds little and is the only
                     # one a turn that drops the reply can resume from.
-                    self.nodes.move_to_end(prompt_end)
+                    self._touch(prompt_end)
             self._emit(lambda seq: RequestFinished(seq, request_id, node_id))
             # The state the request attached to: a prompt-end or divergence
             # copy saved meanwhile replaces it in `_resumed`.
@@ -1130,6 +1148,81 @@ class SessionKVCacheManager(KVCacheManager):
             self._reserving = reserving
         return self._reserving
 
+    def _touch(self, node_id: NodeId) -> None:
+        self.nodes.move_to_end(node_id)
+        self._touched[node_id] = self._clock()
+
+    def _note_return(self, gap: float) -> None:
+        self._return_gaps.append(gap)
+        if len(self._return_gaps) >= 32 and len(self._return_gaps) % 16 == 0:
+            gaps = sorted(self._return_gaps)
+            self._horizon = 2 * gaps[int(0.95 * (len(gaps) - 1))]
+
+    def wait_for_live_sessions(self, request: Request) -> bool:
+        """Whether a waiting request that starts a new session should stay
+        queued (later turns of live sessions behind it still go): it would
+        take blocks live sessions' states hold, or the headroom running
+        requests grow into."""
+        binding = request.session_binding
+        if (
+            self.admission != "liveness"
+            or request.num_computed_tokens
+            or request.num_preemptions
+            or (binding is not None and binding.lost_state is not None)
+            or not next(iter(self.coordinator.single_type_managers)).req_to_blocks
+        ):
+            return False
+        # Within a step nothing frees up: once one new session waits, the
+        # rest do too, without rescanning the states.
+        if not self._new_sessions_wait and self._room_for_new_session(
+            self._prompt_blocks(request)
+        ):
+            return False
+        self._new_sessions_wait = True
+        self._count("admission_waits_for_live_sessions")
+        return True
+
+    def _prompt_blocks(self, request: Request) -> int:
+        return sum(
+            cdiv(request.num_prompt_tokens, size)
+            for size, m in zip(self.block_sizes, self.coordinator.single_type_managers)
+            if self._positional(m) and not self._stateful(m)
+        )
+
+    def _room_for_new_session(self, num_blocks: int) -> bool:
+        """Whether a request starting a new session fits in free blocks and
+        blocks only inactive sessions' states hold, leaving `live_budget` of
+        the pool to live sessions and running requests. Until sessions are
+        seen coming back, every idle state counts as inactive."""
+        if self._horizon is None:
+            return True
+        pool = self.block_pool.num_gpu_blocks
+        headroom = (1 - self.live_budget) * pool
+        free = self.block_pool.get_num_free_blocks()
+        need = num_blocks + headroom - free
+        if need <= 0:
+            return True
+        stale = self._clock() - self._horizon
+        protected = self._protected()
+        blocks = self.block_pool.blocks
+        seen: set[int] = set()
+        for node in self.nodes.values():
+            if self._touched.get(node.node_id, 0.0) > stale:
+                break
+            if node.node_id in protected:
+                continue
+            for group in node.blocks:
+                for b in group:
+                    if (
+                        not b.is_null
+                        and b.block_id not in seen
+                        and self._held[b.block_id] == blocks[b.block_id].ref_cnt
+                    ):
+                        seen.add(b.block_id)
+            if len(seen) >= need:
+                return True
+        return False
+
     def _ensure_free_blocks(self, num_blocks: int) -> bool:
         """Evict idle states only if that makes room for `num_blocks`."""
         deficit = num_blocks - self.block_pool.get_num_free_blocks()
@@ -1137,6 +1230,7 @@ class SessionKVCacheManager(KVCacheManager):
             return True
         if (
             self._admitting
+            and self.admission == "reserve"
             and self._thrashing()
             and len(self._held) - deficit
             < self.state_reserve * self.block_pool.num_gpu_blocks
@@ -1346,6 +1440,7 @@ class SessionKVCacheManager(KVCacheManager):
 
     def _remove(self, node: _Node) -> None:
         del self.nodes[node.node_id]
+        self._touched.pop(node.node_id, None)
         self._kind.pop(node.node_id, None)
         self._aligned_nodes.discard(node.node_id)
         self._prompt_tail_tokens.pop(node.node_id, None)

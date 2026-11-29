@@ -1683,3 +1683,56 @@ def test_ghost_paths_do_not_count_as_shared_prefix():
     binding = request.session_binding
     assert binding.lost_state
     assert binding.match_length == 0 and not binding.candidates
+
+
+def test_inactive_horizon_is_learned_from_session_return_gaps():
+    """Sessions that came back after about one second of idling make states
+    idle for over twice that inactive."""
+    h = Harness(num_blocks=8000, hybrid=True)
+    now = [0.0]
+    h.store._clock = lambda: now[0]
+    first = [
+        h.add(
+            [30000 + 1000 * i + t for t in range(64)], max_tokens=2, session_id=f"s{i}"
+        )
+        for i in range(48)
+    ]
+    h.run(*first, max_steps=500)
+    now[0] += 1.0
+    second = [
+        h.add(list(r.all_token_ids) + [7], max_tokens=2, session_id=f"s{i}")
+        for i, r in enumerate(first)
+    ]
+    h.run(*second, max_steps=500)
+    assert h.store._horizon == pytest.approx(2.0, abs=0.1)
+
+
+def test_new_session_waits_instead_of_evicting_live_sessions(monkeypatch):
+    """Under memory pressure a request that starts a new session evicts only
+    inactive sessions' states and otherwise waits; a later turn of a live
+    session still runs."""
+    monkeypatch.setenv("VLLM_SESSION_ADMISSION", "liveness")
+    h = Harness(num_blocks=200, hybrid=True)
+    store = h.store
+    now = [0.0]
+    store._clock = lambda: now[0]
+    live = [
+        h.add(
+            [30000 + 1000 * i + t for t in range(160)], max_tokens=2, session_id=f"s{i}"
+        )
+        for i in range(12)
+    ]
+    h.run(*live, max_steps=500)
+    store._horizon = 10.0
+    long = h.add([90000 + t for t in range(16)], max_tokens=200)
+    h.step()
+    newcomer = h.add([70000 + t for t in range(400)], max_tokens=2, session_id="new")
+    for _ in range(5):
+        h.step()
+    assert newcomer.num_computed_tokens == 0
+    assert store._debug_counts.get("admission_waits_for_live_sessions")
+    returning = h.add(list(live[0].all_token_ids) + [7], max_tokens=2, session_id="s0")
+    h.run(returning, max_steps=50)
+    now[0] += 20.0
+    h.run(newcomer, max_steps=100)
+    assert long.num_computed_tokens > 0
