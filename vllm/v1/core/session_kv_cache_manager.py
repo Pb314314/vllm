@@ -279,12 +279,19 @@ class SessionKVCacheManager(KVCacheManager):
         )
         self._next_occupancy = 0.0
         self._debug_counts: dict[str, int] = {}
-        # Thrashing control (experiment knob, off by default until tuned):
+        # Thrashing control (experiment knob; 0.7 from a GPU sweep: no loss where
+        # nothing thrashes, +25% over prefix caching on GLM-5.3 + MTP5):
         # while other requests run, a request that starts may not evict idle
         # states below this share of the block pool; it waits for the running
         # requests instead of evicting sessions about to come back. Only once
         # sessions are seen resuming (single-turn traffic never pays for it).
-        self.state_reserve = float(os.environ.get("VLLM_SESSION_STATE_RESERVE", "0"))
+        self.state_reserve = float(os.environ.get("VLLM_SESSION_STATE_RESERVE", "0.7"))
+        # Block-aligned checkpoints made for new prefixes, how many were resumed
+        # from, and those not yet resumed from.
+        self._aligned_made = 0
+        self._aligned_used = 0
+        self._aligned_nodes: set[NodeId] = set()
+        self._aligned_asks = 0
         self._session_resumes = 0
         self._admitting = False
         # Tests and model bring-up: any unexpected fallback is an error.
@@ -426,7 +433,9 @@ class SessionKVCacheManager(KVCacheManager):
                 if resume < p < request.num_prompt_tokens
             )
         if found is None:
-            request.checkpoint_block = self.checkpoint_block
+            request.checkpoint_block = (
+                self.checkpoint_block if self._aligned_checkpoints_pay() else 0
+            )
             return self.empty_kv_cache_blocks, 0, checkpoint
         request.checkpoint_block = 0
 
@@ -584,6 +593,9 @@ class SessionKVCacheManager(KVCacheManager):
             self._resumed[request.request_id] = (node, length)
             self._attach_point[request.request_id] = (node, length)
             self._attached[request.request_id] = node.node_id
+            if node.node_id in self._aligned_nodes:
+                self._aligned_used += 1
+                self._aligned_nodes.discard(node.node_id)
             kind = self._kind.get(node.node_id)
             if kind is not None:
                 self._lineage[request.request_id] = kind
@@ -623,6 +635,14 @@ class SessionKVCacheManager(KVCacheManager):
             )
             if not sealed:
                 self._seal_fallback("checkpoint", checkpoint is None)
+            if (
+                sealed
+                and request.checkpoint_block
+                and boundary % request.checkpoint_block == 0
+                and boundary not in (prefill_end, request.shared_prefix_boundary)
+            ):
+                self._aligned_made += 1
+                self._aligned_nodes.add(checkpoint.node_id)
             if sealed and boundary == prefill_end:
                 self._prompt_end[request.request_id] = checkpoint.node_id
                 prompt = request.prompt_token_ids or ()
@@ -1090,6 +1110,19 @@ class SessionKVCacheManager(KVCacheManager):
                     del self._held[block.block_id]
         self.block_pool.free_blocks(reversed(blocks))
 
+    def _aligned_checkpoints_pay(self) -> bool:
+        """Block-aligned checkpoints for new prefixes cost a prefill stop each;
+        keep making them while other requests resume from them (shared system
+        prompts), not under traffic whose prompts share nothing (random or
+        one-off prompts): after 32 made, at least 1 in 20 must be resumed. One
+        new prefix in 20 still gets them, so the rate can recover."""
+        self._aligned_asks += 1
+        return (
+            self._aligned_made < 32
+            or 20 * self._aligned_used >= self._aligned_made
+            or self._aligned_asks % 20 == 0
+        )
+
     def _protected(self) -> set[NodeId]:
         """Nodes eviction must keep: the attach being allocated, whose blocks
         the request does not hold yet, and the nodes running requests write."""
@@ -1258,6 +1291,7 @@ class SessionKVCacheManager(KVCacheManager):
     def _remove(self, node: _Node) -> None:
         del self.nodes[node.node_id]
         self._kind.pop(node.node_id, None)
+        self._aligned_nodes.discard(node.node_id)
         self._prompt_tail_tokens.pop(node.node_id, None)
         other = self._alternate.pop(node.node_id, None)
         if other is not None:

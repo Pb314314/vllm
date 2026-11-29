@@ -1603,3 +1603,17 @@ def test_state_reserve_does_not_throttle_single_turn_traffic(monkeypatch, reserv
         assert steps < 200
     assert h.store._session_resumes == 0
     assert "admission_waits_for_reserve" not in h.store._debug_counts
+
+
+def test_hybrid_aligned_checkpoints_stop_when_nobody_resumes_them():
+    """Block-aligned checkpoints cost a prefill stop; when prompts share
+    nothing, the store stops making them (no extra step per request)."""
+    h = Harness(hybrid=True)
+    requests = [
+        h.add([20000 + 1000 * i + t for t in range(100)], max_tokens=1)
+        for i in range(40)
+    ]
+    h.run(*requests, max_steps=400)
+    store = h.store
+    # 32 to learn, then one new prefix in 20.
+    assert 32 <= store._aligned_made <= 33 and store._aligned_used == 0
