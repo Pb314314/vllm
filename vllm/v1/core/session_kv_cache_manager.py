@@ -95,6 +95,23 @@ def hinted_positions(request: Request) -> tuple[int, ...]:
     )
 
 
+# Admission under memory pressure, chosen on GB200 (GLM-5.3, DeepSeek-V4.1,
+# MiMo-V2.6; same-node mirrored runs). Both apply only while sessions keep
+# coming back to states eviction removed, or once the client releases the
+# sessions it ends; traffic that does not thrash is admitted as with prefix
+# caching.
+# - A request that starts a new session waits (later turns of live sessions
+#   go ahead) unless free blocks and blocks only inactive sessions' states
+#   hold cover its prompt and leave this share of the pool to live sessions
+#   and running requests: +17-20% on GLM-5.3 RL, +19-25% on GLM-5.3 agents at
+#   N=256, at the cost of new sessions' first turns queueing.
+_LIVE_BUDGET = 0.9
+# - While other requests run, a request that starts may not evict idle states
+#   below this share of the pool; it waits for the running requests (+21% over
+#   prefix caching on GLM-5.3 + MTP5, where running requests' speculative state
+#   alone overflows the pool).
+_STATE_RESERVE = 0.7
+
 # Seconds between recomputing usage and session pressure, which scan every
 # held block.
 _STATS_INTERVAL_S = 5.0
@@ -287,35 +304,12 @@ class SessionKVCacheManager(KVCacheManager):
         # Per-interval scheduling profile logged with the occupancy (same knob).
         self._step_profile: Counter[str] = Counter()
         self._usage = 0.0
-        self._usage_at = -1.0
+        self._idle_blocks = 0
+        self._stats_at = -math.inf
         # Blocks reported in KV cache events: their hash and group.
         self._reported: dict[int, tuple[ExternalBlockHash, int]] = {}
-        self._pressure: dict[str, float] | None = None
-        self._pressure_at = -1.0
+        self._pressure: dict[str, float] = {}
         self._debug_counts: dict[str, int] = {}
-        # Thrashing control (experiment knob; 0.7 from a GPU sweep: no loss where
-        # nothing thrashes, +25% over prefix caching on GLM-5.3 + MTP5):
-        # while other requests run, a request that starts may not evict idle
-        # states below this share of the block pool; it waits for the running
-        # requests instead of evicting sessions about to come back. Only while
-        # sessions come back to evicted states (`_thrashing`): where nothing
-        # thrashes it would only delay admissions.
-        self.state_reserve = float(os.environ.get("VLLM_SESSION_STATE_RESERVE", "0.7"))
-        # Admission policy under memory pressure (experiment knob): "liveness"
-        # lets a request that starts a new session evict only the states of
-        # inactive sessions and keeps `live_budget` of the pool for live
-        # sessions and running requests, waiting at most half the learned
-        # inactivity horizon; "reserve" is the idle-state reserve, which holds
-        # back every admission while sessions lose states; "both" applies both
-        # only while sessions lose states.
-        self.admission = os.environ.get("VLLM_SESSION_ADMISSION", "reserve")
-        self.live_budget = float(os.environ.get("VLLM_SESSION_LIVE_BUDGET", "0.9"))
-        # Longest a new session waits, in learned inactivity horizons; 0 waits
-        # as long as live sessions fill the pool (best throughput, but new
-        # sessions' first turns queue).
-        self.new_session_max_wait = float(
-            os.environ.get("VLLM_SESSION_NEW_SESSION_MAX_WAIT", "0.5")
-        )
         self._clock = time.monotonic
         # When each node was last used (LRU order of `nodes` is the same).
         self._touched: dict[NodeId, float] = {}
@@ -1209,8 +1203,7 @@ class SessionKVCacheManager(KVCacheManager):
         requests grow into."""
         binding = request.session_binding
         if (
-            self.admission not in ("liveness", "both")
-            or request.num_computed_tokens
+            request.num_computed_tokens
             or request.num_preemptions
             or (binding is not None and binding.lost_state is not None)
             or not next(iter(self.coordinator.single_type_managers)).req_to_blocks
@@ -1219,21 +1212,8 @@ class SessionKVCacheManager(KVCacheManager):
             # Without releases, finished sessions look live until they age
             # out; only sessions coming back to evicted states show that live
             # states are what the pool lacks.
-            or (
-                self.admission == "both"
-                and not self._releases_seen
-                and not self._thrashing()
-            )
+            or (not self._releases_seen and not self._thrashing())
         ):
-            return False
-        if (
-            self.new_session_max_wait > 0
-            and self._horizon is not None
-            and time.time() - request.arrival_time
-            > self.new_session_max_wait * self._horizon
-        ):
-            # Waited as long as sessions typically idle between turns: no
-            # new session starves behind live ones.
             return False
         # Within a step nothing frees up: once one new session waits, the
         # rest do too, without rescanning the states.
@@ -1254,13 +1234,13 @@ class SessionKVCacheManager(KVCacheManager):
 
     def _room_for_new_session(self, num_blocks: int) -> bool:
         """Whether a request starting a new session fits in free blocks and
-        blocks only inactive sessions' states hold, leaving `live_budget` of
+        blocks only inactive sessions' states hold, leaving `_LIVE_BUDGET` of
         the pool to live sessions and running requests. Until sessions are
         seen coming back, every idle state counts as inactive."""
         if self._horizon is None:
             return True
         pool = self.block_pool.num_gpu_blocks
-        headroom = (1 - self.live_budget) * pool
+        headroom = (1 - _LIVE_BUDGET) * pool
         free = self.block_pool.get_num_free_blocks()
         need = num_blocks + headroom - free
         if need <= 0:
@@ -1293,10 +1273,9 @@ class SessionKVCacheManager(KVCacheManager):
             return True
         if (
             self._admitting
-            and self.admission in ("reserve", "both")
             and self._thrashing()
             and len(self._held) - deficit
-            < self.state_reserve * self.block_pool.num_gpu_blocks
+            < _STATE_RESERVE * self.block_pool.num_gpu_blocks
         ):
             self._count("admission_waits_for_reserve")
             return False
@@ -1670,27 +1649,24 @@ class SessionKVCacheManager(KVCacheManager):
             raise RuntimeError(f"Session KV cache fallback: {reason}")
 
     def _log_occupancy(self) -> None:
-        """Where the block pool goes (debug knob VLLM_SESSION_OCCUPANCY_S):
-        blocks only states hold, blocks running requests hold, free blocks."""
-        running: set[int] = set()
-        for manager in self.coordinator.single_type_managers:
-            for blocks in manager.req_to_blocks.values():
-                running.update(b.block_id for b in blocks if not b.is_null)
-        held = {b.block_id for n in self.nodes.values() for g in n.blocks for b in g}
+        """Where the block pool goes (debug knob VLLM_SESSION_OCCUPANCY_S)."""
+        self._refresh_stats()
         logger.info(
-            "Session KV occupancy: free %d, states only %d, running %d "
-            "(shared with states %d), requests %d, nodes %d, %s",
+            "Session KV occupancy: free %d, idle states only %d, running %d, "
+            "requests %d, nodes %d, %s",
             self.block_pool.get_num_free_blocks(),
-            len(held - running),
-            len(running),
-            len(held & running),
+            self._idle_blocks,
+            self.block_pool.num_gpu_blocks
+            - 1
+            - self.block_pool.get_num_free_blocks()
+            - self._idle_blocks,
             len(next(iter(self.coordinator.single_type_managers)).req_to_blocks),
             len(self.nodes),
             self._debug_counts,
         )
         logger.info(
             "Session KV pressure: %s",
-            {k: round(v, 3) for k, v in self._compute_pressure().items()},
+            {k: round(v, 3) for k, v in self._pressure.items()},
         )
         steps = self._step_profile.pop("steps", 0)
         if steps:
@@ -1701,48 +1677,42 @@ class SessionKVCacheManager(KVCacheManager):
             )
         self._step_profile.clear()
 
-    def session_pressure(self) -> dict[str, float]:
-        """What an agentic or RL client can steer concurrency by: idle states
-        used within the learned inactivity horizon (all of them until one is
-        learned), the share of the pool they and running requests hold, and
-        the share of recent session turns that came back to an evicted state
-        (refreshed every few seconds)."""
-        now = time.monotonic()
-        if self._pressure is None or now - self._pressure_at >= _STATS_INTERVAL_S:
-            self._pressure_at = now
-            self._pressure = self._compute_pressure()
-        return self._pressure
-
-    def _compute_pressure(self) -> dict[str, float]:
-        stale = -math.inf if self._horizon is None else self._clock() - self._horizon
+    def _refresh_stats(self) -> None:
+        """One pass over the held blocks and the recently used nodes, for
+        usage and session pressure."""
+        self._stats_at = time.monotonic()
         blocks = self.block_pool.blocks
-        live_nodes = 0
-        live: set[int] = set()
+        self._idle_blocks = sum(
+            held == blocks[block_id].ref_cnt for block_id, held in self._held.items()
+        )
+        stale = -math.inf if self._horizon is None else self._clock() - self._horizon
+        live_states = 0
         for node in reversed(self.nodes.values()):
             if self._touched.get(node.node_id, 0.0) <= stale:
                 break
-            live_nodes += 1
-            live.update(
-                b.block_id
-                for group in node.blocks
-                for b in group
-                if not b.is_null
-                and self._held[b.block_id] == blocks[b.block_id].ref_cnt
-            )
+            live_states += 1
         total = self.block_pool.num_gpu_blocks - 1
-        idle_total = sum(
-            held == blocks[block_id].ref_cnt for block_id, held in self._held.items()
-        )
-        running = total - self.block_pool.get_num_free_blocks() - idle_total
+        used = total - self.block_pool.get_num_free_blocks() - self._idle_blocks
+        self._usage = max(0.0, used / total) if total > 0 else 0.0
         outcomes = self._resume_outcomes
-        return {
-            "live_states": live_nodes,
-            "live_working_set": (running + len(live)) / total if total else 0.0,
+        self._pressure = {
+            "live_states": live_states,
+            "idle_states": self._idle_blocks / total if total > 0 else 0.0,
             "lost_state_rate": (
                 outcomes[True] / outcomes.total() if outcomes.total() else 0.0
             ),
             "inactive_after_s": self._horizon or 0.0,
         }
+
+    def session_pressure(self) -> dict[str, float]:
+        """What an agentic or RL client can steer concurrency by: idle states
+        used within the learned inactivity horizon (all of them until one is
+        learned), the share of the pool idle states hold (running requests'
+        share is the KV cache usage), and the share of recent session turns
+        that came back to an evicted state (refreshed every few seconds)."""
+        if time.monotonic() - self._stats_at >= _STATS_INTERVAL_S:
+            self._refresh_stats()
+        return self._pressure
 
     @property
     def usage(self) -> float:
@@ -1750,17 +1720,8 @@ class SessionKVCacheManager(KVCacheManager):
         hold count as free, as prefix caching counts its cached blocks: they
         go to whatever needs them (refreshed every few seconds: counting
         scans every held block)."""
-        now = time.monotonic()
-        if now - self._usage_at >= _STATS_INTERVAL_S:
-            self._usage_at = now
-            total = self.block_pool.num_gpu_blocks - 1
-            blocks = self.block_pool.blocks
-            idle = sum(
-                held == blocks[block_id].ref_cnt
-                for block_id, held in self._held.items()
-            )
-            used = total - self.block_pool.get_num_free_blocks() - idle
-            self._usage = max(0.0, used / total) if total > 0 else 0.0
+        if time.monotonic() - self._stats_at >= _STATS_INTERVAL_S:
+            self._refresh_stats()
         return self._usage
 
     def session_stats(self) -> dict[str, int]:

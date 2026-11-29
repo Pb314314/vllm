@@ -642,11 +642,12 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                     ),
                 ),
                 (
-                    "live_working_set",
-                    "vllm:session_live_working_set_perc",
+                    "idle_states",
+                    "vllm:session_idle_states_perc",
                     (
-                        "Session KV cache: share of the pool running requests and "
-                        "live sessions' states hold. 1 means 100 percent."
+                        "Session KV cache: share of the pool only idle session "
+                        "states hold (running requests' share is "
+                        "vllm:kv_cache_usage_perc). 1 means 100 percent."
                     ),
                 ),
                 (

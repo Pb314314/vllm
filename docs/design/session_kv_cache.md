@@ -132,14 +132,20 @@ finishes and its session moves on, the earlier state is dropped. A conversation 
 keeps one state per branch, not one per turn. Hybrid states are kept: each holds the only
 saved state at its position.
 
-While other requests run, a request that starts may not evict idle states below 70% of the
-block pool (`VLLM_SESSION_STATE_RESERVE`, an experiment knob; `0` disables it); it waits for
-the running requests instead. Without it, under memory pressure new admissions evicted idle
-sessions' states whole, those sessions came back to full recomputes, and the running set
-collapsed (seen with hybrid models and speculative decoding). It applies only while sessions
-come back to states eviction removed (over 5% of recent session turns, until under 1%): the
-resolver keeps the paths of evicted idle sessions' states, without KV, to recognize them.
-Traffic that does not thrash keeps its full concurrency.
+Admission under memory pressure acts only while sessions keep coming back to states eviction
+removed (over 5% of recent session turns, until under 1%; the resolver keeps the paths of
+evicted idle sessions' states, without KV, to recognize them), or once the client releases
+the sessions it ends, which tells which idle states are still live. Traffic that does not
+thrash is admitted as with prefix caching. Two rules then apply:
+
+- A request that starts a new session waits in the queue, while later turns of live sessions
+  behind it go ahead, unless free blocks and blocks only inactive sessions' states hold
+  cover its prompt and leave 90% of the pool to live sessions and running requests. A state
+  is inactive once idle for twice the 95th percentile of the gaps after which sessions came
+  back. This keeps the live working set in memory; new sessions' first turns queue instead.
+- While other requests run, a request that starts may not evict idle states below 70% of
+  the pool; it waits for the running requests. This covers running requests whose
+  speculative state alone overflows the pool.
 
 Removing a node frees only the blocks no other node holds. An earlier state of a
 conversation therefore frees its saved recurrent state, while later states keep resuming the
@@ -200,8 +206,8 @@ block pool goes (free, idle states, running requests) at that interval. KV cache
 prefix caching, whose cached blocks count as free. Three gauges report session pressure, for
 clients that steer their own concurrency (RL rollouts, agent runners):
 `vllm:session_live_states` (idle states used within the learned inactivity horizon),
-`vllm:session_live_working_set_perc` (the share of the pool running requests and those
-states hold) and `vllm:session_lost_state_rate` (recent session turns that came back to a
+`vllm:session_idle_states_perc` (the share of the pool only idle states hold; running
+requests' share is `vllm:kv_cache_usage_perc`) and `vllm:session_lost_state_rate` (recent session turns that came back to a
 state eviction had removed).
 
 ## Group kinds

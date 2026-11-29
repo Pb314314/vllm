@@ -1590,12 +1590,10 @@ def test_hybrid_hinted_system_prompt_end_resumes_from_the_second_request():
     h.run(second)
 
 
-@pytest.mark.parametrize("reserve", ["0", "0.9"])
-def test_state_reserve_does_not_throttle_single_turn_traffic(monkeypatch, reserve):
+def test_state_reserve_does_not_throttle_single_turn_traffic():
     """The admission reserve for idle states applies only once sessions are
     seen resuming: single-turn traffic, whose states are never reused, keeps
     its full concurrency."""
-    monkeypatch.setenv("VLLM_SESSION_STATE_RESERVE", reserve)  # 0.9: enabled
     h = Harness(num_blocks=64)
     requests = [
         h.add([10000 * (i + 1) + t for t in range(100)], max_tokens=4)
@@ -1656,7 +1654,6 @@ def test_state_reserve_engages_only_when_sessions_return_to_evicted_states(
     """The reserve delays admissions, so it applies only while sessions come
     back to states eviction removed; with room for every session it stays
     off. (Hybrid states are evicted whole; attention-only ones are trimmed.)"""
-    monkeypatch.setenv("VLLM_SESSION_STATE_RESERVE", "0.7")
     roomy = Harness(num_blocks=8000, hybrid=True)
     _two_turn_sessions(roomy, 48, 512, ids)
     assert roomy.store._resume_outcomes[True] == 0
@@ -1713,9 +1710,10 @@ def test_new_session_waits_instead_of_evicting_live_sessions(monkeypatch):
     """Under memory pressure a request that starts a new session evicts only
     inactive sessions' states and otherwise waits; a later turn of a live
     session still runs."""
-    monkeypatch.setenv("VLLM_SESSION_ADMISSION", "liveness")
     h = Harness(num_blocks=200, hybrid=True)
     store = h.store
+    # The client releases the sessions it ends, so the others are live.
+    store._releases_seen = True
     now = [0.0]
     store._clock = lambda: now[0]
     live = [
@@ -1774,13 +1772,13 @@ def test_usage_counts_idle_states_as_free():
     r = h.add([10 + t for t in range(320)], max_tokens=1)
     h.run(r)
     assert h.store.block_pool.get_usage() > 0.05
-    h.store._usage_at = -1.0
+    h.store._refresh_stats()
     assert h.store.usage == 0.0
 
 
-def test_session_pressure_reports_live_states_and_working_set():
+def test_session_pressure_reports_live_states_and_idle_share():
     """Idle states used within the inactivity horizon count as live; older
-    ones do not, and their blocks leave the live working set."""
+    ones do not. Idle states' share of the pool counts them all."""
     h = Harness(num_blocks=400, hybrid=True)
     now = [0.0]
     h.store._clock = lambda: now[0]
@@ -1790,37 +1788,13 @@ def test_session_pressure_reports_live_states_and_working_set():
     second = h.add([40000 + t for t in range(160)], max_tokens=2, session_id="b")
     h.run(second)
     h.store._horizon = 10.0
-    pressure = h.store._compute_pressure()
+    h.store._refresh_stats()
+    pressure = dict(h.store._pressure)
     assert 0 < pressure["live_states"] < len(h.store.nodes)
+    assert pressure["idle_states"] > 0
     h.store._horizon = 1000.0
-    assert (
-        h.store._compute_pressure()["live_working_set"] > pressure["live_working_set"]
-    )
-
-
-def test_new_session_waits_at_most_half_the_inactivity_horizon(monkeypatch):
-    """A new session held back for live sessions is admitted once it has
-    waited as long as sessions typically idle between turns."""
-    monkeypatch.setenv("VLLM_SESSION_ADMISSION", "liveness")
-    h = Harness(num_blocks=200, hybrid=True)
-    store = h.store
-    live = [
-        h.add(
-            [30000 + 1000 * i + t for t in range(160)], max_tokens=2, session_id=f"s{i}"
-        )
-        for i in range(12)
-    ]
-    h.run(*live, max_steps=500)
-    store._horizon = 1e9
-    long = h.add([90000 + t for t in range(16)], max_tokens=200)
-    h.step()
-    newcomer = h.add([70000 + t for t in range(400)], max_tokens=2, session_id="new")
-    h.step()
-    assert newcomer.num_computed_tokens == 0
-    # Still live, but the newcomer has now waited half the horizon.
-    newcomer.arrival_time -= 1e9
-    h.run(newcomer, max_steps=100)
-    assert long.num_computed_tokens > 0
+    h.store._refresh_stats()
+    assert h.store._pressure["live_states"] == len(h.store.nodes)
 
 
 def test_kv_cache_events_report_prefix_caching_block_hashes():
@@ -1878,12 +1852,11 @@ def test_kv_cache_events_report_prefix_caching_block_hashes():
     assert len(removed) == len(set(removed))
 
 
-def test_both_admission_gates_new_sessions_only_while_sessions_lose_states(
+def test_new_sessions_wait_only_while_sessions_lose_states(
     monkeypatch,
 ):
     """In "both" mode a new session waits for live sessions only once
     sessions are seen coming back to evicted states."""
-    monkeypatch.setenv("VLLM_SESSION_ADMISSION", "both")
     h = Harness(num_blocks=200, hybrid=True)
     store = h.store
     live = [
@@ -1902,13 +1875,12 @@ def test_both_admission_gates_new_sessions_only_while_sessions_lose_states(
     assert store.wait_for_live_sessions(newcomer)
 
 
-def test_both_admission_gates_new_sessions_from_the_start_once_clients_release(
+def test_new_sessions_wait_from_the_start_once_clients_release(
     monkeypatch,
 ):
     """A client that releases ended sessions makes every other idle state
     live: in "both" mode new sessions then wait for them without waiting for
     evidence of lost states."""
-    monkeypatch.setenv("VLLM_SESSION_ADMISSION", "both")
     h = Harness(num_blocks=200, hybrid=True)
     store = h.store
     live = [
