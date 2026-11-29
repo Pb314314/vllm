@@ -44,6 +44,21 @@ async def reset_prefix_cache(
     return JSONResponse(content={"success": bool(success)})
 
 
+@router.post("/release_sessions")
+async def release_sessions(raw_request: Request):
+    """With `--session-cache`, free the KV states of client sessions that have
+    ended. Body: `{"session_ids": [...], "cache_salt": null}`.
+
+    Returns `{"freed_blocks": int}`: blocks freed now; blocks other sessions
+    share, or that a running request still writes, go once nothing uses them.
+    """
+    body = await raw_request.json()
+    freed = await engine_client(raw_request).release_sessions(
+        list(body["session_ids"]), body.get("cache_salt")
+    )
+    return JSONResponse(content={"freed_blocks": freed})
+
+
 @router.post("/reset_mm_cache")
 async def reset_mm_cache(raw_request: Request):
     """Reset the multi-modal cache. Note that we currently do not check if the

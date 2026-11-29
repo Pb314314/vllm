@@ -199,6 +199,13 @@ class EngineClient(ABC):
         """Reset the prefix cache and optionally any configured connector cache."""
         ...
 
+    async def release_sessions(
+        self, session_ids: list[str], cache_salt: str | None = None
+    ) -> int:
+        """Free the session KV states of client sessions that have ended
+        (`--session-cache` only); returns the number of KV blocks freed now."""
+        raise NotImplementedError
+
     @abstractmethod
     async def sleep(
         self, level: int = 1, mode: "PauseMode" = "abort", reset_connector: bool = True

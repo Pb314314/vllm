@@ -215,6 +215,11 @@ class EngineCoreClient(ABC):
     ) -> bool:
         raise NotImplementedError
 
+    def release_sessions(
+        self, session_ids: list[str], cache_salt: str | None = None
+    ) -> int:
+        raise NotImplementedError
+
     def reset_encoder_cache(self) -> None:
         raise NotImplementedError
 
@@ -473,6 +478,11 @@ class InprocClient(EngineCoreClient):
         return self.engine_core.reset_prefix_cache(
             reset_running_requests, reset_connector
         )
+
+    def release_sessions(
+        self, session_ids: list[str], cache_salt: str | None = None
+    ) -> int:
+        return self.engine_core.release_sessions(session_ids, cache_salt)
 
     def reset_encoder_cache(self) -> None:
         self.engine_core.reset_encoder_cache()
@@ -1132,6 +1142,11 @@ class SyncMPClient(MPClient):
         return self.call_utility(
             "reset_prefix_cache", reset_running_requests, reset_connector
         )
+
+    def release_sessions(
+        self, session_ids: list[str], cache_salt: str | None = None
+    ) -> int:
+        return self.call_utility("release_sessions", session_ids, cache_salt)
 
     def reset_encoder_cache(self) -> None:
         self.call_utility("reset_encoder_cache")

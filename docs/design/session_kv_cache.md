@@ -149,13 +149,14 @@ state; a preempted request's chunks are not protected, matching prefix caching.
 ## Releasing ended sessions
 
 A caller that knows a session has ended (an RL trajectory, a deleted conversation) can free
-it at once instead of waiting for eviction: `EngineCore.release_sessions(session_ids)`
-takes the client `session_id`s the requests carried. The resolver returns every state those
-sessions published and forgets the sessions. The store removes those states at once, or
-once the running request writing one stops. Blocks other states share, such as a prompt
-shared by a group of rollouts, stay with them. The public
-API (`LLM`, OpenAI server) is not defined yet. Requests without a `session_id` are freed
-only by eviction.
+it at once instead of waiting for eviction: `AsyncLLM.release_sessions(session_ids)`, or
+`POST /release_sessions` with `{"session_ids": [...]}` on a server in development mode
+(`VLLM_SERVER_DEV_MODE=1`), takes the client `session_id`s the requests carried (the
+`X-Session-ID` header). The resolver returns the states those sessions published and forgets
+the sessions. The store removes their own turns' states at once, or once the running request
+writing one stops; a hybrid session's checkpoints (system prompts, divergences) and blocks
+other states share stay for the sessions that use them. Requests without a `session_id` are
+freed only by eviction. A stable public API is not defined yet.
 
 ## Shared prefixes on hybrid models
 

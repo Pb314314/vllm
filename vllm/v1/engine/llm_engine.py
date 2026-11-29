@@ -421,6 +421,13 @@ class LLMEngine:
             reset_running_requests, reset_connector
         )
 
+    def release_sessions(
+        self, session_ids: list[str], cache_salt: str | None = None
+    ) -> int:
+        """Free the session KV states of client sessions that have ended; see
+        `AsyncLLM.release_sessions`."""
+        return self.engine_core.release_sessions(session_ids, cache_salt)
+
     def reset_encoder_cache(self) -> None:
         """Reset the encoder cache to invalidate all cached encoder outputs.
 
