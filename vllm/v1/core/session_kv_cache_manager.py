@@ -279,6 +279,8 @@ class SessionKVCacheManager(KVCacheManager):
             os.environ.get("VLLM_SESSION_OCCUPANCY_S", "0")
         )
         self._next_occupancy = 0.0
+        # Per-interval scheduling profile logged with the occupancy (same knob).
+        self._step_profile: Counter[str] = Counter()
         self._debug_counts: dict[str, int] = {}
         # Thrashing control (experiment knob; 0.7 from a GPU sweep: no loss where
         # nothing thrashes, +25% over prefix caching on GLM-5.3 + MTP5):
@@ -466,6 +468,10 @@ class SessionKVCacheManager(KVCacheManager):
         self._copy_sources.clear()
         self._scheduled_from.clear()
         copies, retained = super().take_kv_cache_block_copies()
+        if self._occupancy_interval:
+            self._step_profile["steps"] += 1
+            self._step_profile["block_copies"] += len(copies)
+            self._step_profile["state_rebuilds"] += len(self._state_copies)
         self._sent_state_copies = [
             (g, tuple(b.block_id for b in slots), n, dst.block_id)
             for g, slots, n, dst in self._state_copies
@@ -594,6 +600,14 @@ class SessionKVCacheManager(KVCacheManager):
         pending, self._pending = self._pending, None
         if new_blocks is None:
             return None
+        if self._occupancy_interval:
+            prefill = request.num_computed_tokens < request.num_prompt_tokens
+            self._step_profile["prefill_rows" if prefill else "decode_rows"] += 1
+            self._step_profile["prefill_tokens" if prefill else "decode_tokens"] += (
+                num_new_tokens
+            )
+            if pending is not None:
+                self._step_profile["resumes"] += 1
         binding = request.session_binding
         lost = binding.lost_state if binding is not None else None
         if (
@@ -1407,6 +1421,14 @@ class SessionKVCacheManager(KVCacheManager):
             len(self.nodes),
             self._debug_counts,
         )
+        steps = self._step_profile.pop("steps", 0)
+        if steps:
+            logger.info(
+                "Session KV steps: %d; per step %s",
+                steps,
+                {k: round(v / steps, 2) for k, v in sorted(self._step_profile.items())},
+            )
+        self._step_profile.clear()
 
     def session_stats(self) -> dict[str, int]:
         held = {b.block_id for n in self.nodes.values() for g in n.blocks for b in g}
