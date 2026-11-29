@@ -298,7 +298,7 @@ class SessionKVCacheManager(KVCacheManager):
         self._aligned_asks = 0
         # Admitted later turns of sessions: whether eviction had removed their
         # session's latest state (True, `SessionBinding.lost_state`) or not,
-        # halved past 256 to follow the workload.
+        # halved past 1024 to follow the workload.
         self._resume_outcomes: Counter[bool] = Counter()
         self._reserving = False
         self._admitting = False
@@ -616,7 +616,7 @@ class SessionKVCacheManager(KVCacheManager):
             and request.num_preemptions == 0
         ):
             self._resume_outcomes[lost] += 1
-            if self._resume_outcomes.total() > 256:
+            if self._resume_outcomes.total() > 1024:
                 for key in self._resume_outcomes:
                     self._resume_outcomes[key] //= 2
         self._waiting.pop(request.request_id, None)
@@ -1090,9 +1090,20 @@ class SessionKVCacheManager(KVCacheManager):
         them, and the rest as soon as nothing does. Returns the number of
         blocks freed now."""
         num_free = self.block_pool.get_num_free_blocks()
-        self._orphans.update(n for n in node_ids if n in self.nodes)
+        present = [n for n in node_ids if n in self.nodes]
+        self._orphans.update(present)
         self._free_orphans()
-        return self.block_pool.get_num_free_blocks() - num_free
+        freed = self.block_pool.get_num_free_blocks() - num_free
+        self._debug_counts["release_calls"] = (
+            self._debug_counts.get("release_calls", 0) + 1
+        )
+        for key, n in (
+            ("released_nodes", len(present)),
+            ("released_nodes_gone", len(node_ids) - len(present)),
+            ("released_blocks_freed", freed),
+        ):
+            self._debug_counts[key] = self._debug_counts.get(key, 0) + n
+        return freed
 
     def _free_orphans(self) -> None:
         """Remove released states that no running request is writing; blocks
@@ -1109,11 +1120,14 @@ class SessionKVCacheManager(KVCacheManager):
     def _thrashing(self) -> bool:
         """Whether sessions come back to evicted states often enough that new
         admissions should wait instead of evicting more: on above 5% of the
-        recent bound admissions, off again below 2% (the reserve itself lowers
-        the rate)."""
+        recent session turns, off again below 1% (the reserve itself lowers
+        the rate, so it stays on while sessions still lose states)."""
         lost, total = self._resume_outcomes[True], self._resume_outcomes.total()
         if total >= 32:
-            self._reserving = lost > (0.02 if self._reserving else 0.05) * total
+            reserving = lost > (0.01 if self._reserving else 0.05) * total
+            if reserving != self._reserving:
+                self._count("reserve_on" if reserving else "reserve_off")
+            self._reserving = reserving
         return self._reserving
 
     def _ensure_free_blocks(self, num_blocks: int) -> bool:

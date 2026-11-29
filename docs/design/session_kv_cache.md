@@ -136,9 +136,10 @@ While other requests run, a request that starts may not evict idle states below 
 block pool (`VLLM_SESSION_STATE_RESERVE`, an experiment knob; `0` disables it); it waits for
 the running requests instead. Without it, under memory pressure new admissions evicted idle
 sessions' states whole, those sessions came back to full recomputes, and the running set
-collapsed (seen with hybrid models and speculative decoding). It applies only once later
-turns of sessions have resumed, so traffic whose states are never reused keeps its full
-concurrency.
+collapsed (seen with hybrid models and speculative decoding). It applies only while sessions
+come back to states eviction removed (over 5% of recent session turns, until under 1%): the
+resolver keeps the paths of evicted idle sessions' states, without KV, to recognize them.
+Traffic that does not thrash keeps its full concurrency.
 
 Removing a node frees only the blocks no other node holds. An earlier state of a
 conversation therefore frees its saved recurrent state, while later states keep resuming the
