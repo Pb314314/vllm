@@ -213,7 +213,8 @@ class SessionResolver:
             self.resolve_seconds += time.perf_counter() - start_time
             self.num_resolves += 1
             return binding
-        path, matched = self._match(namespace, tokens, limit)
+        full_path, full_matched = self._match(namespace, tokens, limit)
+        path, matched = self._live_match(full_path, full_matched)
         candidates = self._candidates(path, matched)
         if request.mm_features or request.prompt_embeds is not None:
             matched = cut_to_item_start(request, matched)
@@ -228,7 +229,7 @@ class SessionResolver:
         if session_id is None:
             continued = self.num_continued
             session_id = self._assign_session(request, namespace, candidates)
-            if self._returns_to_ghost(path, matched, candidates):
+            if self._returns_to_ghost(full_path, full_matched, candidates):
                 lost_state = True
                 self.num_lost_states += 1
             elif self.num_continued > continued:
@@ -253,6 +254,19 @@ class SessionResolver:
             overshoot,
             lost_state,
         )
+
+    def _live_match(
+        self, path: list["_Vertex"], matched: int
+    ) -> tuple[list["_Vertex"], int]:
+        """The match cut where only ghosts go on: what the request shares with
+        states that exist."""
+        if not self.ghosts:
+            return path, matched
+        for i, vertex in enumerate(path):
+            # Newest first: live states are usually newer than ghosts.
+            if all(n in self.ghosts for n in reversed(vertex.owners)):
+                return path[:i], min(vertex.start, matched)
+        return path, matched
 
     def _returns_to_ghost(
         self, path: list["_Vertex"], matched: int, candidates: tuple[Candidate, ...]

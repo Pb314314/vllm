@@ -8,6 +8,7 @@ ownership is wrong.
 """
 
 import random
+from array import array
 from collections import Counter
 
 import pytest
@@ -1665,3 +1666,20 @@ def test_state_reserve_engages_only_when_sessions_return_to_evicted_states(
         tight.store._resume_outcomes[True] > 0.05 * tight.store._resume_outcomes.total()
     )
     assert tight.store._thrashing()
+
+
+def test_ghost_paths_do_not_count_as_shared_prefix():
+    """A ghost keeps an evicted session's path only to recognize it: a
+    request returning to it shares nothing with existing states, so the store
+    sees no shared prefix to stop at or save."""
+    tight = Harness(num_blocks=320, hybrid=True)
+    _two_turn_sessions(tight, 48, 512, ids=False)
+    resolver = tight.resolver
+    assert resolver.ghosts
+    ghost = next(iter(resolver.ghosts))
+    path = resolver._node_path(resolver.nodes[ghost])
+    tokens = list(array("i", path)) + [5, 6, 7]
+    request = tight.add(tokens, max_tokens=1)
+    binding = request.session_binding
+    assert binding.lost_state
+    assert binding.match_length == 0 and not binding.candidates
