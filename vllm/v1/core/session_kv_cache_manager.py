@@ -682,15 +682,27 @@ class SessionKVCacheManager(KVCacheManager):
             self.num_attached_tokens += length
         self._scheduled_from[request.request_id] = num_scheduled_end - num_new_tokens
         boundary = request.num_computed_tokens
+        if self.commit_points_only and boundary <= request.num_prompt_tokens:
+            # Hybrid prefill (up to its end): where to save states.
+            self._save_prefill_states(request, boundary, num_scheduled_end)
+        # Like prefix caching, publish each prompt chunk from the step that
+        # computes it: every attention layer writes all tokens' KV before any
+        # request in the batch reads it, and a preempted request can resume
+        # from its own chunks. Recurrent state is updated in place, so a
+        # hybrid chunk only lets other requests find where they diverge; it
+        # becomes resumable where the request saves or stops its state.
+        end = min(num_scheduled_end, request.num_prompt_tokens)
+        if end > self._published_end(request):
+            self._publish(request, end)
+        return new_blocks
+
+    def _save_prefill_states(
+        self, request: Request, boundary: int, num_scheduled_end: int
+    ) -> None:
         prefill_end = self._prefill_save_point(request)
-        stop = (
-            self._stops.pop(request.request_id, None)
-            if self.commit_points_only and boundary
-            else None
-        )
+        stop = self._stops.pop(request.request_id, None) if boundary else None
         if (
-            self.commit_points_only
-            and boundary
+            boundary
             and (
                 boundary in (request.shared_prefix_boundary, prefill_end, stop)
                 or (
@@ -726,25 +738,12 @@ class SessionKVCacheManager(KVCacheManager):
                     len(prompt) - boundary,
                     tuple(prompt[-_MAX_PROMPT_TAIL:]),
                 )
-        if (
-            self.commit_points_only
-            and num_scheduled_end == request.shared_prefix_boundary < prefill_end
-        ):
+        if num_scheduled_end == request.shared_prefix_boundary < prefill_end:
             # The scheduler stops each prefill chunk at this boundary: once a
             # chunk reaches the divergence, stop next where the prefill state
             # is saved.
             self._stops[request.request_id] = num_scheduled_end
             request.shared_prefix_boundary = prefill_end
-        # Like prefix caching, publish each prompt chunk from the step that
-        # computes it: every attention layer writes all tokens' KV before any
-        # request in the batch reads it, and a preempted request can resume
-        # from its own chunks. Recurrent state is updated in place, so a
-        # hybrid chunk only lets other requests find where they diverge; it
-        # becomes resumable where the request saves or stops its state.
-        end = min(num_scheduled_end, request.num_prompt_tokens)
-        if end > self._published_end(request):
-            self._publish(request, end)
-        return new_blocks
 
     def _published_end(self, request: Request) -> int:
         """How far a node already holds this request's own path."""
