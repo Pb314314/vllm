@@ -1634,6 +1634,9 @@ class VllmConfig:
             and self.kv_transfer_config is not None
             and self.model_config is not None
             and self.model_config.is_hybrid
+            # Experiment: P/D connectors transfer a request's own blocks and
+            # recurrent state, independent of how the cache names states.
+            and os.environ.get("VLLM_SESSION_HYBRID_CONNECTOR") != "1"
         ):
             raise ValueError(
                 "--session-cache does not support KV connectors with hybrid "
