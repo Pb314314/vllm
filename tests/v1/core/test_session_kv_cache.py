@@ -1900,3 +1900,28 @@ def test_both_admission_gates_new_sessions_only_while_sessions_lose_states(
     assert not store.wait_for_live_sessions(newcomer)
     store._resume_outcomes.update({True: 20, False: 20})
     assert store.wait_for_live_sessions(newcomer)
+
+
+def test_both_admission_gates_new_sessions_from_the_start_once_clients_release(
+    monkeypatch,
+):
+    """A client that releases ended sessions makes every other idle state
+    live: in "both" mode new sessions then wait for them without waiting for
+    evidence of lost states."""
+    monkeypatch.setenv("VLLM_SESSION_ADMISSION", "both")
+    h = Harness(num_blocks=200, hybrid=True)
+    store = h.store
+    live = [
+        h.add(
+            [30000 + 1000 * i + t for t in range(160)], max_tokens=2, session_id=f"s{i}"
+        )
+        for i in range(12)
+    ]
+    h.run(*live, max_steps=500)
+    store._horizon = 1e9
+    h.add([90000 + t for t in range(16)], max_tokens=200)
+    h.step()
+    newcomer = h.add([70000 + t for t in range(400)], max_tokens=2, session_id="new")
+    assert not store.wait_for_live_sessions(newcomer)
+    store.release(h.resolver.release(["s0"]))
+    assert store.wait_for_live_sessions(newcomer)

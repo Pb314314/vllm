@@ -324,6 +324,8 @@ class SessionKVCacheManager(KVCacheManager):
         self._return_gaps: deque[float] = deque(maxlen=512)
         self._horizon: float | None = None
         self._new_sessions_wait = False
+        # Whether the client releases sessions it ends.
+        self._releases_seen = False
         # Block-aligned checkpoints made for new prefixes, how many were resumed
         # from, and those not yet resumed from.
         self._aligned_made = 0
@@ -1142,6 +1144,7 @@ class SessionKVCacheManager(KVCacheManager):
         """Free the given states of ended sessions as far as nothing else uses
         them, and the rest as soon as nothing does. Returns the number of
         blocks freed now."""
+        self._releases_seen = True
         num_free = self.block_pool.get_num_free_blocks()
         # A hybrid session's checkpoints (divergences, system prompts) serve
         # every session sharing that prefix: only its own turns' states go.
@@ -1211,10 +1214,16 @@ class SessionKVCacheManager(KVCacheManager):
             or request.num_preemptions
             or (binding is not None and binding.lost_state is not None)
             or not next(iter(self.coordinator.single_type_managers)).req_to_blocks
+            # A client that releases sessions it ends (RL rollouts) tells which
+            # idle states are live, so hold new sessions back from the start.
             # Without releases, finished sessions look live until they age
             # out; only sessions coming back to evicted states show that live
             # states are what the pool lacks.
-            or (self.admission == "both" and not self._thrashing())
+            or (
+                self.admission == "both"
+                and not self._releases_seen
+                and not self._thrashing()
+            )
         ):
             return False
         if (
