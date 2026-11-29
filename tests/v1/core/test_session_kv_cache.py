@@ -1876,3 +1876,27 @@ def test_kv_cache_events_report_prefix_caching_block_hashes():
     ]
     assert set(stored) <= set(removed)
     assert len(removed) == len(set(removed))
+
+
+def test_both_admission_gates_new_sessions_only_while_sessions_lose_states(
+    monkeypatch,
+):
+    """In "both" mode a new session waits for live sessions only once
+    sessions are seen coming back to evicted states."""
+    monkeypatch.setenv("VLLM_SESSION_ADMISSION", "both")
+    h = Harness(num_blocks=200, hybrid=True)
+    store = h.store
+    live = [
+        h.add(
+            [30000 + 1000 * i + t for t in range(160)], max_tokens=2, session_id=f"s{i}"
+        )
+        for i in range(12)
+    ]
+    h.run(*live, max_steps=500)
+    store._horizon = 1e9
+    h.add([90000 + t for t in range(16)], max_tokens=200)
+    h.step()
+    newcomer = h.add([70000 + t for t in range(400)], max_tokens=2, session_id="new")
+    assert not store.wait_for_live_sessions(newcomer)
+    store._resume_outcomes.update({True: 20, False: 20})
+    assert store.wait_for_live_sessions(newcomer)

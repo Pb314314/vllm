@@ -311,7 +311,8 @@ class SessionKVCacheManager(KVCacheManager):
         # inactive sessions and keeps `live_budget` of the pool for live
         # sessions and running requests, waiting at most half the learned
         # inactivity horizon; "reserve" is the idle-state reserve, which holds
-        # back every admission while sessions lose states; "both" applies both.
+        # back every admission while sessions lose states; "both" applies both
+        # only while sessions lose states.
         self.admission = os.environ.get("VLLM_SESSION_ADMISSION", "reserve")
         self.live_budget = float(os.environ.get("VLLM_SESSION_LIVE_BUDGET", "0.9"))
         # Longest a new session waits, in learned inactivity horizons; 0 waits
@@ -1215,6 +1216,10 @@ class SessionKVCacheManager(KVCacheManager):
             or request.num_preemptions
             or (binding is not None and binding.lost_state is not None)
             or not next(iter(self.coordinator.single_type_managers)).req_to_blocks
+            # Without releases, finished sessions look live until they age
+            # out; only sessions coming back to evicted states show that live
+            # states are what the pool lacks.
+            or (self.admission == "both" and not self._thrashing())
         ):
             return False
         if (
