@@ -301,6 +301,12 @@ class SessionKVCacheManager(KVCacheManager):
         # back every admission while sessions lose states; "both" applies both.
         self.admission = os.environ.get("VLLM_SESSION_ADMISSION", "reserve")
         self.live_budget = float(os.environ.get("VLLM_SESSION_LIVE_BUDGET", "0.9"))
+        # Longest a new session waits, in learned inactivity horizons; 0 waits
+        # as long as live sessions fill the pool (best throughput, but new
+        # sessions' first turns queue).
+        self.new_session_max_wait = float(
+            os.environ.get("VLLM_SESSION_NEW_SESSION_MAX_WAIT", "0.5")
+        )
         self._clock = time.monotonic
         # When each node was last used (LRU order of `nodes` is the same).
         self._touched: dict[NodeId, float] = {}
@@ -1187,8 +1193,10 @@ class SessionKVCacheManager(KVCacheManager):
         ):
             return False
         if (
-            self._horizon is not None
-            and time.time() - request.arrival_time > self._horizon / 2
+            self.new_session_max_wait > 0
+            and self._horizon is not None
+            and time.time() - request.arrival_time
+            > self.new_session_max_wait * self._horizon
         ):
             # Waited as long as sessions typically idle between turns: no
             # new session starves behind live ones.
