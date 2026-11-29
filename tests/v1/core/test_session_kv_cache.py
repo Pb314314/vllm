@@ -280,8 +280,10 @@ def check_invariants(h: Harness) -> None:
     assert not h.resolver.ghosts.keys() & store.nodes.keys()
     for node_id, node in store.nodes.items():
         assert h.resolver.nodes[node_id].end == node.end
-    for request in h.sched.requests.values():
-        assert not request.block_hashes
+    if not store.block_pool.enable_kv_cache_events:
+        # Block hashes are computed only to report KV cache events.
+        for request in h.sched.requests.values():
+            assert not request.block_hashes
 
 
 def prefix_keys(tokens, end: int) -> list[int]:
@@ -1819,3 +1821,58 @@ def test_new_session_waits_at_most_half_the_inactivity_horizon(monkeypatch):
     newcomer.arrival_time -= 1e9
     h.run(newcomer, max_steps=100)
     assert long.num_computed_tokens > 0
+
+
+def test_kv_cache_events_report_prefix_caching_block_hashes():
+    """With KV cache events on, the store reports each full block once when a
+    state first holds it, under prefix caching's block hashes, and removes it
+    when no state holds it any more."""
+    from vllm.distributed.kv_events import BlockRemoved, BlockStored
+    from vllm.utils.hashing import sha256_cbor
+    from vllm.v1.core.kv_cache_utils import (
+        get_request_block_hasher,
+        init_none_hash,
+        maybe_convert_block_hash,
+    )
+
+    init_none_hash(sha256_cbor)
+    hasher = get_request_block_hasher(BLOCK, sha256_cbor)
+    h = Harness(num_blocks=64)
+    pool = h.store.block_pool
+    pool.enable_kv_cache_events = True
+    # The scheduler takes the events every step.
+    events: list = []
+    take = pool.take_events
+    pool.take_events = lambda: events.extend(take()) or []
+
+    def taken():
+        events.extend(take())
+        out = list(events)
+        events.clear()
+        return out
+
+    def add(tokens, session_id):
+        request = h.add(tokens, max_tokens=2, session_id=session_id)
+        request._block_hasher = hasher
+        request.block_hashes = hasher(request)
+        return request
+
+    shared = [100 + t for t in range(4 * BLOCK)]
+    a = add(shared + [1] * BLOCK, "a")
+    h.run(a)
+    b = add(shared + [2] * BLOCK, "b")
+    h.run(b)
+    stored = [x for e in taken() if isinstance(e, BlockStored) for x in e.block_hashes]
+    expected = [maybe_convert_block_hash(x) for x in a.block_hashes[:5]]
+    # The shared blocks are reported once; b adds only its own last block.
+    assert stored[:5] == expected
+    assert len(stored) == len(set(stored)) == 6
+    # Evict everything: each reported block is removed exactly once.
+    for _ in range(3):
+        filler = add([5000 + 100 * _ + t for t in range(56 * BLOCK)], f"f{_}")
+        h.run(filler)
+    removed = [
+        x for e in taken() if isinstance(e, BlockRemoved) for x in e.block_hashes
+    ]
+    assert set(stored) <= set(removed)
+    assert len(removed) == len(set(removed))

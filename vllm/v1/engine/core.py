@@ -264,7 +264,18 @@ class EngineCore:
         self.request_block_hasher: Callable[[Request], list[BlockHash]] | None = None
         # Lets frontends hash prompt blocks; see EngineCoreRequest.block_hashes.
         self.prefix_hash_config: PrefixHashConfig | None = None
-        if vllm_config.cache_config.enable_prefix_caching or kv_connector is not None:
+        kv_events = vllm_config.kv_events_config
+        if (
+            vllm_config.cache_config.enable_prefix_caching
+            or kv_connector is not None
+            # The session KV cache reports KV events under prefix caching's
+            # block hashes.
+            or (
+                vllm_config.cache_config.session_cache
+                and kv_events is not None
+                and kv_events.enable_kv_cache_events
+            )
+        ):
             caching_hash_fn = get_hash_fn_by_name(
                 vllm_config.cache_config.prefix_caching_hash_algo
             )

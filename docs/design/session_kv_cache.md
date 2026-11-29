@@ -216,6 +216,9 @@ state eviction had removed).
 ## Not supported yet
 
 KV connectors with hybrid (recurrent-state) models (attention-only models work with P/D,
-offloading and Mooncake), KV cache events, streaming input, pipeline parallelism, and
-encoder-decoder models. Unsupported configurations fail at startup; unsupported requests are
+offloading and Mooncake), streaming input, pipeline parallelism, and encoder-decoder models.
+
+KV cache events are reported for attention groups' full blocks under prefix caching's block
+hashes, so KV-aware routers work unchanged: a block is stored when a state first holds it and
+removed when none does. Recurrent state is not reported. Unsupported configurations fail at startup; unsupported requests are
 rejected.

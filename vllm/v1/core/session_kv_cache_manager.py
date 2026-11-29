@@ -20,6 +20,7 @@ Invariants:
      holds one reference on each of its blocks.
 """
 
+import functools
 import math
 import os
 import secrets
@@ -30,11 +31,18 @@ from dataclasses import replace
 from typing import Any
 
 from vllm.config import VllmConfig
+from vllm.distributed.kv_events import BlockRemoved
 from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy
+from vllm.v1.core.kv_cache_utils import (
+    ExternalBlockHash,
+    KVCacheBlock,
+    KVCacheBlockCopy,
+    maybe_convert_block_hash,
+    resolve_block_hashes,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
@@ -86,16 +94,16 @@ def hinted_positions(request: Request) -> tuple[int, ...]:
     )
 
 
+# Seconds between recomputing usage and session pressure, which scan every
+# held block.
+_STATS_INTERVAL_S = 5.0
+
 # Longest prompt tail (generation prompt) a prompt-end state skips.
 _MAX_PROMPT_TAIL = 64
 
 
 def validate_session_cache_config(vllm_config: VllmConfig) -> None:
     unsupported = {
-        "KV cache events": (
-            vllm_config.kv_events_config is not None
-            and vllm_config.kv_events_config.enable_kv_cache_events
-        ),
         "encoder-decoder models": vllm_config.model_config.is_encoder_decoder,
         "pipeline parallelism": (
             vllm_config.parallel_config.pipeline_parallel_size > 1
@@ -284,6 +292,8 @@ class SessionKVCacheManager(KVCacheManager):
         self._step_profile: Counter[str] = Counter()
         self._usage = 0.0
         self._usage_at = -1.0
+        # Blocks reported in KV cache events: their hash and group.
+        self._reported: dict[int, tuple[ExternalBlockHash, int]] = {}
         self._pressure: dict[str, float] | None = None
         self._pressure_at = -1.0
         self._debug_counts: dict[str, int] = {}
@@ -601,6 +611,15 @@ class SessionKVCacheManager(KVCacheManager):
             ) or self._is_ring(manager)
         return self._positional_groups[key]
 
+    @functools.cached_property
+    def _plain_kv(self) -> tuple[bool, ...]:
+        """Per group: whether nodes hold its blocks by token position (not a
+        saved state or per-request scratch)."""
+        return tuple(
+            self._positional(m) and not self._stateful(m)
+            for m in self.coordinator.single_type_managers
+        )
+
     def _table(self, node: _Node, length: int, group: int) -> list[KVCacheBlock]:
         """Block table of `group` for a request resuming `node` at `length`."""
         manager = self.coordinator.single_type_managers[group]
@@ -618,8 +637,9 @@ class SessionKVCacheManager(KVCacheManager):
         if self._pending is not None and self._pending[0] != request.request_id:
             self._pending = None
         managers = self.coordinator.single_type_managers
-        self._admitting = request.num_computed_tokens == 0 and any(
-            rid != request.request_id for rid in managers[0].req_to_blocks
+        running = managers[0].req_to_blocks
+        self._admitting = request.num_computed_tokens == 0 and (
+            len(running) > (request.request_id in running)
         )
         try:
             new_blocks = super().allocate_slots(
@@ -770,6 +790,7 @@ class SessionKVCacheManager(KVCacheManager):
         if any(block.is_null for group in blocks for block in group):
             return None
         self._hold([b for group in blocks for b in group])
+        self._report_stored(request, blocks, 0, end)
         # A hybrid node is resumable only once sealed with a recurrent state.
         commit_points = () if self.commit_points_only else None
         node_id = NodeId(self._origin, self._next_node_id)
@@ -980,6 +1001,7 @@ class SessionKVCacheManager(KVCacheManager):
         self._hold([b for group in new_blocks for b in group])
         for blocks, added in zip(node.blocks, new_blocks):
             blocks.extend(added)
+        self._report_stored(request, node.blocks, node.end, end)
         start, node.end = node.end, end
         self._publish_seq = self.seq + 1
         tokens = pack_request_tokens(request, start, end)
@@ -1289,7 +1311,87 @@ class SessionKVCacheManager(KVCacheManager):
                 self._held[block.block_id] -= 1
                 if not self._held[block.block_id]:
                     del self._held[block.block_id]
+                    reported = self._reported.pop(block.block_id, None)
+                    if reported is not None:
+                        self.block_pool.kv_event_queue.append(
+                            BlockRemoved(
+                                block_hashes=[reported[0]],
+                                medium=self.block_pool.medium,
+                                group_idx=reported[1],
+                            )
+                        )
         self.block_pool.free_blocks(reversed(blocks))
+
+    def _report_stored(
+        self,
+        request: Request,
+        blocks: tuple[list[KVCacheBlock], ...] | list[list[KVCacheBlock]],
+        start: int,
+        end: int,
+    ) -> None:
+        """With KV cache events on, report the full attention blocks of
+        positions `[start, end)` that states now hold and no state held
+        before, under the same block hashes prefix caching reports, so
+        KV-aware routers work unchanged. Recurrent state is not reported, as
+        with prefix caching."""
+        if not self.block_pool.enable_kv_cache_events or not request.block_hashes:
+            return
+        pool = self.block_pool
+        for group, (group_blocks, plain) in enumerate(zip(blocks, self._plain_kv)):
+            if not plain:
+                continue
+            size = self.block_sizes[group]
+            hashes = resolve_block_hashes(
+                request.block_hashes, pool.hash_block_size, size
+            )
+            last = min(end // size, len(group_blocks), len(hashes))
+            first = start // size
+            while first < last:
+                block = group_blocks[first]
+                if block.is_null or block.block_id in self._reported:
+                    first += 1
+                    continue
+                stop = first
+                new_hashes: list[ExternalBlockHash] = []
+                extra_keys: list[tuple[Any, ...] | None] = []
+                lookahead: list[list[int]] | None = (
+                    [] if pool.num_hash_lookahead_tokens else None
+                )
+                mm_idx = 0
+                while stop < last and not (
+                    group_blocks[stop].is_null
+                    or group_blocks[stop].block_id in self._reported
+                ):
+                    external = maybe_convert_block_hash(hashes[stop])
+                    self._reported[group_blocks[stop].block_id] = (external, group)
+                    new_hashes.append(external)
+                    keys, mm_idx = pool.generate_event_extra_keys(
+                        request, stop * size, (stop + 1) * size, mm_idx
+                    )
+                    extra_keys.append(keys)
+                    if lookahead is not None:
+                        lookahead.append(
+                            pool.get_lookahead_token_ids(request, (stop + 1) * size)
+                        )
+                    stop += 1
+                pool.kv_event_queue.append(
+                    pool._build_block_stored_event(
+                        request,
+                        block_hashes=new_hashes,
+                        parent_block_hash=(
+                            maybe_convert_block_hash(hashes[first - 1])
+                            if first
+                            else None
+                        ),
+                        start_token_idx=first * size,
+                        end_token_idx=stop * size,
+                        block_size=size,
+                        kv_cache_group_id=group,
+                        extra_keys_list=extra_keys,
+                        lookahead_token_ids=lookahead,
+                    )
+                )
+                first = stop
 
     def _aligned_checkpoints_pay(self) -> bool:
         """Block-aligned checkpoints for new prefixes cost a prefill stop each;
@@ -1505,6 +1607,8 @@ class SessionKVCacheManager(KVCacheManager):
         if any(m.req_to_blocks for m in self.coordinator.single_type_managers):
             # Like prefix caching, never reset under running requests.
             return False
+        # The block pool reports every block cleared at once.
+        self._reported.clear()
         for node in reversed(self.nodes.values()):
             for group in node.blocks:
                 self._release(group)
@@ -1592,9 +1696,9 @@ class SessionKVCacheManager(KVCacheManager):
         used within the learned inactivity horizon (all of them until one is
         learned), the share of the pool they and running requests hold, and
         the share of recent session turns that came back to an evicted state
-        (refreshed at most once a second)."""
+        (refreshed every few seconds)."""
         now = time.monotonic()
-        if self._pressure is None or now - self._pressure_at >= 1.0:
+        if self._pressure is None or now - self._pressure_at >= _STATS_INTERVAL_S:
             self._pressure_at = now
             self._pressure = self._compute_pressure()
         return self._pressure
@@ -1634,9 +1738,10 @@ class SessionKVCacheManager(KVCacheManager):
     def usage(self) -> float:
         """Share of the pool running requests hold. Blocks only idle states
         hold count as free, as prefix caching counts its cached blocks: they
-        go to whatever needs them (refreshed at most once a second)."""
+        go to whatever needs them (refreshed every few seconds: counting
+        scans every held block)."""
         now = time.monotonic()
-        if now - self._usage_at >= 1.0:
+        if now - self._usage_at >= _STATS_INTERVAL_S:
             self._usage_at = now
             total = self.block_pool.num_gpu_blocks - 1
             blocks = self.block_pool.blocks
