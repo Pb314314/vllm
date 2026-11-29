@@ -3669,6 +3669,11 @@ class Scheduler(SchedulerInterface):
             num_preempted_reqs=num_preempted_reqs,
             num_kv_fetch_reqs_by_stage=self._kv_fetch_counts.copy(),
             kv_cache_usage=self.kv_cache_manager.usage,
+            session_cache_stats=(
+                self.kv_cache_manager.session_pressure()  # type: ignore[attr-defined]
+                if self.cache_config.session_cache
+                else None
+            ),
             prefix_cache_stats=prefix_cache_stats,
             connector_prefix_cache_stats=connector_prefix_cache_stats,
             kv_cache_eviction_events=eviction_events,

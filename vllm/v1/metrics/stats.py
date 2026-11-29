@@ -242,6 +242,9 @@ class SchedulerStats:
     current_wave: int = 0
 
     kv_cache_usage: float = 0.0
+    # Session KV cache only: live states, the share of the pool running
+    # requests and live sessions hold, recent turns that lost their state.
+    session_cache_stats: dict[str, float] | None = None
     # Iterations to report: timed on the GPU by the output worker, or untimed
     # from EngineCore.
     iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)

@@ -1788,11 +1788,12 @@ def test_session_pressure_reports_live_states_and_working_set():
     second = h.add([40000 + t for t in range(160)], max_tokens=2, session_id="b")
     h.run(second)
     h.store._horizon = 10.0
-    pressure = h.store.session_pressure()
-    newest = h.store.session_pressure()["live_working_set"]
+    pressure = h.store._compute_pressure()
     assert 0 < pressure["live_states"] < len(h.store.nodes)
     h.store._horizon = 1000.0
-    assert h.store.session_pressure()["live_working_set"] > newest
+    assert (
+        h.store._compute_pressure()["live_working_set"] > pressure["live_working_set"]
+    )
 
 
 def test_new_session_waits_at_most_half_the_inactivity_horizon(monkeypatch):

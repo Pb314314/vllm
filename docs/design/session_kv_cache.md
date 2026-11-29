@@ -196,7 +196,12 @@ pressure or a format limit, into an error. Otherwise each reason is logged once 
 the session stats printed at shutdown. `VLLM_SESSION_OCCUPANCY_S=<seconds>` logs where the
 block pool goes (free, idle states, running requests) at that interval. KV cache usage
 (metrics, scheduling, DP load balancing) counts only what running requests hold, as with
-prefix caching, whose cached blocks count as free.
+prefix caching, whose cached blocks count as free. Three gauges report session pressure, for
+clients that steer their own concurrency (RL rollouts, agent runners):
+`vllm:session_live_states` (idle states used within the learned inactivity horizon),
+`vllm:session_live_working_set_perc` (the share of the pool running requests and those
+states hold) and `vllm:session_lost_state_rate` (recent session turns that came back to a
+state eviction had removed).
 
 ## Group kinds
 

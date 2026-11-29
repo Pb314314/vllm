@@ -284,6 +284,8 @@ class SessionKVCacheManager(KVCacheManager):
         self._step_profile: Counter[str] = Counter()
         self._usage = 0.0
         self._usage_at = -1.0
+        self._pressure: dict[str, float] | None = None
+        self._pressure_at = -1.0
         self._debug_counts: dict[str, int] = {}
         # Thrashing control (experiment knob; 0.7 from a GPU sweep: no loss where
         # nothing thrashes, +25% over prefix caching on GLM-5.3 + MTP5):
@@ -1574,7 +1576,7 @@ class SessionKVCacheManager(KVCacheManager):
         )
         logger.info(
             "Session KV pressure: %s",
-            {k: round(v, 3) for k, v in self.session_pressure().items()},
+            {k: round(v, 3) for k, v in self._compute_pressure().items()},
         )
         steps = self._step_profile.pop("steps", 0)
         if steps:
@@ -1589,7 +1591,15 @@ class SessionKVCacheManager(KVCacheManager):
         """What an agentic or RL client can steer concurrency by: idle states
         used within the learned inactivity horizon (all of them until one is
         learned), the share of the pool they and running requests hold, and
-        the share of recent session turns that came back to an evicted state."""
+        the share of recent session turns that came back to an evicted state
+        (refreshed at most once a second)."""
+        now = time.monotonic()
+        if self._pressure is None or now - self._pressure_at >= 1.0:
+            self._pressure_at = now
+            self._pressure = self._compute_pressure()
+        return self._pressure
+
+    def _compute_pressure(self) -> dict[str, float]:
         stale = -math.inf if self._horizon is None else self._clock() - self._horizon
         blocks = self.block_pool.blocks
         live_nodes = 0
