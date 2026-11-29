@@ -26,6 +26,7 @@ import secrets
 import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 from typing import Any
 
 from vllm.config import VllmConfig
@@ -283,8 +284,9 @@ class SessionKVCacheManager(KVCacheManager):
         # nothing thrashes, +25% over prefix caching on GLM-5.3 + MTP5):
         # while other requests run, a request that starts may not evict idle
         # states below this share of the block pool; it waits for the running
-        # requests instead of evicting sessions about to come back. Only once
-        # sessions are seen resuming (single-turn traffic never pays for it).
+        # requests instead of evicting sessions about to come back. Only while
+        # sessions come back to evicted states (`_thrashing`): where nothing
+        # thrashes it would only delay admissions.
         self.state_reserve = float(os.environ.get("VLLM_SESSION_STATE_RESERVE", "0.7"))
         # Block-aligned checkpoints made for new prefixes, how many were resumed
         # from, and those not yet resumed from.
@@ -292,7 +294,11 @@ class SessionKVCacheManager(KVCacheManager):
         self._aligned_used = 0
         self._aligned_nodes: set[NodeId] = set()
         self._aligned_asks = 0
-        self._session_resumes = 0
+        # Admitted later turns of sessions: whether eviction had removed their
+        # session's latest state (True, `SessionBinding.lost_state`) or not,
+        # halved past 256 to follow the workload.
+        self._resume_outcomes: Counter[bool] = Counter()
+        self._reserving = False
         self._admitting = False
         # Tests and model bring-up: any unexpected fallback is an error.
         self._strict = os.environ.get("VLLM_SESSION_STRICT", "0") == "1"
@@ -388,7 +394,10 @@ class SessionKVCacheManager(KVCacheManager):
             return self.empty_kv_cache_blocks, 0, 0
         if binding.seq < self._publish_seq and self._rebind is not None:
             # Only a new node can offer a longer match.
+            lost = binding.lost_state
             binding = request.session_binding = self._rebind(request)
+            if lost is not None:
+                binding = request.session_binding = replace(binding, lost_state=lost)
         if binding.epoch != self.epoch:
             self.num_stale_bindings += 1
             return self.empty_kv_cache_blocks, 0, 0
@@ -585,6 +594,17 @@ class SessionKVCacheManager(KVCacheManager):
         pending, self._pending = self._pending, None
         if new_blocks is None:
             return None
+        binding = request.session_binding
+        lost = binding.lost_state if binding is not None else None
+        if (
+            lost is not None
+            and request.num_computed_tokens == 0
+            and request.num_preemptions == 0
+        ):
+            self._resume_outcomes[lost] += 1
+            if self._resume_outcomes.total() > 256:
+                for key in self._resume_outcomes:
+                    self._resume_outcomes[key] //= 2
         self._waiting.pop(request.request_id, None)
         num_scheduled_end = request.num_computed_tokens + num_new_tokens
         if pending is not None:
@@ -599,8 +619,6 @@ class SessionKVCacheManager(KVCacheManager):
             kind = self._kind.get(node.node_id)
             if kind is not None:
                 self._lineage[request.request_id] = kind
-                # A later turn of a session (not a shared prefix) resumed.
-                self._session_resumes += 1
             self.nodes.move_to_end(node.node_id)
             self.num_attached_requests += 1
             self.num_attached_tokens += length
@@ -1074,6 +1092,16 @@ class SessionKVCacheManager(KVCacheManager):
                 self._remove(node)
 
     # ---------------------------------------------------------------- eviction
+    def _thrashing(self) -> bool:
+        """Whether sessions come back to evicted states often enough that new
+        admissions should wait instead of evicting more: on above 5% of the
+        recent bound admissions, off again below 2% (the reserve itself lowers
+        the rate)."""
+        lost, total = self._resume_outcomes[True], self._resume_outcomes.total()
+        if total >= 32:
+            self._reserving = lost > (0.02 if self._reserving else 0.05) * total
+        return self._reserving
+
     def _ensure_free_blocks(self, num_blocks: int) -> bool:
         """Evict idle states only if that makes room for `num_blocks`."""
         deficit = num_blocks - self.block_pool.get_num_free_blocks()
@@ -1081,7 +1109,7 @@ class SessionKVCacheManager(KVCacheManager):
             return True
         if (
             self._admitting
-            and self._session_resumes >= 16
+            and self._thrashing()
             and len(self._held) - deficit
             < self.state_reserve * self.block_pool.num_gpu_blocks
         ):

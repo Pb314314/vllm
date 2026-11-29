@@ -272,9 +272,11 @@ def check_invariants(h: Harness) -> None:
             assert block.block_hash is None
     num_free = sum(b.ref_cnt == 0 for b in store.block_pool.blocks if not b.is_null)
     assert store.block_pool.get_num_free_blocks() == num_free
-    # Same process, no lag: the resolver mirrors the store exactly.
+    # Same process, no lag: the resolver mirrors the store exactly, plus the
+    # ghosts of evicted session states.
     assert h.resolver.seq == store.seq
-    assert h.resolver.nodes.keys() == store.nodes.keys()
+    assert h.resolver.nodes.keys() - h.resolver.ghosts.keys() == store.nodes.keys()
+    assert not h.resolver.ghosts.keys() & store.nodes.keys()
     for node_id, node in store.nodes.items():
         assert h.resolver.nodes[node_id].end == node.end
     for request in h.sched.requests.values():
@@ -1601,7 +1603,7 @@ def test_state_reserve_does_not_throttle_single_turn_traffic(monkeypatch, reserv
         h.step()
         steps += 1
         assert steps < 200
-    assert h.store._session_resumes == 0
+    assert not h.store._thrashing()
     assert "admission_waits_for_reserve" not in h.store._debug_counts
 
 
@@ -1617,3 +1619,49 @@ def test_hybrid_aligned_checkpoints_stop_when_nobody_resumes_them():
     store = h.store
     # 32 to learn, then one new prefix in 20.
     assert 32 <= store._aligned_made <= 33 and store._aligned_used == 0
+
+
+def _two_turn_sessions(
+    h: Harness, num_sessions: int, length: int, ids: bool = True
+) -> None:
+    """Every session's first turn, then every second turn, so later sessions'
+    first turns compete with earlier sessions' states."""
+    first = [
+        h.add(
+            [30000 + 1000 * i + t for t in range(length)],
+            max_tokens=2,
+            session_id=f"s{i}" if ids else None,
+        )
+        for i in range(num_sessions)
+    ]
+    h.run(*first, max_steps=2000)
+    second = [
+        h.add(
+            list(r.all_token_ids) + [7, 8, 9],
+            max_tokens=2,
+            session_id=f"s{i}" if ids else None,
+        )
+        for i, r in enumerate(first)
+    ]
+    h.run(*second, max_steps=2000)
+
+
+@pytest.mark.parametrize("ids", [True, False])
+def test_state_reserve_engages_only_when_sessions_return_to_evicted_states(
+    monkeypatch, ids
+):
+    """The reserve delays admissions, so it applies only while sessions come
+    back to states eviction removed; with room for every session it stays
+    off. (Hybrid states are evicted whole; attention-only ones are trimmed.)"""
+    monkeypatch.setenv("VLLM_SESSION_STATE_RESERVE", "0.7")
+    roomy = Harness(num_blocks=8000, hybrid=True)
+    _two_turn_sessions(roomy, 48, 512, ids)
+    assert roomy.store._resume_outcomes[True] == 0
+    assert not roomy.store._thrashing()
+
+    tight = Harness(num_blocks=320, hybrid=True)
+    _two_turn_sessions(tight, 48, 512, ids)
+    assert (
+        tight.store._resume_outcomes[True] > 0.05 * tight.store._resume_outcomes.total()
+    )
+    assert tight.store._thrashing()

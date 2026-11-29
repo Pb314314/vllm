@@ -44,6 +44,10 @@ class SessionBinding:
     # States the match stopped inside of or at the end of, with how many
     # tokens they go on.
     overshoot: tuple[tuple[NodeId, int], ...] = ()
+    # Whether this request continues a session: from a live state (False), or
+    # one that eviction removed before the session came back (True). None for
+    # new sessions and re-resolves.
+    lost_state: bool | None = None
 
 
 @dataclass(frozen=True)

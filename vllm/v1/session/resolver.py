@@ -33,6 +33,11 @@ from vllm.v1.session.protocol import (
 from vllm.v1.utils import tensor_data
 
 MAX_CANDIDATES = 4
+# Evicted session states remembered as ghosts, oldest dropped first.
+MAX_GHOSTS = 2048
+# A match must reach this far past every live state into a ghost to count as a
+# session returning to an evicted state (not commit-point rounding).
+GHOST_MARGIN = 256
 _ITEMSIZE = 4
 
 
@@ -185,6 +190,11 @@ class SessionResolver:
         self.num_resolves = 0
         self.num_continued = 0
         self.num_direct = 0
+        self.num_lost_states = 0
+        # Paths of idle sessions' latest states that eviction removed, kept
+        # (owning no KV, offered to no request) to recognize the session when
+        # it comes back.
+        self.ghosts: dict[NodeId, None] = {}
         self.resolve_seconds = 0.0
 
     @staticmethod
@@ -214,13 +224,20 @@ class SessionResolver:
             )
 
         session_id = self.request_session.get(request.request_id)
+        lost_state = None
         if session_id is None:
+            continued = self.num_continued
             session_id = self._assign_session(request, namespace, candidates)
+            if self._returns_to_ghost(path, matched, candidates):
+                lost_state = True
+                self.num_lost_states += 1
+            elif self.num_continued > continued:
+                lost_state = False
         overshoot = (
             tuple(
                 (node_id, self.nodes[node_id].end - matched)
                 for node_id in path[-1].ends
-                if self.nodes[node_id].end >= matched
+                if self.nodes[node_id].end >= matched and node_id not in self.ghosts
             )
             if path
             else ()
@@ -228,8 +245,36 @@ class SessionResolver:
         self.resolve_seconds += time.perf_counter() - start_time
         self.num_resolves += 1
         return SessionBinding(
-            self.epoch, session_id, candidates, self.seq, matched, overshoot
+            self.epoch,
+            session_id,
+            candidates,
+            self.seq,
+            matched,
+            overshoot,
+            lost_state,
         )
+
+    def _returns_to_ghost(
+        self, path: list["_Vertex"], matched: int, candidates: tuple[Candidate, ...]
+    ) -> bool:
+        """Whether the match runs into a ghost well past every live state; the
+        ghost is consumed so its session counts once."""
+        if not self.ghosts:
+            return False
+        live = candidates[0].length if candidates else 0
+        for vertex in reversed(path):
+            reach = min(vertex.depth, matched)
+            if reach < live + GHOST_MARGIN or len(vertex.owners) > 64:
+                return False
+            ghost = next((n for n in vertex.owners if n in self.ghosts), None)
+            if ghost is not None:
+                self._drop_ghost(ghost)
+                return True
+        return False
+
+    def _drop_ghost(self, node_id: NodeId) -> None:
+        del self.ghosts[node_id]
+        self._truncate(node_id, 0, None)
 
     def _direct(
         self, request: Request, namespace: Hashable, tokens: bytes, limit: int
@@ -257,14 +302,21 @@ class SessionResolver:
         length = self._resume_length(node, cut_to_item_start(request, end))
         if not length:
             return None
-        if self.request_session.get(request.request_id) != session_id:
-            self.num_continued += 1
+        first = self.request_session.get(request.request_id) != session_id
+        self.num_continued += first
         session.state = SessionState.ACTIVE
         session.writer = request.request_id
         self.request_session[request.request_id] = session_id
         self.num_direct += 1
         candidates = (Candidate(session.cursor, length),)
-        return SessionBinding(self.epoch, session_id, candidates, self.seq, length)
+        return SessionBinding(
+            self.epoch,
+            session_id,
+            candidates,
+            self.seq,
+            length,
+            lost_state=False if first else None,
+        )
 
     def _packed_tokens(self, request: Request) -> bytes:
         """Pack a request's tokens once; re-resolves only pack new tokens."""
@@ -307,13 +359,17 @@ class SessionResolver:
                 for node_id in reversed(vertex.owners):
                     if len(found) >= MAX_CANDIDATES:
                         break
-                    if node_id not in found and self.nodes[node_id].end >= reach:
+                    if (
+                        node_id not in found
+                        and node_id not in self.ghosts
+                        and self.nodes[node_id].end >= reach
+                    ):
                         found[node_id] = reach
             # Commit points of other states lie where those end.
             for node_id in reversed(vertex.ends):
                 if len(found) >= MAX_CANDIDATES:
                     break
-                if node_id not in found:
+                if node_id not in found and node_id not in self.ghosts:
                     length = self._resume_length(self.nodes[node_id], reach)
                     if length:
                         found[node_id] = length
@@ -477,6 +533,8 @@ class SessionResolver:
         node = self.nodes.get(node_id)
         if node is None:
             return
+        if end == 0 and self._keep_as_ghost(node_id):
+            return
         vertex = node.terminal
         assert vertex is not None
         vertex.ends.pop(node_id, None)
@@ -501,6 +559,27 @@ class SessionResolver:
         session_id = self.cursor_owner.pop(node_id, None)
         if session_id is not None:
             self._retire_cursor(self.sessions[session_id])
+
+    def _keep_as_ghost(self, node_id: NodeId) -> bool:
+        """Turn an idle session's removed latest state into a ghost: its path
+        stays in the tree, owning no KV and offered to no request."""
+        if node_id in self.ghosts:
+            return False
+        session_id = self.cursor_owner.get(node_id)
+        if session_id is None or self.sessions[session_id].state != SessionState.IDLE:
+            return False
+        del self.cursor_owner[node_id]
+        self._retire_cursor(self.sessions[session_id])
+        key = self.node_client.pop(node_id, None)
+        if key is not None:
+            published = self.client_nodes[key]
+            published.discard(node_id)
+            if not published:
+                del self.client_nodes[key]
+        self.ghosts[node_id] = None
+        if len(self.ghosts) > MAX_GHOSTS:
+            self._drop_ghost(next(iter(self.ghosts)))
+        return True
 
     def _prune(self, vertex: _Vertex) -> None:
         while vertex.parent is not None and not vertex.owners and not vertex.children:
@@ -571,6 +650,7 @@ class SessionResolver:
         self.client_nodes.clear()
         self.node_client.clear()
         self.cursor_owner.clear()
+        self.ghosts.clear()
         for session in list(self.sessions.values()):
             session.cursor = None
             if session.state == SessionState.IDLE:
@@ -581,6 +661,7 @@ class SessionResolver:
             "resolves": self.num_resolves,
             "continued_sessions": self.num_continued,
             "direct_resolves": self.num_direct,
+            "lost_states": self.num_lost_states,
             "resolve_seconds": self.resolve_seconds,
             "nodes": len(self.nodes),
             "sessions": len(self.sessions),
