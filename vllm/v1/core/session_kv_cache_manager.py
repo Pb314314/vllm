@@ -141,6 +141,7 @@ class SessionKVCacheManager(KVCacheManager):
         if kwargs.get("enable_caching"):
             raise ValueError("Session KV cache replaces prefix caching")
         super().__init__(*args, **kwargs)
+        self._positional_groups: dict[int, bool] = {}
         managers = self.coordinator.single_type_managers
         # Groups that opt out of prefix caching (windows rebuilt by bounded
         # replay, and ring buffers outside hybrid models) are per-request
@@ -585,9 +586,12 @@ class SessionKVCacheManager(KVCacheManager):
         """Whether nodes hold this group's blocks at all: not per-request
         scratch. Mamba groups are positional for one block that holds the
         state at a node's commit point."""
-        return manager.prefix_cacheable(manager.manager_config) or self._is_ring(
-            manager
-        )
+        key = id(manager)
+        if key not in self._positional_groups:
+            self._positional_groups[key] = manager.prefix_cacheable(
+                manager.manager_config
+            ) or self._is_ring(manager)
+        return self._positional_groups[key]
 
     def _table(self, node: _Node, length: int, group: int) -> list[KVCacheBlock]:
         """Block table of `group` for a request resuming `node` at `length`."""
@@ -1303,26 +1307,37 @@ class SessionKVCacheManager(KVCacheManager):
 
     def _num_reclaimable_blocks(self, limit: int) -> int:
         """Count blocks repeated eviction can free, stopping at `limit`: every
-        block only idle nodes reference, outside the nodes eviction keeps."""
+        block only idle nodes reference, outside the nodes eviction keeps.
+        Least recently used nodes first, which eviction takes first and which
+        are mostly idle, so the count usually stops after a few nodes."""
+        protected = self._protected()
         # Running requests hold their own nodes' blocks (ref_cnt > held), so
         # only the other protected nodes need listing: prompt-end copies and
         # the attach being allocated.
         own = {node.node_id for node in self._own.values()}
         attaching = {
             b.block_id
-            for node_id in self._protected() - own
+            for node_id in protected - own
             if node_id in self.nodes
             for group in self.nodes[node_id].blocks
             for b in group
         }
         blocks = self.block_pool.blocks
-        count = 0
-        for block_id, held in self._held.items():
-            if held == blocks[block_id].ref_cnt and block_id not in attaching:
-                count += 1
-                if count >= limit:
-                    break
-        return count
+        counted: set[int] = set()
+        for node in self.nodes.values():
+            if node.node_id in protected:
+                continue
+            for group in node.blocks:
+                for b in group:
+                    if (
+                        not b.is_null
+                        and b.block_id not in attaching
+                        and self._held[b.block_id] == blocks[b.block_id].ref_cnt
+                    ):
+                        counted.add(b.block_id)
+            if len(counted) >= limit:
+                break
+        return len(counted)
 
     def defer_to_shared_state(self, request: Request, num_computed: int) -> bool:
         """Whether a hybrid request should wait a step instead of computing a
