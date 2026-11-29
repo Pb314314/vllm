@@ -279,12 +279,12 @@ class SessionKVCacheManager(KVCacheManager):
         )
         self._next_occupancy = 0.0
         self._debug_counts: dict[str, int] = {}
-        # Thrashing control: while other requests run, a request that starts
-        # may not evict idle states below this share of the block pool; it
-        # waits for the running requests instead of evicting sessions about
-        # to come back. Only once sessions are seen resuming (single-turn
-        # traffic never pays for it). Experiment knob.
-        self.state_reserve = float(os.environ.get("VLLM_SESSION_STATE_RESERVE", "0.9"))
+        # Thrashing control (experiment knob, off by default until tuned):
+        # while other requests run, a request that starts may not evict idle
+        # states below this share of the block pool; it waits for the running
+        # requests instead of evicting sessions about to come back. Only once
+        # sessions are seen resuming (single-turn traffic never pays for it).
+        self.state_reserve = float(os.environ.get("VLLM_SESSION_STATE_RESERVE", "0"))
         self._session_resumes = 0
         self._admitting = False
         # Tests and model bring-up: any unexpected fallback is an error.

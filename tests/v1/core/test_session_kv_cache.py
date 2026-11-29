@@ -1590,7 +1590,7 @@ def test_state_reserve_does_not_throttle_single_turn_traffic(monkeypatch, reserv
     """The admission reserve for idle states applies only once sessions are
     seen resuming: single-turn traffic, whose states are never reused, keeps
     its full concurrency."""
-    monkeypatch.setenv("VLLM_SESSION_STATE_RESERVE", reserve)
+    monkeypatch.setenv("VLLM_SESSION_STATE_RESERVE", reserve)  # 0.9: enabled
     h = Harness(num_blocks=64)
     requests = [
         h.add([10000 * (i + 1) + t for t in range(100)], max_tokens=4)
