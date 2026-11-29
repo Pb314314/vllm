@@ -999,6 +999,9 @@ class SessionKVCacheManager(KVCacheManager):
                         if not sealed:
                             self._seal_fallback("final", False)
                     if end not in (committed.commit_points or ()):
+                        if not committed.commit_points:
+                            # Never resumable: free the reply's blocks now.
+                            self._remove(committed)
                         committed = None
             node_id = (
                 committed.node_id
@@ -1108,7 +1111,13 @@ class SessionKVCacheManager(KVCacheManager):
         them, and the rest as soon as nothing does. Returns the number of
         blocks freed now."""
         num_free = self.block_pool.get_num_free_blocks()
-        present = [n for n in node_ids if n in self.nodes]
+        # A hybrid session's checkpoints (divergences, system prompts) serve
+        # every session sharing that prefix: only its own turns' states go.
+        present = [
+            n
+            for n in node_ids
+            if n in self.nodes and (not self.commit_points_only or n in self._kind)
+        ]
         self._orphans.update(present)
         self._free_orphans()
         freed = self.block_pool.get_num_free_blocks() - num_free
@@ -1380,7 +1389,7 @@ class SessionKVCacheManager(KVCacheManager):
                 # evicts by age alone: if it has no exclusive tail left, its
                 # blocks are shared, and dropping it leaves them to the states
                 # sharing them, whose tails become trimmable in turn.
-                self._remove(node)
+                self._remove(node, evicted=True)
             return True
         return False
 
@@ -1438,7 +1447,7 @@ class SessionKVCacheManager(KVCacheManager):
         commit_points = node.commit_points
         self._emit(lambda seq: NodeTruncated(seq, node.node_id, end, commit_points))
 
-    def _remove(self, node: _Node) -> None:
+    def _remove(self, node: _Node, evicted: bool = False) -> None:
         del self.nodes[node.node_id]
         self._touched.pop(node.node_id, None)
         self._kind.pop(node.node_id, None)
@@ -1454,7 +1463,7 @@ class SessionKVCacheManager(KVCacheManager):
         self.num_evicted_blocks += freed
         for group in node.blocks:
             self._release(group)
-        self._emit(lambda seq: NodeTruncated(seq, node.node_id, 0, None))
+        self._emit(lambda seq: NodeTruncated(seq, node.node_id, 0, None, evicted))
 
     def reset_prefix_cache(self) -> bool:
         if any(m.req_to_blocks for m in self.coordinator.single_type_managers):

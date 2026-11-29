@@ -1746,3 +1746,20 @@ def test_multimodal_position_keys_collide_independently():
     keys = [[_position_key(item, offset) for offset in range(256)] for item in (7, 8)]
     assert sum(a == b for a, b in zip(*keys)) <= 1
     assert all(-(2**31) <= k < 0 for k in keys[0])
+
+
+def test_release_keeps_hybrid_checkpoints_other_sessions_resume():
+    """Releasing a hybrid session frees its own turns' states but not the
+    divergence checkpoint it saved, which later sessions sharing the prefix
+    resume from."""
+    h = Harness(hybrid=True)
+    shared = [50000 + t for t in range(256)]
+    a = h.add(shared + [1, 2, 3] * 20, max_tokens=2, session_id="a")
+    h.run(a)
+    b = h.add(shared + [4, 5, 6] * 20, max_tokens=2, session_id="b")
+    h.run(b)
+    h.store.release(h.resolver.release(["b"]))
+    c = h.add(shared + [7, 8, 9] * 20, max_tokens=2, session_id="c")
+    h.run(c)
+    assert h.store.num_attached_tokens >= 256
+    check_invariants(h)

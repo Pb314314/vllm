@@ -465,7 +465,7 @@ class SessionResolver:
         elif isinstance(event, NodeExtended):
             self._extend(event)
         elif isinstance(event, NodeTruncated):
-            self._truncate(event.node_id, event.end, event.commit_points)
+            self._truncate(event.node_id, event.end, event.commit_points, event.evicted)
         elif isinstance(event, RequestFinished):
             self._finish(event.request_id, event.node_id)
         elif isinstance(event, StoreReset):
@@ -555,12 +555,16 @@ class SessionResolver:
         return upper
 
     def _truncate(
-        self, node_id: NodeId, end: int, commit_points: tuple[int, ...] | None
+        self,
+        node_id: NodeId,
+        end: int,
+        commit_points: tuple[int, ...] | None,
+        evicted: bool = False,
     ) -> None:
         node = self.nodes.get(node_id)
         if node is None:
             return
-        if end == 0 and self._keep_as_ghost(node_id):
+        if end == 0 and evicted and self._keep_as_ghost(node_id):
             return
         vertex = node.terminal
         assert vertex is not None

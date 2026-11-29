@@ -86,6 +86,9 @@ class NodeTruncated:
     # New exclusive end; 0 means the state was removed.
     end: int
     commit_points: tuple[int, ...] | None
+    # Removed by eviction (memory pressure), not because something replaced
+    # or released it.
+    evicted: bool = False
 
 
 @dataclass(frozen=True)
