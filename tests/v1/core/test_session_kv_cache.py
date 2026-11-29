@@ -1583,3 +1583,23 @@ def test_hybrid_hinted_system_prompt_end_resumes_from_the_second_request():
     h.step()
     assert h.cached[second.request_id] == len(system)
     h.run(second)
+
+
+@pytest.mark.parametrize("reserve", ["0", "0.9"])
+def test_state_reserve_does_not_throttle_single_turn_traffic(monkeypatch, reserve):
+    """The admission reserve for idle states applies only once sessions are
+    seen resuming: single-turn traffic, whose states are never reused, keeps
+    its full concurrency."""
+    monkeypatch.setenv("VLLM_SESSION_STATE_RESERVE", reserve)
+    h = Harness(num_blocks=64)
+    requests = [
+        h.add([10000 * (i + 1) + t for t in range(100)], max_tokens=4)
+        for i in range(24)
+    ]
+    steps = 0
+    while not all(r.is_finished() for r in requests):
+        h.step()
+        steps += 1
+        assert steps < 200
+    assert h.store._session_resumes == 0
+    assert "admission_waits_for_reserve" not in h.store._debug_counts

@@ -279,6 +279,14 @@ class SessionKVCacheManager(KVCacheManager):
         )
         self._next_occupancy = 0.0
         self._debug_counts: dict[str, int] = {}
+        # Thrashing control: while other requests run, a request that starts
+        # may not evict idle states below this share of the block pool; it
+        # waits for the running requests instead of evicting sessions about
+        # to come back. Only once sessions are seen resuming (single-turn
+        # traffic never pays for it). Experiment knob.
+        self.state_reserve = float(os.environ.get("VLLM_SESSION_STATE_RESERVE", "0.9"))
+        self._session_resumes = 0
+        self._admitting = False
         # Tests and model bring-up: any unexpected fallback is an error.
         self._strict = os.environ.get("VLLM_SESSION_STRICT", "0") == "1"
         self._seal_failure = ""
@@ -555,7 +563,16 @@ class SessionKVCacheManager(KVCacheManager):
     ) -> KVCacheBlocks | None:
         if self._pending is not None and self._pending[0] != request.request_id:
             self._pending = None
-        new_blocks = super().allocate_slots(request, num_new_tokens, *args, **kwargs)
+        managers = self.coordinator.single_type_managers
+        self._admitting = request.num_computed_tokens == 0 and any(
+            rid != request.request_id for rid in managers[0].req_to_blocks
+        )
+        try:
+            new_blocks = super().allocate_slots(
+                request, num_new_tokens, *args, **kwargs
+            )
+        finally:
+            self._admitting = False
         pending, self._pending = self._pending, None
         if new_blocks is None:
             return None
@@ -570,6 +587,8 @@ class SessionKVCacheManager(KVCacheManager):
             kind = self._kind.get(node.node_id)
             if kind is not None:
                 self._lineage[request.request_id] = kind
+                # A later turn of a session (not a shared prefix) resumed.
+                self._session_resumes += 1
             self.nodes.move_to_end(node.node_id)
             self.num_attached_requests += 1
             self.num_attached_tokens += length
@@ -1040,6 +1059,15 @@ class SessionKVCacheManager(KVCacheManager):
         deficit = num_blocks - self.block_pool.get_num_free_blocks()
         if deficit <= 0:
             return True
+        if (
+            self._admitting
+            and self._session_resumes >= 16
+            and len(self._held) - deficit
+            < self.state_reserve * self.block_pool.num_gpu_blocks
+        ):
+            self._count("admission_waits_for_reserve")
+            return False
+
         if self._num_reclaimable_blocks(deficit) < deficit:
             return False
         while (
