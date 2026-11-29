@@ -331,7 +331,6 @@ class SessionKVCacheManager(KVCacheManager):
         self._prompt_end: dict[str, NodeId] = {}
         self._alternate: dict[NodeId, NodeId] = {}
         # The state each running request resumed from when it was scheduled.
-        self._attached: dict[str, NodeId] = {}
         # Which of a pair each state is, and which kind each running request
         # resumed from: its session's next turns most likely do the same.
         self._kind: dict[NodeId, str] = {}
@@ -643,7 +642,6 @@ class SessionKVCacheManager(KVCacheManager):
             num_scheduled_end += length
             self._resumed[request.request_id] = (node, length)
             self._attach_point[request.request_id] = (node, length)
-            self._attached[request.request_id] = node.node_id
             if node.node_id in self._aligned_nodes:
                 self._aligned_used += 1
                 self._aligned_nodes.discard(node.node_id)
@@ -658,16 +656,16 @@ class SessionKVCacheManager(KVCacheManager):
         self._scheduled_from[request.request_id] = num_scheduled_end - num_new_tokens
         boundary = request.num_computed_tokens
         prefill_end = self._prefill_save_point(request)
+        stop = (
+            self._stops.pop(request.request_id, None)
+            if self.commit_points_only and boundary
+            else None
+        )
         if (
             self.commit_points_only
             and boundary
             and (
-                boundary
-                in (
-                    request.shared_prefix_boundary,
-                    prefill_end,
-                    self._stops.pop(request.request_id, None),
-                )
+                boundary in (request.shared_prefix_boundary, prefill_end, stop)
                 or (
                     request.checkpoint_block
                     and boundary % request.checkpoint_block == 0
@@ -1064,7 +1062,7 @@ class SessionKVCacheManager(KVCacheManager):
             # The state the request attached to: a prompt-end or divergence
             # copy saved meanwhile replaces it in `_resumed`.
             resumed, length = self._attach_point.get(request_id, (None, 0))
-            attached = self._attached.pop(request_id, None)
+            attached = resumed.node_id if resumed is not None else None
             if attached is not None and node_id is not None:
                 other = self._alternate.pop(attached, None)
                 if other is not None:
@@ -1098,7 +1096,6 @@ class SessionKVCacheManager(KVCacheManager):
         # A preempted request's prompt-end state stays published like its
         # other chunks, but is no longer a running request's to protect.
         self._prompt_end.pop(request_id, None)
-        self._attached.pop(request_id, None)
         self._lineage.pop(request_id, None)
         self._own.pop(request_id, None)
         self._stops.pop(request_id, None)
@@ -1384,8 +1381,7 @@ class SessionKVCacheManager(KVCacheManager):
         for node in nodes:
             if node.node_id in protected:
                 continue
-            if self._debug_counts is not None:
-                self._count(f"evict_{self._kind.get(node.node_id, 'other')}")
+            self._count(f"evict_{self._kind.get(node.node_id, 'other')}")
             if self._trims_whole_nodes() or not self._trim(node, num_blocks):
                 # The least recently used idle state goes, as prefix caching
                 # evicts by age alone: if it has no exclusive tail left, its
@@ -1485,7 +1481,6 @@ class SessionKVCacheManager(KVCacheManager):
         self._waiting.clear()
         self._prompt_end.clear()
         self._alternate.clear()
-        self._attached.clear()
         self._kind.clear()
         self._lineage.clear()
         self.epoch += 1

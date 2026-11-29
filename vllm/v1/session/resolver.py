@@ -329,8 +329,7 @@ class SessionResolver:
         length = self._resume_length(node, cut_to_item_start(request, end))
         if not length:
             return None
-        first = self.request_session.get(request.request_id) != session_id
-        self.num_continued += first
+        self.num_continued += 1
         session.state = SessionState.ACTIVE
         session.writer = request.request_id
         self.request_session[request.request_id] = session_id
@@ -342,7 +341,7 @@ class SessionResolver:
             candidates,
             self.seq,
             length,
-            lost_state=False if first else None,
+            lost_state=False,
         )
 
     def _packed_tokens(self, request: Request) -> bytes:

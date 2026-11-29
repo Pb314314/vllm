@@ -122,8 +122,8 @@ running request holds its own blocks, so only the node it is attaching and the n
 requests write are protected. If that covers the deficit, it frees the least recently used
 idle nodes:
 
-- In attention-only models with one KV cache group, it trims their exclusive tails block by
-  block, like prefix caching's block LRU.
+- In attention-only models, it trims their exclusive tails block by block, in every group
+  back to the same resume position, like prefix caching's block LRU.
 - In other models it removes them whole.
 
 In attention-only models, a request that resumed a state at its last block boundary holds
@@ -143,8 +143,8 @@ Traffic that does not thrash keeps its full concurrency.
 
 Removing a node frees only the blocks no other node holds. An earlier state of a
 conversation therefore frees its saved recurrent state, while later states keep resuming the
-conversation. A waiting request's match and a preempted request's chunks are not protected,
-again matching prefix caching.
+conversation. The state a queued request will resume goes last, after every other idle
+state; a preempted request's chunks are not protected, matching prefix caching.
 
 ## Releasing ended sessions
 
