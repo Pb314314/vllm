@@ -1793,3 +1793,28 @@ def test_session_pressure_reports_live_states_and_working_set():
     assert 0 < pressure["live_states"] < len(h.store.nodes)
     h.store._horizon = 1000.0
     assert h.store.session_pressure()["live_working_set"] > newest
+
+
+def test_new_session_waits_at_most_half_the_inactivity_horizon(monkeypatch):
+    """A new session held back for live sessions is admitted once it has
+    waited as long as sessions typically idle between turns."""
+    monkeypatch.setenv("VLLM_SESSION_ADMISSION", "liveness")
+    h = Harness(num_blocks=200, hybrid=True)
+    store = h.store
+    live = [
+        h.add(
+            [30000 + 1000 * i + t for t in range(160)], max_tokens=2, session_id=f"s{i}"
+        )
+        for i in range(12)
+    ]
+    h.run(*live, max_steps=500)
+    store._horizon = 1e9
+    long = h.add([90000 + t for t in range(16)], max_tokens=200)
+    h.step()
+    newcomer = h.add([70000 + t for t in range(400)], max_tokens=2, session_id="new")
+    h.step()
+    assert newcomer.num_computed_tokens == 0
+    # Still live, but the newcomer has now waited half the horizon.
+    newcomer.arrival_time -= 1e9
+    h.run(newcomer, max_steps=100)
+    assert long.num_computed_tokens > 0

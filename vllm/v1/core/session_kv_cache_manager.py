@@ -295,7 +295,9 @@ class SessionKVCacheManager(KVCacheManager):
         # Admission policy under memory pressure (experiment knob): "liveness"
         # lets a request that starts a new session evict only the states of
         # inactive sessions and keeps `live_budget` of the pool for live
-        # sessions and running requests; "reserve" is the idle-state reserve.
+        # sessions and running requests, waiting at most half the learned
+        # inactivity horizon; "reserve" is the idle-state reserve, which holds
+        # back every admission while sessions lose states; "both" applies both.
         self.admission = os.environ.get("VLLM_SESSION_ADMISSION", "reserve")
         self.live_budget = float(os.environ.get("VLLM_SESSION_LIVE_BUDGET", "0.9"))
         self._clock = time.monotonic
@@ -1173,12 +1175,19 @@ class SessionKVCacheManager(KVCacheManager):
         requests grow into."""
         binding = request.session_binding
         if (
-            self.admission != "liveness"
+            self.admission not in ("liveness", "both")
             or request.num_computed_tokens
             or request.num_preemptions
             or (binding is not None and binding.lost_state is not None)
             or not next(iter(self.coordinator.single_type_managers)).req_to_blocks
         ):
+            return False
+        if (
+            self._horizon is not None
+            and time.time() - request.arrival_time > self._horizon / 2
+        ):
+            # Waited as long as sessions typically idle between turns: no
+            # new session starves behind live ones.
             return False
         # Within a step nothing frees up: once one new session waits, the
         # rest do too, without rescanning the states.
@@ -1238,7 +1247,7 @@ class SessionKVCacheManager(KVCacheManager):
             return True
         if (
             self._admitting
-            and self.admission == "reserve"
+            and self.admission in ("reserve", "both")
             and self._thrashing()
             and len(self._held) - deficit
             < self.state_reserve * self.block_pool.num_gpu_blocks
