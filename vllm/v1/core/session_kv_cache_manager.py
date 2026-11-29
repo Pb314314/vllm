@@ -1295,9 +1295,13 @@ class SessionKVCacheManager(KVCacheManager):
     def _num_reclaimable_blocks(self, limit: int) -> int:
         """Count blocks repeated eviction can free, stopping at `limit`: every
         block only idle nodes reference, outside the nodes eviction keeps."""
+        # Running requests hold their own nodes' blocks (ref_cnt > held), so
+        # only the other protected nodes need listing: prompt-end copies and
+        # the attach being allocated.
+        own = {node.node_id for node in self._own.values()}
         attaching = {
             b.block_id
-            for node_id in self._protected()
+            for node_id in self._protected() - own
             if node_id in self.nodes
             for group in self.nodes[node_id].blocks
             for b in group
