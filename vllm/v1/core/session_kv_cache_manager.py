@@ -1540,6 +1540,10 @@ class SessionKVCacheManager(KVCacheManager):
             len(self.nodes),
             self._debug_counts,
         )
+        logger.info(
+            "Session KV pressure: %s",
+            {k: round(v, 3) for k, v in self.session_pressure().items()},
+        )
         steps = self._step_profile.pop("steps", 0)
         if steps:
             logger.info(
@@ -1548,6 +1552,41 @@ class SessionKVCacheManager(KVCacheManager):
                 {k: round(v / steps, 2) for k, v in sorted(self._step_profile.items())},
             )
         self._step_profile.clear()
+
+    def session_pressure(self) -> dict[str, float]:
+        """What an agentic or RL client can steer concurrency by: idle states
+        used within the learned inactivity horizon (all of them until one is
+        learned), the share of the pool they and running requests hold, and
+        the share of recent session turns that came back to an evicted state."""
+        stale = -math.inf if self._horizon is None else self._clock() - self._horizon
+        blocks = self.block_pool.blocks
+        live_nodes = 0
+        live: set[int] = set()
+        for node in reversed(self.nodes.values()):
+            if self._touched.get(node.node_id, 0.0) <= stale:
+                break
+            live_nodes += 1
+            live.update(
+                b.block_id
+                for group in node.blocks
+                for b in group
+                if not b.is_null
+                and self._held[b.block_id] == blocks[b.block_id].ref_cnt
+            )
+        total = self.block_pool.num_gpu_blocks - 1
+        idle_total = sum(
+            held == blocks[block_id].ref_cnt for block_id, held in self._held.items()
+        )
+        running = total - self.block_pool.get_num_free_blocks() - idle_total
+        outcomes = self._resume_outcomes
+        return {
+            "live_states": live_nodes,
+            "live_working_set": (running + len(live)) / total if total else 0.0,
+            "lost_state_rate": (
+                outcomes[True] / outcomes.total() if outcomes.total() else 0.0
+            ),
+            "inactive_after_s": self._horizon or 0.0,
+        }
 
     @property
     def usage(self) -> float:

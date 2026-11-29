@@ -1774,3 +1774,22 @@ def test_usage_counts_idle_states_as_free():
     assert h.store.block_pool.get_usage() > 0.05
     h.store._usage_at = -1.0
     assert h.store.usage == 0.0
+
+
+def test_session_pressure_reports_live_states_and_working_set():
+    """Idle states used within the inactivity horizon count as live; older
+    ones do not, and their blocks leave the live working set."""
+    h = Harness(num_blocks=400, hybrid=True)
+    now = [0.0]
+    h.store._clock = lambda: now[0]
+    first = h.add([30000 + t for t in range(160)], max_tokens=2, session_id="a")
+    h.run(first)
+    now[0] = 100.0
+    second = h.add([40000 + t for t in range(160)], max_tokens=2, session_id="b")
+    h.run(second)
+    h.store._horizon = 10.0
+    pressure = h.store.session_pressure()
+    newest = h.store.session_pressure()["live_working_set"]
+    assert 0 < pressure["live_states"] < len(h.store.nodes)
+    h.store._horizon = 1000.0
+    assert h.store.session_pressure()["live_working_set"] > newest
