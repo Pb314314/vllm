@@ -194,7 +194,9 @@ ended.
 `VLLM_SESSION_STRICT=1` turns every state the store failed to save, other than for memory
 pressure or a format limit, into an error. Otherwise each reason is logged once and counted in
 the session stats printed at shutdown. `VLLM_SESSION_OCCUPANCY_S=<seconds>` logs where the
-block pool goes (free, idle states, running requests) at that interval.
+block pool goes (free, idle states, running requests) at that interval. KV cache usage
+(metrics, scheduling, DP load balancing) counts only what running requests hold, as with
+prefix caching, whose cached blocks count as free.
 
 ## Group kinds
 

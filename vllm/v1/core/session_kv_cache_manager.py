@@ -281,6 +281,8 @@ class SessionKVCacheManager(KVCacheManager):
         self._next_occupancy = 0.0
         # Per-interval scheduling profile logged with the occupancy (same knob).
         self._step_profile: Counter[str] = Counter()
+        self._usage = 0.0
+        self._usage_at = -1.0
         self._debug_counts: dict[str, int] = {}
         # Thrashing control (experiment knob; 0.7 from a GPU sweep: no loss where
         # nothing thrashes, +25% over prefix caching on GLM-5.3 + MTP5):
@@ -1547,6 +1549,24 @@ class SessionKVCacheManager(KVCacheManager):
                 {k: round(v / steps, 2) for k, v in sorted(self._step_profile.items())},
             )
         self._step_profile.clear()
+
+    @property
+    def usage(self) -> float:
+        """Share of the pool running requests hold. Blocks only idle states
+        hold count as free, as prefix caching counts its cached blocks: they
+        go to whatever needs them (refreshed at most once a second)."""
+        now = time.monotonic()
+        if now - self._usage_at >= 1.0:
+            self._usage_at = now
+            total = self.block_pool.num_gpu_blocks - 1
+            blocks = self.block_pool.blocks
+            idle = sum(
+                held == blocks[block_id].ref_cnt
+                for block_id, held in self._held.items()
+            )
+            used = total - self.block_pool.get_num_free_blocks() - idle
+            self._usage = max(0.0, used / total) if total > 0 else 0.0
+        return self._usage
 
     def session_stats(self) -> dict[str, int]:
         held = {b.block_id for n in self.nodes.values() for g in n.blocks for b in g}

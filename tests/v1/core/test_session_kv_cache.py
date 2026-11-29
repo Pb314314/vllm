@@ -1763,3 +1763,14 @@ def test_release_keeps_hybrid_checkpoints_other_sessions_resume():
     h.run(c)
     assert h.store.num_attached_tokens >= 256
     check_invariants(h)
+
+
+def test_usage_counts_idle_states_as_free():
+    """KV cache usage reports what running requests hold, as with prefix
+    caching: a pool full of idle states reads as free."""
+    h = Harness(num_blocks=200)
+    r = h.add([10 + t for t in range(320)], max_tokens=1)
+    h.run(r)
+    assert h.store.block_pool.get_usage() > 0.05
+    h.store._usage_at = -1.0
+    assert h.store.usage == 0.0
