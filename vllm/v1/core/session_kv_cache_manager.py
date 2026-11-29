@@ -106,10 +106,6 @@ _MAX_PROMPT_TAIL = 64
 def validate_session_cache_config(vllm_config: VllmConfig) -> None:
     unsupported = {
         "encoder-decoder models": vllm_config.model_config.is_encoder_decoder,
-        "pipeline parallelism": (
-            vllm_config.parallel_config.pipeline_parallel_size > 1
-            and os.environ.get("VLLM_SESSION_ALLOW_PP") != "1"
-        ),
     }
     found = [name for name, present in unsupported.items() if present]
     if found:
