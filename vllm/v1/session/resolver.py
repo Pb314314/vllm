@@ -45,8 +45,21 @@ def pack_tokens(tokens: Sequence[int]) -> bytes:
     return array("i", tokens).tobytes()
 
 
+_MASK64 = (1 << 64) - 1
+
+
 def _item_key(identifier: str) -> int:
-    return int.from_bytes(hashlib.blake2b(identifier.encode(), digest_size=4).digest())
+    return int.from_bytes(hashlib.blake2b(identifier.encode(), digest_size=8).digest())
+
+
+def _position_key(item: int, offset: int) -> int:
+    """A 31-bit key for one position of an item, mixed (splitmix64) from the
+    item's 64-bit content hash and the offset: positions collide
+    independently, so two items match whole only if every key agrees."""
+    z = (item + (offset + 1) * 0x9E3779B97F4A7C15) & _MASK64
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK64
+    return -1 - ((z ^ (z >> 31)) & 0x7FFFFFFF)
 
 
 def pack_request_tokens(request: Request, start: int, end: int) -> bytes:
@@ -72,14 +85,14 @@ def pack_request_tokens(request: Request, start: int, end: int) -> bytes:
                 digest = hashlib.blake2b(
                     tensor_data(embeds[pos]), digest_size=4
                 ).digest()
-                keys[pos - start] = -1 - (int.from_bytes(digest) & 0x7FFFFFFE)
+                keys[pos - start] = -1 - (int.from_bytes(digest) & 0x7FFFFFFF)
     for feature in request.mm_features:
         offset, length = feature.mm_position.offset, feature.mm_position.length
         lo, hi = max(offset, start), min(offset + length, end)
         if lo < hi:
-            base = _item_key(feature.identifier)
+            item = _item_key(feature.identifier)
             for pos in range(lo, hi):
-                keys[pos - start] = -1 - ((base + pos - offset) & 0x7FFFFFFE)
+                keys[pos - start] = _position_key(item, pos - offset)
     return keys.tobytes()
 
 
