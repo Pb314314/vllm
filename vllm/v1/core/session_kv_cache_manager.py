@@ -30,6 +30,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import replace
 from typing import Any
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import BlockRemoved
 from vllm.logger import init_logger
@@ -285,9 +286,7 @@ class SessionKVCacheManager(KVCacheManager):
         # Experiment knob (not a supported setting): VLLM_SESSION_PROTECT_WAITING=0
         # restores plain LRU.
         # Debug knob: log block pool occupancy every this many seconds.
-        self._occupancy_interval = float(
-            os.environ.get("VLLM_SESSION_OCCUPANCY_S", "0")
-        )
+        self._occupancy_interval = envs.VLLM_SESSION_OCCUPANCY_S
         self._next_occupancy = 0.0
         # Per-interval scheduling profile logged with the occupancy (same knob).
         self._step_profile: Counter[str] = Counter()
@@ -342,7 +341,7 @@ class SessionKVCacheManager(KVCacheManager):
         self._reserving = False
         self._admitting = False
         # Tests and model bring-up: any unexpected fallback is an error.
-        self._strict = os.environ.get("VLLM_SESSION_STRICT", "0") == "1"
+        self._strict = envs.VLLM_SESSION_STRICT
         self._seal_failure = ""
         self.protect_waiting = (
             os.environ.get("VLLM_SESSION_PROTECT_WAITING", "1") == "1"
