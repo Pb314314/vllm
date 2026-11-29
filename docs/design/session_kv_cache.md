@@ -132,6 +132,14 @@ finishes and its session moves on, the earlier state is dropped. A conversation 
 keeps one state per branch, not one per turn. Hybrid states are kept: each holds the only
 saved state at its position.
 
+While other requests run, a request that starts may not evict idle states below 70% of the
+block pool (`VLLM_SESSION_STATE_RESERVE`, an experiment knob; `0` disables it); it waits for
+the running requests instead. Without it, under memory pressure new admissions evicted idle
+sessions' states whole, those sessions came back to full recomputes, and the running set
+collapsed (seen with hybrid models and speculative decoding). It applies only once later
+turns of sessions have resumed, so traffic whose states are never reused keeps its full
+concurrency.
+
 Removing a node frees only the blocks no other node holds. An earlier state of a
 conversation therefore frees its saved recurrent state, while later states keep resuming the
 conversation. A waiting request's match and a preempted request's chunks are not protected,
@@ -148,6 +156,45 @@ shared by a group of rollouts, stay with them. The public
 API (`LLM`, OpenAI server) is not defined yet. Requests without a `session_id` are freed
 only by eviction.
 
+## Shared prefixes on hybrid models
+
+A hybrid state resumes only where it was saved, so a prefix that two requests share but that
+no request stopped at (a system prompt) is not resumable by itself. Three mechanisms cover it:
+
+- The chat renderer (every chat-style API: chat completions, Responses, Anthropic messages,
+  `LLM.chat`) marks where the leading system and developer messages end. The engine saves a
+  state there the first time it sees that system prompt, so the second request resumes all of
+  it.
+- A prefill of a prefix no state holds saves states at block-aligned chunk ends and at the
+  last block boundary in the prompt, as prefix caching does, for raw token prompts. Each
+  costs a prefill stop, so the store keeps making them only while other requests resume from
+  them.
+- A request that diverges from a published path saves a state at the divergence, so later
+  requests resume exactly there.
+
+## Inputs
+
+Multimodal items and prompt embeddings are matched by content: inside an item, the resolver
+uses a key of the item's content hash and offset instead of the placeholder token, and a
+prompt-embedding row is keyed by a hash of the row. Resume points never fall inside a
+multimodal item. LoRA adapters and cache salts partition the resolver, so states are never
+shared across adapters.
+
+## Speculative decoding
+
+A hybrid request under speculative decoding keeps its final state: the store rebuilds it from
+the speculative block that the position it stopped at selects, as the next speculative step
+would read it. Under async scheduling this works when the step before the in-flight one
+accepted all its drafts; otherwise the request falls back to the state saved where its prefill
+ended.
+
+## Diagnostics
+
+`VLLM_SESSION_STRICT=1` turns every state the store failed to save, other than for memory
+pressure or a format limit, into an error. Otherwise each reason is logged once and counted in
+the session stats printed at shutdown. `VLLM_SESSION_OCCUPANCY_S=<seconds>` logs where the
+block pool goes (free, idle states, running requests) at that interval.
+
 ## Group kinds
 
 | Group | What a node holds |
@@ -160,6 +207,7 @@ only by eviction.
 
 ## Not supported yet
 
-KV connectors (P/D, offloading, HiSparse), KV cache events,
-LoRA, multimodal inputs, prompt embeddings, streaming input, pipeline parallelism, and
-encoder-decoder models. Unsupported configurations fail at startup; unsupported requests are rejected.
+KV connectors with hybrid (recurrent-state) models (attention-only models work with P/D,
+offloading and Mooncake), KV cache events, streaming input, pipeline parallelism, and
+encoder-decoder models. Unsupported configurations fail at startup; unsupported requests are
+rejected.
