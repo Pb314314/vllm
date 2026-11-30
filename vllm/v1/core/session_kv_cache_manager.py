@@ -298,6 +298,12 @@ class SessionKVCacheManager(KVCacheManager):
         # final) until the session's next turn picks one, instead of
         # predicting which one it will need.
         self._keep_both = os.environ.get("VLLM_SESSION_KEEP_BOTH", "0") == "1"
+        # Experiment knob: evict a hybrid checkpoint whose attention blocks
+        # other states still hold (a fork point on a live session's prefix,
+        # freeing only its recurrent state) only once nothing else is left.
+        self._keep_prefix_states = (
+            os.environ.get("VLLM_SESSION_KEEP_PREFIX_STATES", "0") == "1"
+        )
 
         self.epoch = 0
         self.seq = 0
@@ -1636,7 +1642,8 @@ class SessionKVCacheManager(KVCacheManager):
     def _evict_from(
         self, nodes: Iterable[_Node], protected: set[NodeId], num_blocks: int
     ) -> bool:
-        for node in nodes:
+        deferred: list[_Node] = []
+        for node in self._prefix_states_last(nodes, protected, deferred):
             if node.node_id in protected:
                 continue
             self._count(f"evict_{self._kind.get(node.node_id, 'other')}")
@@ -1654,6 +1661,34 @@ class SessionKVCacheManager(KVCacheManager):
                 self._remove(node, evicted=True)
             return True
         return False
+
+    def _prefix_states_last(
+        self, nodes: Iterable[_Node], protected: set[NodeId], deferred: list[_Node]
+    ) -> Iterable[_Node]:
+        """`nodes` in order, hybrid checkpoints on other states' prefixes
+        after the rest when keeping those."""
+        if not (self._keep_prefix_states and self.commit_points_only):
+            yield from nodes
+            return
+        for node in nodes:
+            if node.node_id not in protected and self._on_held_prefix(node):
+                deferred.append(node)
+            else:
+                yield node
+        yield from list(deferred)
+
+    def _on_held_prefix(self, node: _Node) -> bool:
+        """Whether `node` is a checkpoint whose last attention block another
+        state also holds: removing it frees only its recurrent state."""
+        if node.node_id in self._kind:
+            return False
+        for manager, blocks in zip(self.coordinator.single_type_managers, node.blocks):
+            if self._stateful(manager) or not self._positional(manager):
+                continue
+            last = next((b for b in reversed(blocks) if not b.is_null), None)
+            if last is not None and self._held[last.block_id] < 2:
+                return False
+        return True
 
     def _trims_whole_nodes(self) -> bool:
         # A hybrid state resumes only at its commit points; anything else can
