@@ -719,6 +719,12 @@ class SessionKVCacheManager(KVCacheManager):
         binding = request.session_binding
         lost = binding.lost_state if binding is not None else None
         if (
+            binding is not None
+            and request.num_computed_tokens == 0
+            and request.num_preemptions == 0
+        ):
+            self._note_resume_gap(request, binding, pending)
+        if (
             lost is not None
             and request.num_computed_tokens == 0
             and request.num_preemptions == 0
@@ -760,6 +766,36 @@ class SessionKVCacheManager(KVCacheManager):
         if end > self._published_end(request):
             self._publish(request, end)
         return new_blocks
+
+    def _note_resume_gap(
+        self,
+        request: Request,
+        binding: SessionBinding,
+        pending: tuple[str, _Node, int] | None,
+    ) -> None:
+        """Diagnostics: tokens a new request matches past where it resumes
+        (recomputed although cached content matched), by size and by the kind
+        of state it resumed from."""
+        matched = min(binding.match_length, request.num_prompt_tokens - 1)
+        resumed = pending[2] if pending is not None else 0
+        gap = max(0, matched - resumed)
+        kind = (
+            self._kind.get(pending[1].node_id, "other")
+            if pending is not None
+            else "none"
+        )
+        bucket = next(
+            (f"<{b}" for b in (1, 256, 1024, 4096, 16384) if gap < b), ">=16384"
+        )
+        counts = self._debug_counts
+        for key, n in (
+            (f"gap_{bucket}", 1),
+            ("gap_tokens", gap),
+            ("matched_tokens", matched),
+            (f"resumed_{kind}", 1),
+            (f"gap_tokens_{kind}", gap),
+        ):
+            counts[key] = counts.get(key, 0) + n
 
     def _save_prefill_states(
         self, request: Request, boundary: int, num_scheduled_end: int
