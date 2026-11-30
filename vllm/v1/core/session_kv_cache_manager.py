@@ -44,6 +44,7 @@ from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
     resolve_block_hashes,
 )
+from vllm.v1.core.session_host_tier import SessionHostTier
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
@@ -153,10 +154,16 @@ class _Node:
 
     def resume_length(self, length: int, alignment: int) -> int:
         """Longest position <= `length` a request can resume this node at."""
-        if self.commit_points is None:
-            length = min(length, self.end)
-            return length - length % alignment
-        return max((c for c in self.commit_points if c <= length), default=0)
+        return _resume_length(self.end, self.commit_points, length, alignment)
+
+
+def _resume_length(
+    end: int, commit_points: tuple[int, ...] | None, length: int, alignment: int
+) -> int:
+    if commit_points is None:
+        length = min(length, end)
+        return length - length % alignment
+    return max((c for c in commit_points if c <= length), default=0)
 
 
 class SessionKVCacheManager(KVCacheManager):
@@ -398,6 +405,14 @@ class SessionKVCacheManager(KVCacheManager):
         self.num_attached_tokens = 0
         self.num_stale_bindings = 0
         self.num_evicted_blocks = 0
+        # Host memory as a second tier (with a CPU offload connector).
+        self.host: SessionHostTier | None = None
+        # Waiting requests whose state is being copied back from host memory.
+        self._awaiting_reload: set[str] = set()
+
+    def attach_host_tier(self, host: SessionHostTier) -> None:
+        host.store = self
+        self.host = host
 
     def connect(
         self,
@@ -410,6 +425,11 @@ class SessionKVCacheManager(KVCacheManager):
     def _emit(self, make_event: Callable[[int], StoreEvent]) -> None:
         self.seq += 1
         event = make_event(self.seq)
+        if self.host is not None and (
+            isinstance(event, (NodePublished, NodeExtended))
+            or (isinstance(event, NodeTruncated) and event.end > 0)
+        ):
+            self.host.mark_dirty(event.node_id)
         for listener in self._listeners:
             listener(event)
 
@@ -424,6 +444,7 @@ class SessionKVCacheManager(KVCacheManager):
         self, request: Request, max_cache_hit_length: int | None = None
     ) -> tuple[KVCacheBlocks, int, int]:
         self._pending = None
+        self._awaiting_reload.discard(request.request_id)
         binding = request.session_binding
         if not self.prefix_cache_lookup_enabled(request) or binding is None:
             return self.empty_kv_cache_blocks, 0, 0
@@ -441,6 +462,8 @@ class SessionKVCacheManager(KVCacheManager):
         found = None
         for candidate in binding.candidates:
             node = self.nodes.get(candidate.node_id)
+            if node is None and self._awaits_reload(request, candidate, limit):
+                return self.empty_kv_cache_blocks, 0, 0
             if node is None or (
                 node.node_id in self._unsettled
                 and node.node_id not in self._copy_sources
@@ -489,6 +512,44 @@ class SessionKVCacheManager(KVCacheManager):
             self._table(node, length, group) for group in range(len(self.block_sizes))
         )
         return self.create_kv_cache_blocks(blocks), length, checkpoint
+
+    def _awaits_reload(self, request: Request, candidate: Any, limit: int) -> bool:
+        """Whether `request` waits for its candidate state to come back from
+        host memory (a copy takes milliseconds; recomputing, seconds)."""
+        host = self.host
+        if host is None or candidate.node_id not in host.offloaded:
+            return False
+        copy = host.copies[candidate.node_id]
+        length = min(candidate.length - self.draft_lookahead, limit)
+        if not _resume_length(
+            copy.end, copy.commit_points, length, self.resume_alignment
+        ):
+            return False
+        if candidate.node_id not in host.reloading:
+            num_blocks = len(copy.host_blocks())
+            if not self._ensure_free_blocks(num_blocks):
+                return False
+            new = iter(self.block_pool.get_new_blocks(num_blocks))
+            null = self.block_pool.null_block
+            host.start_reload(
+                candidate.node_id,
+                tuple([null if h is None else next(new) for h in g] for g in copy.host),
+            )
+            self._count("host_reloads")
+        self._awaiting_reload.add(request.request_id)
+        return True
+
+    def _reloaded(
+        self,
+        node_id: NodeId,
+        end: int,
+        commit_points: tuple[int, ...] | None,
+        blocks: tuple[list[KVCacheBlock], ...],
+    ) -> None:
+        """A node copied back from host memory, holding `blocks`."""
+        self.nodes[node_id] = _Node(node_id, end, blocks, commit_points)
+        self._held.update(b.block_id for g in blocks for b in g if not b.is_null)
+        self._touch(node_id)
 
     def take_kv_cache_block_copies(
         self,
@@ -1101,6 +1162,13 @@ class SessionKVCacheManager(KVCacheManager):
                     self._alternate.pop(other, None)
                     unused = self.nodes.get(other)
                     if (
+                        unused is None
+                        and self.host is not None
+                        and other in self.host.offloaded
+                        and other not in self._waiting.values()
+                    ):
+                        self._drop_offloaded(other, evicted=False)
+                    if (
                         unused is not None
                         and unused not in self._own.values()
                         and other not in self._waiting.values()
@@ -1152,6 +1220,12 @@ class SessionKVCacheManager(KVCacheManager):
         ]
         self._orphans.update(present)
         self._free_orphans()
+        if self.host is not None:
+            for n in node_ids:
+                if n in self.host.offloaded and (
+                    not self.commit_points_only or n in self._kind
+                ):
+                    self._drop_offloaded(n, evicted=False)
         freed = self.block_pool.get_num_free_blocks() - num_free
         self._debug_counts["release_calls"] = (
             self._debug_counts.get("release_calls", 0) + 1
@@ -1192,6 +1266,8 @@ class SessionKVCacheManager(KVCacheManager):
     def _touch(self, node_id: NodeId) -> None:
         self.nodes.move_to_end(node_id)
         self._touched[node_id] = self._clock()
+        if self.host is not None:
+            self.host.touch(node_id)
 
     def _note_return(self, gap: float) -> None:
         self._return_gaps.append(gap)
@@ -1204,6 +1280,9 @@ class SessionKVCacheManager(KVCacheManager):
         queued (later turns of live sessions behind it still go): it would
         take blocks live sessions' states hold, or the headroom running
         requests grow into."""
+        if request.request_id in self._awaiting_reload:
+            self._awaiting_reload.discard(request.request_id)
+            return True
         binding = request.session_binding
         if (
             not self._admission_control
@@ -1516,7 +1595,13 @@ class SessionKVCacheManager(KVCacheManager):
             if node.node_id in protected:
                 continue
             self._count(f"evict_{self._kind.get(node.node_id, 'other')}")
-            if self._trims_whole_nodes() or not self._trim(node, num_blocks):
+            if (
+                self.host is not None
+                and node.node_id not in self._orphans
+                and self.host.has_copy(node.node_id, node.blocks)
+            ):
+                self._offload(node)
+            elif self._trims_whole_nodes() or not self._trim(node, num_blocks):
                 # The least recently used idle state goes, as prefix caching
                 # evicts by age alone: if it has no exclusive tail left, its
                 # blocks are shared, and dropping it leaves them to the states
@@ -1579,8 +1664,34 @@ class SessionKVCacheManager(KVCacheManager):
         commit_points = node.commit_points
         self._emit(lambda seq: NodeTruncated(seq, node.node_id, end, commit_points))
 
+    def _offload(self, node: _Node) -> None:
+        """Free `node`'s GPU blocks, keeping it in host memory."""
+        assert self.host is not None
+        del self.nodes[node.node_id]
+        self._aligned_nodes.discard(node.node_id)
+        self.num_evicted_blocks += sum(
+            b.ref_cnt == 1 for group in node.blocks for b in group if not b.is_null
+        )
+        for group in node.blocks:
+            self._release(group)
+        self.host.offload(node.node_id)
+
+    def _drop_offloaded(self, node_id: NodeId, evicted: bool) -> None:
+        """Forget a node that lives in host memory only."""
+        assert self.host is not None
+        self.host.drop(node_id)
+        self._touched.pop(node_id, None)
+        self._kind.pop(node_id, None)
+        self._prompt_tail_tokens.pop(node_id, None)
+        other = self._alternate.pop(node_id, None)
+        if other is not None:
+            self._alternate.pop(other, None)
+        self._emit(lambda seq: NodeTruncated(seq, node_id, 0, None, evicted))
+
     def _remove(self, node: _Node, evicted: bool = False) -> None:
         del self.nodes[node.node_id]
+        if self.host is not None:
+            self.host.drop(node.node_id)
         self._touched.pop(node.node_id, None)
         self._kind.pop(node.node_id, None)
         self._aligned_nodes.discard(node.node_id)
@@ -1598,7 +1709,9 @@ class SessionKVCacheManager(KVCacheManager):
         self._emit(lambda seq: NodeTruncated(seq, node.node_id, 0, None, evicted))
 
     def reset_prefix_cache(self) -> bool:
-        if any(m.req_to_blocks for m in self.coordinator.single_type_managers):
+        if any(m.req_to_blocks for m in self.coordinator.single_type_managers) or (
+            self.host is not None and self.host.reloading
+        ):
             # Like prefix caching, never reset under running requests.
             return False
         # The block pool reports every block cleared at once.
@@ -1607,6 +1720,9 @@ class SessionKVCacheManager(KVCacheManager):
             for group in node.blocks:
                 self._release(group)
         self.nodes.clear()
+        if self.host is not None:
+            self.host.reset()
+        self._awaiting_reload.clear()
         self._pending = None
         self._unsettled.clear()
         self._copy_sources.clear()
@@ -1738,5 +1854,11 @@ class SessionKVCacheManager(KVCacheManager):
             "attached_tokens": self.num_attached_tokens,
             "stale_bindings": self.num_stale_bindings,
             "evicted_blocks": self.num_evicted_blocks,
+            **(
+                {f"host_{k}": v for k, v in self.host.stats.items()}
+                | {"host_nodes": len(self.host.offloaded)}
+                if self.host is not None
+                else {}
+            ),
             **self._debug_counts,
         }

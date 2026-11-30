@@ -1634,6 +1634,9 @@ class VllmConfig:
             and self.kv_transfer_config is not None
             and self.model_config is not None
             and self.model_config.is_hybrid
+            # The session cache keeps its own states in host memory through
+            # the CPU offload connector.
+            and self.kv_transfer_config.kv_connector != "SimpleCPUOffloadConnector"
             # Experiment: P/D connectors transfer a request's own blocks and
             # recurrent state, independent of how the cache names states.
             and os.environ.get("VLLM_SESSION_HYBRID_CONNECTOR") != "1"

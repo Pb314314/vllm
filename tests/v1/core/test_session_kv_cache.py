@@ -17,6 +17,7 @@ import torch
 from vllm.sampling_params import SamplingParams
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.session_host_tier import SessionHostTier
 from vllm.v1.core.session_kv_cache_manager import (
     SessionKVCacheManager,
     validate_session_request,
@@ -64,6 +65,7 @@ class Harness:
         ring: bool = False,
         compress_ratio: int = 1,
         second_block: int | None = None,
+        host_blocks: int | None = None,
         **kwargs,
     ):
         def spec(block_size: int, tokens_per_state: int = 1) -> AttentionSpec:
@@ -121,6 +123,12 @@ class Harness:
         # token prefix it was computed from.
         self.slots: dict[int, dict[int, int]] = {}
         self.states: dict[int, int] = {}
+        # A host memory tier, with its blocks' simulated content.
+        self.host = None
+        self.host_kv: dict[int, tuple[dict[int, int], int | None]] = {}
+        if host_blocks is not None:
+            self.host = SessionHostTier(host_blocks)
+            self.store.attach_host_tier(self.host)
 
     def add(
         self,
@@ -147,6 +155,17 @@ class Harness:
 
     def step(self):
         output = self.sched.schedule()
+        transfers = self.host.build_transfers() if self.host is not None else None
+        if transfers is not None:
+            # Copies back run before the forward reads them.
+            _, _, _, _, load_host, load_gpu = transfers
+            for h, g in zip(load_host, load_gpu):
+                slots, state = self.host_kv[h]
+                self.slots[g] = dict(slots)
+                if state is None:
+                    self.states.pop(g, None)
+                else:
+                    self.states[g] = state
         for new in output.scheduled_new_reqs:
             self.cached.setdefault(new.req_id, new.num_computed_tokens)
         # The worker gathers every source before writing any destination.
@@ -191,6 +210,17 @@ class Harness:
                 sampled_token_ids=sampled,
             ),
         )
+        if transfers is not None:
+            # Stores read what this step's forward wrote; both complete now.
+            store_event, store_gpu, store_host, load_event, _, _ = transfers
+            for g, h in zip(store_gpu, store_host):
+                self.host_kv[h] = (dict(self.slots.get(g, {})), self.states.get(g))
+            if store_event >= 0:
+                self.host.on_store_reports({store_event: 1}, 1)
+            if load_event >= 0:
+                self.host.take_finished_loads(
+                    set(self.host.load_event_to_ids()[load_event])
+                )
         check_invariants(self)
         return output
 
@@ -263,6 +293,9 @@ def check_invariants(h: Harness) -> None:
     # Endpoints of state rebuilds queued for the next step.
     for _, slots, _, dst in store._state_copies:
         expected.update(b.block_id for b in [*slots, dst])
+    # Blocks of states being copied back from host memory.
+    for blocks in h.host.reloading.values() if h.host is not None else ():
+        expected.update(b.block_id for group in blocks for b in group if not b.is_null)
     # Endpoints of block copies queued for the next step.
     for manager in store.coordinator.single_type_managers:
         for source, dst in manager._pending_cow_copies:
@@ -276,7 +309,12 @@ def check_invariants(h: Harness) -> None:
     # Same process, no lag: the resolver mirrors the store exactly, plus the
     # ghosts of evicted session states.
     assert h.resolver.seq == store.seq
-    assert h.resolver.nodes.keys() - h.resolver.ghosts.keys() == store.nodes.keys()
+    offloaded = h.host.offloaded if h.host is not None else set()
+    assert not offloaded & store.nodes.keys()
+    assert (
+        h.resolver.nodes.keys() - h.resolver.ghosts.keys()
+        == store.nodes.keys() | offloaded
+    )
     assert not h.resolver.ghosts.keys() & store.nodes.keys()
     for node_id, node in store.nodes.items():
         assert h.resolver.nodes[node_id].end == node.end
@@ -495,9 +533,15 @@ def test_hybrid_resumes_only_at_commit_points():
         (True, None, True),
     ],
 )
+@pytest.mark.parametrize("host_blocks", [None, 50])
 @pytest.mark.parametrize("seed", range(8))
 def test_fuzz_invariants(
-    seed: int, hybrid: bool, sliding_window: int | None, ring: bool, budget: int
+    seed: int,
+    hybrid: bool,
+    sliding_window: int | None,
+    ring: bool,
+    budget: int,
+    host_blocks: int | None,
 ):
     rng = random.Random(seed)
     h = Harness(
@@ -506,6 +550,7 @@ def test_fuzz_invariants(
         sliding_window=sliding_window,
         ring=ring,
         max_num_batched_tokens=budget,
+        host_blocks=host_blocks,
     )
     done: list[Request] = []
     live: list[Request] = []
@@ -1897,3 +1942,24 @@ def test_new_sessions_wait_from_the_start_once_clients_release(
     assert not store.wait_for_live_sessions(newcomer)
     store.release(h.resolver.release(["s0"]))
     assert store.wait_for_live_sessions(newcomer)
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_evicted_state_comes_back_from_host_memory(hybrid: bool):
+    h = Harness(num_blocks=12, hybrid=hybrid, host_blocks=40)
+    first = h.add(list(range(60)))
+    h.run(first)
+    h.step()  # the idle state is copied to host memory
+    assert h.host.copies
+    # Another session takes the GPU blocks.
+    other = h.add([100 + i for i in range(150)])
+    h.run(other)
+    assert h.host.offloaded
+    later = h.add(history(first) + [5, 6])
+    h.run(later)
+    # Resumed where it would have without eviction, after the copy back,
+    # reading the copied KV and state.
+    # (A hybrid state ends before the last sampled token, never computed.)
+    end = len(history(first))
+    assert h.cached[later.request_id] == (end - 1 if hybrid else end - end % BLOCK)
+    assert h.host.stats["reloads"] == 1
