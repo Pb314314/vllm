@@ -351,6 +351,13 @@ class SessionKVCacheManager(KVCacheManager):
         self._structural_prompt_end = (
             os.environ.get("VLLM_SESSION_PROMPT_END", "learned") == "structural"
         )
+        # Experiment knob: VLLM_SESSION_EVICT_LEAVES=1 evicts a hybrid model's
+        # idle states least recently used first among the deepest states of
+        # their paths only, so a path loses its tail first, as prefix caching
+        # frees a request's blocks tail first.
+        self._evict_leaves = self.commit_points_only and (
+            os.environ.get("VLLM_SESSION_EVICT_LEAVES", "0") == "1"
+        )
         self._keep_prefix_states = (
             os.environ.get("VLLM_SESSION_KEEP_PREFIX_STATES", "0") == "1"
         )
@@ -1794,9 +1801,42 @@ class SessionKVCacheManager(KVCacheManager):
             self._gd_clock = max(self._gd_clock, best_priority)
         return best
 
+    def _deeper_holders(self) -> dict[int, int]:
+        """For each block a node ends its whole blocks with, the end of the
+        deepest node holding it."""
+        managers = self.coordinator.single_type_managers
+        group = next(
+            g
+            for g, m in enumerate(managers)
+            if self._positional(m) and not self._stateful(m)
+        )
+        deepest: dict[int, int] = {}
+        for node in self.nodes.values():
+            for block in node.blocks[group]:
+                if not block.is_null and deepest.get(block.block_id, -1) < node.end:
+                    deepest[block.block_id] = node.end
+        self._leaf_group = group
+        return deepest
+
+    def _is_leaf(self, node: _Node, deepest: dict[int, int]) -> bool:
+        size = self.coordinator.single_type_managers[self._leaf_group].block_size
+        full = node.end // size
+        blocks = node.blocks[self._leaf_group]
+        if full == 0 or full > len(blocks):
+            return True
+        return deepest.get(blocks[full - 1].block_id, -1) <= node.end
+
     def _evict_from(
         self, nodes: Iterable[_Node], protected: set[NodeId], num_blocks: int
     ) -> bool:
+        if self._evict_leaves:
+            nodes = list(nodes)
+            deepest = self._deeper_holders()
+            leaves = [n for n in nodes if self._is_leaf(n, deepest)]
+            # Deeper states that eviction must keep (running, queued) keep
+            # their paths too; without any leaf, fall back to plain LRU.
+            nodes = leaves or nodes
+            self._count("evict_leaf")
         if self._gdsf:
             nodes = [n] if (n := self._gd_victim(nodes, protected)) else []
         deferred: list[_Node] = []
@@ -2034,6 +2074,7 @@ class SessionKVCacheManager(KVCacheManager):
             "Session KV pressure: %s",
             {k: round(v, 3) for k, v in self._pressure.items()},
         )
+        logger.info("Session KV idle composition: %s", self._idle_composition())
         steps = self._step_profile.pop("steps", 0)
         if steps:
             logger.info(
@@ -2042,6 +2083,32 @@ class SessionKVCacheManager(KVCacheManager):
                 {k: round(v / steps, 2) for k, v in sorted(self._step_profile.items())},
             )
         self._step_profile.clear()
+
+    def _idle_composition(self) -> dict[str, int]:
+        """Diagnostics: blocks only idle states hold, recurrent-state pages vs
+        attention blocks, and idle nodes by kind."""
+        managers = self.coordinator.single_type_managers
+        blocks = self.block_pool.blocks
+        seen: set[int] = set()
+        out: Counter[str] = Counter()
+        running = {node.node_id for node in self._own.values()}
+        for node in self.nodes.values():
+            kind = self._kind.get(node.node_id, "other")
+            if node.node_id not in running:
+                out[f"nodes_{kind}"] += 1
+            for manager, group in zip(managers, node.blocks):
+                state = self._stateful(manager) or self._is_ring(manager)
+                for b in group:
+                    if (
+                        b.is_null
+                        or b.block_id in seen
+                        or self._held[b.block_id] != blocks[b.block_id].ref_cnt
+                    ):
+                        continue
+                    seen.add(b.block_id)
+                    out["idle_state_pages" if state else "idle_attn_blocks"] += 1
+                    out[f"idle_blocks_{kind}"] += 1
+        return dict(out)
 
     def _refresh_stats(self) -> None:
         """One pass over the held blocks and the recently used nodes, for
