@@ -1828,7 +1828,13 @@ class SessionKVCacheManager(KVCacheManager):
             - self._idle_blocks,
             len(next(iter(self.coordinator.single_type_managers)).req_to_blocks),
             len(self.nodes),
-            self._debug_counts,
+            self._debug_counts
+            | (
+                {f"host_{k}": v for k, v in self.host.stats.items()}
+                | {"host_nodes": len(self.host.offloaded)}
+                if self.host is not None
+                else {}
+            ),
         )
         logger.info(
             "Session KV pressure: %s",
