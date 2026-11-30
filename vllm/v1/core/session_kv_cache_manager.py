@@ -301,6 +301,11 @@ class SessionKVCacheManager(KVCacheManager):
         # Experiment knob: evict a hybrid checkpoint whose attention blocks
         # other states still hold (a fork point on a live session's prefix,
         # freeing only its recurrent state) only once nothing else is left.
+        # Experiment knob: keep the state a session continued from, as the
+        # first to evict, for later turns that diverge before the new one.
+        self._keep_superseded = (
+            os.environ.get("VLLM_SESSION_KEEP_SUPERSEDED", "0") == "1"
+        )
         self._keep_prefix_states = (
             os.environ.get("VLLM_SESSION_KEEP_PREFIX_STATES", "0") == "1"
         )
@@ -1231,7 +1236,12 @@ class SessionKVCacheManager(KVCacheManager):
                 and self._covers(resumed, length)
             ):
                 # The session continues from the request's own state.
-                self._remove(resumed)
+                if self._keep_superseded:
+                    # Kept for turns that rewrite earlier context, first to go.
+                    self.nodes.move_to_end(resumed.node_id, last=False)
+                    self._touched[resumed.node_id] = 0.0
+                else:
+                    self._remove(resumed)
         else:
             own = self._own.get(request_id)
             computed = self._scheduled_from.get(request_id)
