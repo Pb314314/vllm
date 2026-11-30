@@ -309,6 +309,20 @@ def check_invariants(h: Harness) -> None:
     # Same process, no lag: the resolver mirrors the store exactly, plus the
     # ghosts of evicted session states.
     assert h.resolver.seq == store.seq
+    if h.host is not None:
+        # Host blocks are referenced by copies, copies in flight and the GPU
+        # blocks nodes hold; the rest are free.
+        host = h.host
+        refs: Counter[int] = Counter()
+        for copy in host.copies.values():
+            refs.update(copy.host_blocks())
+        for records in host._stores.values():
+            for _, copy, _ in records:
+                refs.update(copy.host_blocks())
+        refs.update(entry[0] for entry in host._of_gpu.values())
+        assert host._refs == refs
+        assert host._of_gpu.keys() <= store._held.keys()
+        assert sorted(host._free + list(refs)) == list(range(host.num_blocks))
     offloaded = h.host.offloaded if h.host is not None else set()
     assert not offloaded & store.nodes.keys()
     assert (

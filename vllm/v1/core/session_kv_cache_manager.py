@@ -411,7 +411,7 @@ class SessionKVCacheManager(KVCacheManager):
         self._awaiting_reload: set[str] = set()
 
     def attach_host_tier(self, host: SessionHostTier) -> None:
-        host.store = self
+        host.bind(self)
         self.host = host
 
     def connect(
@@ -1384,6 +1384,8 @@ class SessionKVCacheManager(KVCacheManager):
                 self._held[block.block_id] -= 1
                 if not self._held[block.block_id]:
                     del self._held[block.block_id]
+                    if self.host is not None:
+                        self.host.forget_gpu_block(block.block_id)
                     reported = self._reported.pop(block.block_id, None)
                     if reported is not None:
                         self.block_pool.kv_event_queue.append(
