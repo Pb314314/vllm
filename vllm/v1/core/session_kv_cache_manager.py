@@ -877,6 +877,7 @@ class SessionKVCacheManager(KVCacheManager):
                 self._anchors.setdefault(self._anchor_key(request), set()).add(
                     checkpoint.node_id
                 )
+                self._count("anchors_saved")
             if (
                 sealed
                 and request.checkpoint_block
@@ -1372,6 +1373,7 @@ class SessionKVCacheManager(KVCacheManager):
         for node_id in list(anchors):
             if node_id in self.nodes:
                 self._touch(node_id)
+                self._count("anchor_touches")
             else:
                 anchors.discard(node_id)
 
