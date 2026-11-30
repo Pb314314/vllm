@@ -30,6 +30,11 @@ class _InputOptions(TypedDict):
     """Prompt positions a session KV cache keeps a state at (where a chat's
     system messages end), set by the chat renderer."""
 
+    session_prompt_end: NotRequired[int]
+    """Where a chat prompt's last message ends, before the opener the chat
+    template appends for the reply (which later turns render differently),
+    set by the chat renderer."""
+
 
 class TokensInput(_InputOptions):
     """Represents token-based input to the engine."""

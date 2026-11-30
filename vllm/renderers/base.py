@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import copy
+import dataclasses
 import json
 import time
 import weakref
@@ -1429,6 +1430,75 @@ class BaseRenderer(ABC, Generic[_T]):
             if 0 < end < len(tokens):
                 prompt["session_checkpoints"] = [end]
 
+    def _mark_prompt_ends(
+        self,
+        eng_prompts: Sequence[Any],
+        chat_params: ChatParams,
+        tok_params: TokenizeParams,
+    ) -> None:
+        """With the session KV cache on a hybrid model, mark where each
+        prompt's last message ends, before the opener the template appends for
+        the reply: later turns render the reply without it (or differently),
+        so they diverge there, not at the prompt's end."""
+        config = self.config
+        if not (config.cache_config.session_cache and config.model_config.is_hybrid):
+            return
+        kwargs = chat_params.chat_template_kwargs or {}
+        if not kwargs.get("add_generation_prompt", True) or kwargs.get(
+            "continue_final_message"
+        ):
+            return
+        opener = self._reply_opener_tokens(chat_params, tok_params)
+        if not opener:
+            return
+        for prompt in eng_prompts:
+            tokens = (
+                prompt.get("prompt_token_ids") if isinstance(prompt, dict) else None
+            )
+            if (
+                tokens
+                and len(tokens) > len(opener)
+                and list(tokens[-len(opener) :]) == opener
+            ):
+                prompt["session_prompt_end"] = len(tokens) - len(opener)
+
+    def _reply_opener_tokens(
+        self, chat_params: ChatParams, tok_params: TokenizeParams
+    ) -> list[int]:
+        """The tokens the template appends to open the reply (cached)."""
+        key = repr(chat_params)
+        cache = self.__dict__.setdefault("_reply_opener_cache", {})
+        if key in cache:
+            return cache[key]
+        rendered = []
+        for flag in (False, True):
+            params = dataclasses.replace(
+                chat_params,
+                chat_template_kwargs={
+                    **(chat_params.chat_template_kwargs or {}),
+                    "add_generation_prompt": flag,
+                },
+            )
+            try:
+                _, dict_prompt = self.render_messages(
+                    [{"role": "user", "content": "x"}], params
+                )
+                (tok_prompt,) = self.tokenize_prompts([dict_prompt], tok_params)
+            except Exception:
+                logger.debug("Rendering the reply opener failed", exc_info=True)
+                rendered = []
+                break
+            rendered.append(list(tok_prompt.get("prompt_token_ids") or []))
+        opener: list[int] = []
+        if len(rendered) == 2:
+            without, with_ = rendered
+            if with_[: len(without)] == without:
+                opener = with_[len(without) :]
+        if len(cache) >= 64:
+            cache.pop(next(iter(cache)))
+        cache[key] = opener
+        return opener
+
     def _system_prompt_tokens(
         self,
         leading: list["ChatCompletionMessageParam"],
@@ -1497,6 +1567,7 @@ class BaseRenderer(ABC, Generic[_T]):
         self._mark_system_prompt_ends(
             conversations, eng_prompts, chat_params, tok_params
         )
+        self._mark_prompt_ends(eng_prompts, chat_params, tok_params)
 
         return out_conversations, eng_prompts
 
@@ -1542,5 +1613,6 @@ class BaseRenderer(ABC, Generic[_T]):
         self._mark_system_prompt_ends(
             conversations, eng_prompts, chat_params, tok_params
         )
+        self._mark_prompt_ends(eng_prompts, chat_params, tok_params)
 
         return out_conversations, eng_prompts

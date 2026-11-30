@@ -80,6 +80,19 @@ logger = init_logger(__name__)
 SESSION_CHECKPOINT_HINT = "session_checkpoint"
 
 
+def hinted_prompt_end(request: Request) -> int | None:
+    """Where the renderer marked the prompt's last message end."""
+    hints = request.kv_hints
+    if hints is None:
+        return None
+    for action in hints.actions:
+        if action.action_type == SESSION_CHECKPOINT_HINT:
+            end = action.payload.get("prompt_end")
+            if end is not None:
+                return int(end)
+    return None
+
+
 def hinted_positions(request: Request) -> tuple[int, ...]:
     hints = request.kv_hints
     if hints is None:
@@ -332,6 +345,12 @@ class SessionKVCacheManager(KVCacheManager):
         # still finds them; every other state ages by its own last use.
         self._anchor_hints = os.environ.get("VLLM_SESSION_ANCHOR_HINTS", "0") == "1"
         self._anchors: dict[Any, set[NodeId]] = {}
+        # Experiment knob: VLLM_SESSION_PROMPT_END=structural saves a chat
+        # turn's prompt-end state where its last message ends (renderer hint)
+        # instead of before the trailing tokens later turns were seen dropping.
+        self._structural_prompt_end = (
+            os.environ.get("VLLM_SESSION_PROMPT_END", "learned") == "structural"
+        )
         self._keep_prefix_states = (
             os.environ.get("VLLM_SESSION_KEEP_PREFIX_STATES", "0") == "1"
         )
@@ -666,6 +685,14 @@ class SessionKVCacheManager(KVCacheManager):
         # costs every request a step. Copies sent together (parallel samples)
         # resume where they diverge, one token short, from the checkpoint the
         # second one saves there.
+        if self._structural_prompt_end:
+            # A chat prompt ends with the opener the template appends for the
+            # reply, which later turns render differently: its state is kept
+            # where the last message ends. Token prompts keep their end.
+            end = hinted_prompt_end(request)
+            if end is None or not 0 < end <= request.num_prompt_tokens:
+                end = request.num_prompt_tokens
+            return max(end - end % self.commit_alignment, 0)
         end = request.num_prompt_tokens - self._prompt_tail(request)
         return max(end - end % self.commit_alignment, 0)
 
