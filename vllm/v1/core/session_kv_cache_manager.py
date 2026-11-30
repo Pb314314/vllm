@@ -326,6 +326,12 @@ class SessionKVCacheManager(KVCacheManager):
         self._gd_clock = 0.0
         self._gd_base: dict[NodeId, float] = {}
         self._gd_uses: Counter[NodeId] = Counter()
+        # Experiment knob: states saved where the renderer marks a system
+        # prompt's end are refreshed whenever their client session is used,
+        # so a session that later rewrites its history after the system prompt
+        # still finds them; every other state ages by its own last use.
+        self._anchor_hints = os.environ.get("VLLM_SESSION_ANCHOR_HINTS", "0") == "1"
+        self._anchors: dict[Any, set[NodeId]] = {}
         self._keep_prefix_states = (
             os.environ.get("VLLM_SESSION_KEEP_PREFIX_STATES", "0") == "1"
         )
@@ -786,6 +792,12 @@ class SessionKVCacheManager(KVCacheManager):
             if lost is False and node.node_id in self._touched:
                 self._note_return(self._clock() - self._touched[node.node_id])
             self._touch(node.node_id)
+            if self._anchor_hints:
+                if length in hinted_positions(request):
+                    self._anchors.setdefault(self._anchor_key(request), set()).add(
+                        node.node_id
+                    )
+                self._touch_anchors(request)
             self.num_attached_requests += 1
             self.num_attached_tokens += length
         self._scheduled_from[request.request_id] = num_scheduled_end - num_new_tokens
@@ -861,6 +873,10 @@ class SessionKVCacheManager(KVCacheManager):
             )
             if not sealed:
                 self._seal_fallback("checkpoint", checkpoint is None)
+            if sealed and self._anchor_hints and boundary in hinted_positions(request):
+                self._anchors.setdefault(self._anchor_key(request), set()).add(
+                    checkpoint.node_id
+                )
             if (
                 sealed
                 and request.checkpoint_block
@@ -1345,6 +1361,19 @@ class SessionKVCacheManager(KVCacheManager):
                 self._count("reserve_on" if reserving else "reserve_off")
             self._reserving = reserving
         return self._reserving
+
+    def _anchor_key(self, request: Request) -> Any:
+        return (request.cache_salt, request.session_id or request.request_id)
+
+    def _touch_anchors(self, request: Request) -> None:
+        anchors = self._anchors.get(self._anchor_key(request))
+        if not anchors:
+            return
+        for node_id in list(anchors):
+            if node_id in self.nodes:
+                self._touch(node_id)
+            else:
+                anchors.discard(node_id)
 
     def _touch(self, node_id: NodeId) -> None:
         self.nodes.move_to_end(node_id)
