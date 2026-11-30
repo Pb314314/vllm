@@ -320,6 +320,10 @@ class SessionKVCacheManager(KVCacheManager):
         self._new_sessions_wait = False
         # Whether the client releases sessions it ends.
         self._releases_seen = False
+        # Experiment knob: 0 admits as with prefix caching under any pressure.
+        self._admission_control = (
+            os.environ.get("VLLM_SESSION_ADMISSION_CONTROL", "1") == "1"
+        )
         # Block-aligned checkpoints made for new prefixes, how many were resumed
         # from, and those not yet resumed from.
         self._aligned_made = 0
@@ -1202,7 +1206,8 @@ class SessionKVCacheManager(KVCacheManager):
         requests grow into."""
         binding = request.session_binding
         if (
-            request.num_computed_tokens
+            not self._admission_control
+            or request.num_computed_tokens
             or request.num_preemptions
             or (binding is not None and binding.lost_state is not None)
             or not next(iter(self.coordinator.single_type_managers)).req_to_blocks
@@ -1272,6 +1277,7 @@ class SessionKVCacheManager(KVCacheManager):
             return True
         if (
             self._admitting
+            and self._admission_control
             and self._thrashing()
             and len(self._held) - deficit
             < _STATE_RESERVE * self.block_pool.num_gpu_blocks
