@@ -1332,16 +1332,6 @@ class SessionKVCacheManager(KVCacheManager):
             or request.num_computed_tokens
             or request.num_preemptions
             or (binding is not None and binding.lost_state is not None)
-            # A request resuming a state another session left (a sub-agent
-            # forked from its parent's context) belongs to live work: holding
-            # it back holds back the session waiting for it. Rollouts of a
-            # client that releases sessions share their group's prompt and
-            # are gated as new sessions.
-            or (
-                not self._releases_seen
-                and binding is not None
-                and bool(binding.candidates)
-            )
             or not next(iter(self.coordinator.single_type_managers)).req_to_blocks
             # A client that releases sessions it ends (RL rollouts) tells which
             # idle states are live, so hold new sessions back from the start.
