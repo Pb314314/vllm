@@ -303,8 +303,18 @@ class SessionKVCacheManager(KVCacheManager):
         # freeing only its recurrent state) only once nothing else is left.
         # Experiment knob: keep the state a session continued from, as the
         # first to evict, for later turns that diverge before the new one.
-        self._keep_superseded = (
-            os.environ.get("VLLM_SESSION_KEEP_SUPERSEDED", "0") == "1"
+        # ("lru": kept in plain recency order, like any other state.)
+        self._keep_superseded = os.environ.get("VLLM_SESSION_KEEP_SUPERSEDED", "0")
+        self._superseded_lru = self._keep_superseded == "lru"
+        self._keep_superseded = self._keep_superseded in ("1", "lru")
+        # Experiment knob: save a state every this many prompt tokens in every
+        # hybrid prefill (rounded to the checkpoint block), like prefix
+        # caching's states at block boundaries; 0 keeps the adaptive default.
+        every = int(os.environ.get("VLLM_SESSION_CHECKPOINT_EVERY", "0"))
+        self._checkpoint_every = (
+            max(self.checkpoint_block, every - every % max(1, self.checkpoint_block))
+            if every and self.checkpoint_block
+            else 0
         )
         # Experiment knob: VLLM_SESSION_EVICTION=gdsf ranks a hybrid model's
         # idle states by the recompute their loss costs per block they free
@@ -525,11 +535,11 @@ class SessionKVCacheManager(KVCacheManager):
                 if resume < p < request.num_prompt_tokens
             )
         if found is None:
-            request.checkpoint_block = (
+            request.checkpoint_block = self._checkpoint_every or (
                 self.checkpoint_block if self._aligned_checkpoints_pay() else 0
             )
             return self.empty_kv_cache_blocks, 0, checkpoint
-        request.checkpoint_block = 0
+        request.checkpoint_block = self._checkpoint_every
 
         node, length = found
         self._pending = (request.request_id, node, length)
@@ -1246,7 +1256,7 @@ class SessionKVCacheManager(KVCacheManager):
                 and self._covers(resumed, length)
             ):
                 # The session continues from the request's own state.
-                if self._keep_superseded and self._gdsf:
+                if self._keep_superseded and (self._gdsf or self._superseded_lru):
                     # Kept for turns that rewrite earlier context; eviction
                     # weighs it like any other state.
                     pass
