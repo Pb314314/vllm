@@ -306,6 +306,16 @@ class SessionKVCacheManager(KVCacheManager):
         self._keep_superseded = (
             os.environ.get("VLLM_SESSION_KEEP_SUPERSEDED", "0") == "1"
         )
+        # Experiment knob: VLLM_SESSION_EVICTION=gdsf ranks a hybrid model's
+        # idle states by the recompute their loss costs per block they free
+        # (Greedy-Dual-Size-Frequency) instead of by recency alone.
+        self._gdsf = (
+            self.commit_points_only
+            and os.environ.get("VLLM_SESSION_EVICTION", "lru") == "gdsf"
+        )
+        self._gd_clock = 0.0
+        self._gd_base: dict[NodeId, float] = {}
+        self._gd_uses: Counter[NodeId] = Counter()
         self._keep_prefix_states = (
             os.environ.get("VLLM_SESSION_KEEP_PREFIX_STATES", "0") == "1"
         )
@@ -1236,7 +1246,11 @@ class SessionKVCacheManager(KVCacheManager):
                 and self._covers(resumed, length)
             ):
                 # The session continues from the request's own state.
-                if self._keep_superseded:
+                if self._keep_superseded and self._gdsf:
+                    # Kept for turns that rewrite earlier context; eviction
+                    # weighs it like any other state.
+                    pass
+                elif self._keep_superseded:
                     # Kept for turns that rewrite earlier context, first to go.
                     self.nodes.move_to_end(resumed.node_id, last=False)
                     self._touched[resumed.node_id] = 0.0
@@ -1325,6 +1339,9 @@ class SessionKVCacheManager(KVCacheManager):
     def _touch(self, node_id: NodeId) -> None:
         self.nodes.move_to_end(node_id)
         self._touched[node_id] = self._clock()
+        if self._gdsf:
+            self._gd_base[node_id] = self._gd_clock
+            self._gd_uses[node_id] += 1
         if self.host is not None:
             self.host.touch(node_id)
 
@@ -1649,9 +1666,71 @@ class SessionKVCacheManager(KVCacheManager):
             )
         return self._evict_from(self.nodes.values(), protected, num_blocks)
 
+    def _gd_victim(
+        self, nodes: Iterable[_Node], protected: set[NodeId]
+    ) -> _Node | None:
+        """The idle state whose loss costs the least recompute per block it
+        frees, weighted by how often and how recently it was used: priority
+        `clock at last use + uses * cost / size`, the lowest goes, and the
+        clock moves to its priority (Greedy-Dual-Size-Frequency). Cost is the
+        positions a request resuming it would recompute from the next state
+        below it on its path; size, the blocks only it holds."""
+        candidates = [n for n in nodes if n.node_id not in protected]
+        if not candidates:
+            return None
+        managers = self.coordinator.single_type_managers
+        group = next(
+            g
+            for g, m in enumerate(managers)
+            if self._positional(m) and not self._stateful(m)
+        )
+        size_of = managers[group].block_size
+        # Resume positions of all states by the last whole block before them.
+        below: dict[int, list[tuple[int, NodeId]]] = {}
+        resume: dict[NodeId, int] = {}
+        for node in self.nodes.values():
+            r = node.resume_length(node.end, self.resume_alignment)
+            resume[node.node_id] = r
+            blocks = node.blocks[group]
+            if r >= size_of and r // size_of <= len(blocks):
+                below.setdefault(blocks[r // size_of - 1].block_id, []).append(
+                    (r, node.node_id)
+                )
+        pool = self.block_pool.blocks
+        best, best_priority = None, math.inf
+        for node in candidates:
+            r = resume[node.node_id]
+            blocks = node.blocks[group]
+            fallback = 0
+            for i in range(min(r // size_of, len(blocks)) - 1, -1, -1):
+                found = [
+                    p
+                    for p, other in below.get(blocks[i].block_id, ())
+                    if other != node.node_id and p <= r
+                ]
+                if found:
+                    fallback = max(found)
+                    break
+            size = sum(
+                1
+                for g in node.blocks
+                for b in g
+                if not b.is_null and pool[b.block_id].ref_cnt == 1
+            )
+            priority = self._gd_base.get(node.node_id, self._gd_clock) + (
+                max(1, self._gd_uses[node.node_id]) * (r - fallback) / max(1, size)
+            )
+            if priority < best_priority:
+                best, best_priority = node, priority
+        if best is not None:
+            self._gd_clock = max(self._gd_clock, best_priority)
+        return best
+
     def _evict_from(
         self, nodes: Iterable[_Node], protected: set[NodeId], num_blocks: int
     ) -> bool:
+        if self._gdsf:
+            nodes = [n] if (n := self._gd_victim(nodes, protected)) else []
         deferred: list[_Node] = []
         for node in self._prefix_states_last(nodes, protected, deferred):
             if node.node_id in protected:
@@ -1780,6 +1859,8 @@ class SessionKVCacheManager(KVCacheManager):
 
     def _remove(self, node: _Node, evicted: bool = False) -> None:
         del self.nodes[node.node_id]
+        self._gd_base.pop(node.node_id, None)
+        self._gd_uses.pop(node.node_id, None)
         if self.host is not None:
             self.host.drop(node.node_id)
         self._touched.pop(node.node_id, None)

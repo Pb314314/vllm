@@ -13,6 +13,7 @@ wrong.
 
 import enum
 import hashlib
+import os
 import time
 from array import array
 from collections.abc import Hashable, Sequence
@@ -177,6 +178,11 @@ class Session:
     state: SessionState = SessionState.IDLE
     writer: str | None = None
     client_id: str | None = None
+
+
+# Experiment knob: a request naming an idle session continues it wherever it
+# diverges from it.
+_CLIENT_CONTINUES = os.environ.get("VLLM_SESSION_CLIENT_CONTINUES", "0") == "1"
 
 
 class SessionResolver:
@@ -441,6 +447,16 @@ class SessionResolver:
                 continue
             if chosen is None or owner == preferred:
                 chosen = session
+        if (
+            chosen is None
+            and preferred is not None
+            and _CLIENT_CONTINUES
+            and candidates
+            and self.sessions[preferred].state == SessionState.IDLE
+        ):
+            # The client names the session; the request rewrote part of its
+            # history (or resumes the prompt end, not the reply).
+            chosen = self.sessions[preferred]
         if chosen is None:
             chosen = Session(self._next_session_id, namespace, client_id=client_id)
             self._next_session_id += 1
