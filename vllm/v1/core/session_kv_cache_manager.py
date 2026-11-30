@@ -294,6 +294,10 @@ class SessionKVCacheManager(KVCacheManager):
             self.commit_points_only
             and os.environ.get("VLLM_SESSION_SAVE_PROMPT_END", "1") == "1"
         )
+        # Experiment knob: keep both of every turn's states (prompt end and
+        # final) until the session's next turn picks one, instead of
+        # predicting which one it will need.
+        self._keep_both = os.environ.get("VLLM_SESSION_KEEP_BOTH", "0") == "1"
 
         self.epoch = 0
         self.seq = 0
@@ -605,6 +609,8 @@ class SessionKVCacheManager(KVCacheManager):
         return prefill_end if prefill_end > resume else 0
 
     def _wants_prompt_end(self, request: Request) -> bool:
+        if self._keep_both:
+            return True
         lineage = self._lineage.get(request.request_id)
         if lineage is not None:
             return lineage == "prompt_end"
@@ -1160,6 +1166,7 @@ class SessionKVCacheManager(KVCacheManager):
                 and prompt_end != node_id
                 and lineage == "prompt_end"
                 and prompt_end in self.nodes
+                and not self._keep_both
             ):
                 # This session's turns drop the reply: keep the prompt end only.
                 self._kind[prompt_end] = "prompt_end"
