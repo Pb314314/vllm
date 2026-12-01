@@ -358,6 +358,16 @@ class SessionKVCacheManager(KVCacheManager):
         self._evict_leaves = self.commit_points_only and (
             os.environ.get("VLLM_SESSION_EVICT_LEAVES", "0") == "1"
         )
+        # Experiment knob: VLLM_SESSION_APC_POINTS=1 saves hybrid states only
+        # where prefix caching keeps them by default: the last block boundary
+        # before a prompt's end, the block boundary at or below where a prompt
+        # diverges from stored ones, and a request's final state (prefix
+        # caching keeps the last block boundary its decode crossed); no
+        # adaptive block-aligned checkpoints.
+        self._apc_points = self.commit_points_only and (
+            os.environ.get("VLLM_SESSION_APC_POINTS", "0") == "1"
+        )
+        self._apc_block = self.checkpoint_block or self.commit_alignment
         self._keep_prefix_states = (
             os.environ.get("VLLM_SESSION_KEEP_PREFIX_STATES", "0") == "1"
         )
@@ -659,6 +669,12 @@ class SessionKVCacheManager(KVCacheManager):
         if not self.commit_points_only:
             return 0
         shared -= shared % self.commit_alignment
+        if self._apc_points:
+            shared -= shared % self._apc_block
+            if shared > resume and shared >= self._apc_block:
+                return shared
+            prefill_end = self._prefill_save_point(request)
+            return prefill_end if prefill_end > resume else 0
         if shared - resume >= self.min_checkpoint_gap or (
             # Resumed at a block-aligned prefill checkpoint: the exact
             # divergence (a system prompt's end) serves every later request.
@@ -692,6 +708,10 @@ class SessionKVCacheManager(KVCacheManager):
         # costs every request a step. Copies sent together (parallel samples)
         # resume where they diverge, one token short, from the checkpoint the
         # second one saves there.
+        if self._apc_points:
+            end = request.num_prompt_tokens - 1
+            end -= end % self._apc_block
+            return max(end - end % self.commit_alignment, 0)
         if self._structural_prompt_end:
             # A chat prompt ends with the opener the template appends for the
             # reply, which later turns render differently: its state is kept
@@ -1220,6 +1240,16 @@ class SessionKVCacheManager(KVCacheManager):
                             # Never resumable: free the reply's blocks now.
                             self._remove(committed)
                         committed = None
+                    elif (
+                        self._apc_points
+                        and committed.commit_points == (end,)
+                        and end // self._apc_block
+                        <= (request.num_prompt_tokens - 1) // self._apc_block
+                    ):
+                        # Prefix caching keeps a final state only where the
+                        # decode crossed a block boundary.
+                        self._remove(committed)
+                        committed = None
             node_id = (
                 committed.node_id
                 if committed is not None and request.status in _COMMITTED
@@ -1626,6 +1656,8 @@ class SessionKVCacheManager(KVCacheManager):
         one-off prompts): after 32 made, at least 1 in 20 must be resumed. One
         new prefix in 20 still gets them, so the rate can recover."""
         self._aligned_asks += 1
+        if self._apc_points:
+            return False
         return (
             self._aligned_made < 32
             or 20 * self._aligned_used >= self._aligned_made
