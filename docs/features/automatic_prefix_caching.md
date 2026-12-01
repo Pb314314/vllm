@@ -101,7 +101,7 @@ APC in general does not reduce the performance of vLLM. With that being said, AP
 ## Session KV cache (experimental)
 
 `--session-cache` (`LLM(..., session_cache=True)`) replaces APC with session-owned KV
-states: an upper-layer resolver matches each request's content against what earlier
+states: an upper-layer session index matches each request's content against what earlier
 requests published, and the engine resumes from those states without hashing blocks.
 Clients send ordinary full prompts or chat histories; a `session_id` is not required.
 It cannot be combined with `--enable-prefix-caching`, and APC remains the default.

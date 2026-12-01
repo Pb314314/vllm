@@ -272,7 +272,7 @@ class CacheConfig:
     """Whether to enable prefix caching."""
     session_cache: bool = False
     """Reuse KV through session-owned states instead of prefix caching. A
-    resolver matches each request's tokens against committed states and the
+    session index matches each request's tokens against committed states and the
     engine attaches the matched state's blocks; no block hashes are computed.
     `--session-cache` turns prefix caching off; the two cannot be combined.
     Experimental."""

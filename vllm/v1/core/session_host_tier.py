@@ -2,14 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Host memory as the session KV cache's second tier.
 
-Idle nodes are copied to host memory in the background. Eviction then frees a
-node's GPU blocks but keeps the node, whose session resumes after copying it
+Idle snapshots are copied to host memory in the background. Eviction then frees a
+snapshot's GPU blocks but keeps the snapshot, whose session resumes after copying it
 back. Copies move whole block pages by block id through the
 `SimpleCPUOffloadWorker`, so recurrent states come back byte for byte at the
-node's commit points, and every tensor-parallel or context-parallel rank copies
+snapshot's commit points, and every tensor-parallel or context-parallel rank copies
 its own shards of the same block ids.
 
-Nodes share attention blocks on the GPU (a session's prompt-end and final
+Snapshots share attention blocks on the GPU (a session's prompt-end and final
 states, checkpoints, common prefixes); their copies share the host blocks
 copied from them, while those GPU blocks are held.
 """
@@ -18,7 +18,7 @@ from collections import Counter, OrderedDict
 from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
-from vllm.v1.session.protocol import NodeId
+from vllm.v1.session.protocol import SnapshotId
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
@@ -33,8 +33,8 @@ Blocks = tuple[list["KVCacheBlock"], ...]
 
 
 class _Copy:
-    """A node's blocks in host memory, valid while the node's GPU blocks are
-    the ones copied (or the node lives on host only)."""
+    """A snapshot's blocks in host memory, valid while the snapshot's GPU blocks are
+    the ones copied (or the snapshot lives on host only)."""
 
     __slots__ = ("end", "commit_points", "host", "gpu_ids")
 
@@ -47,7 +47,7 @@ class _Copy:
     ) -> None:
         self.end = end
         self.commit_points = commit_points
-        # Per KV cache group, a host block per node block (None: null block).
+        # Per KV cache group, a host block per snapshot block (None: null block).
         self.host = host
         self.gpu_ids = gpu_ids
 
@@ -65,31 +65,31 @@ class SessionHostTier:
         self._free = list(range(num_blocks - 1, -1, -1))
         # References to each host block: copies, and `_of_gpu`.
         self._refs: Counter[int] = Counter()
-        # GPU blocks nodes hold, the host block copied from each, and how many
+        # GPU blocks snapshots hold, the host block copied from each, and how many
         # of its leading positions that copy has (None: a whole state).
         self._of_gpu: dict[int, tuple[int, int | None]] = {}
         # Completed copies, least recently used first.
-        self.copies: OrderedDict[NodeId, _Copy] = OrderedDict()
-        # Nodes whose GPU blocks are freed: they live in `copies` only.
-        self.offloaded: set[NodeId] = set()
-        # Nodes changed since their last copy.
-        self._dirty: dict[NodeId, None] = {}
+        self.copies: OrderedDict[SnapshotId, _Copy] = OrderedDict()
+        # Snapshots whose GPU blocks are freed: they live in `copies` only.
+        self.offloaded: set[SnapshotId] = set()
+        # Snapshots changed since their last copy.
+        self._dirty: dict[SnapshotId, None] = {}
         self._store_event = 0
         self._load_event = 0
         # Copies in flight, and for each copied GPU block (id, host, fill).
         self._stores: dict[
-            int, list[tuple[NodeId, _Copy, list[tuple[int, int, int | None]]]]
+            int, list[tuple[SnapshotId, _Copy, list[tuple[int, int, int | None]]]]
         ] = {}
         self._store_reports: dict[int, int] = {}
-        self._loads: dict[int, list[NodeId]] = {}
-        # Nodes being copied back, and the GPU blocks they get.
-        self.reloading: dict[NodeId, Blocks] = {}
+        self._loads: dict[int, list[SnapshotId]] = {}
+        # Snapshots being copied back, and the GPU blocks they get.
+        self.reloading: dict[SnapshotId, Blocks] = {}
         # Transfers for the next step: (gpu block ids, host block ids).
         self._new_stores: tuple[list[int], list[int]] = ([], [])
-        self._new_loads: tuple[list[int], list[int], list[NodeId]] = ([], [], [])
+        self._new_loads: tuple[list[int], list[int], list[SnapshotId]] = ([], [], [])
         self.store: SessionKVCacheManager | None = None
-        # Per group: the block size where node blocks hold positions (shared
-        # between nodes up to their ends), None for states.
+        # Per group: the block size where snapshot blocks hold positions (shared
+        # between snapshots up to their ends), None for states.
         self._sizes: list[int | None] = []
         self.stats = {
             "stored_nodes": 0,
@@ -107,7 +107,7 @@ class SessionHostTier:
         ]
 
     def _fill(self, group: int, index: int, end: int) -> int | None:
-        """Positions block `index` of a node ending at `end` holds in `group`
+        """Positions block `index` of a snapshot ending at `end` holds in `group`
         (None for a state)."""
         size = self._sizes[group]
         return None if size is None else min(size, end - index * size)
@@ -120,50 +120,50 @@ class SessionHostTier:
                 self._free.append(h)
 
     # ------------------------------------------------------------ store side
-    def mark_dirty(self, node_id: NodeId) -> None:
-        self._dirty[node_id] = None
+    def mark_dirty(self, snapshot_id: SnapshotId) -> None:
+        self._dirty[snapshot_id] = None
 
-    def touch(self, node_id: NodeId) -> None:
-        if node_id in self.copies:
-            self.copies.move_to_end(node_id)
+    def touch(self, snapshot_id: SnapshotId) -> None:
+        if snapshot_id in self.copies:
+            self.copies.move_to_end(snapshot_id)
 
-    def has_copy(self, node_id: NodeId, blocks: Blocks) -> bool:
-        copy = self.copies.get(node_id)
+    def has_copy(self, snapshot_id: SnapshotId, blocks: Blocks) -> bool:
+        copy = self.copies.get(snapshot_id)
         return copy is not None and copy.gpu_ids == _gpu_ids(blocks)
 
     def forget_gpu_block(self, block_id: int) -> None:
-        """No node holds GPU block `block_id` any more."""
+        """No snapshot holds GPU block `block_id` any more."""
         entry = self._of_gpu.pop(block_id, None)
         if entry is not None:
             self._unref([entry[0]])
 
-    def offload(self, node_id: NodeId) -> None:
-        self.offloaded.add(node_id)
-        self._dirty.pop(node_id, None)
+    def offload(self, snapshot_id: SnapshotId) -> None:
+        self.offloaded.add(snapshot_id)
+        self._dirty.pop(snapshot_id, None)
         self.stats["offloaded"] += 1
 
-    def drop(self, node_id: NodeId) -> None:
-        """Forget a node's copy (its node is gone)."""
-        self._dirty.pop(node_id, None)
-        self.offloaded.discard(node_id)
-        copy = self.copies.pop(node_id, None)
+    def drop(self, snapshot_id: SnapshotId) -> None:
+        """Forget a snapshot's copy (its snapshot is gone)."""
+        self._dirty.pop(snapshot_id, None)
+        self.offloaded.discard(snapshot_id)
+        copy = self.copies.pop(snapshot_id, None)
         if copy is not None:
             self._unref(copy.host_blocks())
 
-    def start_reload(self, node_id: NodeId, blocks: Blocks) -> None:
-        copy = self.copies[node_id]
-        gpu, host, nodes = self._new_loads
+    def start_reload(self, snapshot_id: SnapshotId, blocks: Blocks) -> None:
+        copy = self.copies[snapshot_id]
+        gpu, host, snapshots = self._new_loads
         for host_group, gpu_group in zip(copy.host, blocks):
             for h, b in zip(host_group, gpu_group):
                 if h is not None:
                     gpu.append(b.block_id)
                     host.append(h)
-        nodes.append(node_id)
-        self.reloading[node_id] = blocks
+        snapshots.append(snapshot_id)
+        self.reloading[snapshot_id] = blocks
         self.stats["reloads"] += 1
 
     def reset(self) -> None:
-        """Forget every copy (no node is being copied back, none holds GPU
+        """Forget every copy (no snapshot is being copied back, none holds GPU
         blocks)."""
         assert not self.reloading
         self.copies.clear()
@@ -204,26 +204,26 @@ class SessionHostTier:
     def _prepare_stores(self) -> None:
         store = self.store
         assert store is not None
-        writing = {node.node_id for node in store._own.values()}
+        writing = {snapshot.snapshot_id for snapshot in store._own.values()}
         gpu, host = self._new_stores
-        for node_id in list(self._dirty):
-            node = store.nodes.get(node_id)
-            if node is None or node.commit_points == ():
-                # Gone, or a hybrid node never sealed (not resumable).
-                if node is None or node_id not in writing:
-                    del self._dirty[node_id]
+        for snapshot_id in list(self._dirty):
+            snapshot = store.snapshots.get(snapshot_id)
+            if snapshot is None or snapshot.commit_points == ():
+                # Gone, or a hybrid snapshot never sealed (not resumable).
+                if snapshot is None or snapshot_id not in writing:
+                    del self._dirty[snapshot_id]
                 continue
-            if node_id in writing:
+            if snapshot_id in writing:
                 continue
-            del self._dirty[node_id]
-            if self.has_copy(node_id, node.blocks):
+            del self._dirty[snapshot_id]
+            if self.has_copy(snapshot_id, snapshot.blocks):
                 continue
             shared = []
             num_new = 0
-            for g, group in enumerate(node.blocks):
+            for g, group in enumerate(snapshot.blocks):
                 for i, b in enumerate(group):
                     entry = self._of_gpu.get(b.block_id)
-                    fill = self._fill(g, i, node.end)
+                    fill = self._fill(g, i, snapshot.end)
                     reuse = (
                         not b.is_null
                         and fill is not None
@@ -238,7 +238,7 @@ class SessionHostTier:
             table = []
             copied = []
             it = iter(shared)
-            for g, group in enumerate(node.blocks):
+            for g, group in enumerate(snapshot.blocks):
                 ids: list[int | None] = []
                 for i, b in enumerate(group):
                     h = next(it)
@@ -249,15 +249,18 @@ class SessionHostTier:
                         h = self._free.pop()
                         gpu.append(b.block_id)
                         host.append(h)
-                        copied.append((b.block_id, h, self._fill(g, i, node.end)))
+                        copied.append((b.block_id, h, self._fill(g, i, snapshot.end)))
                     self._refs[h] += 1
                     ids.append(h)
                 table.append(ids)
             copy = _Copy(
-                node.end, node.commit_points, tuple(table), _gpu_ids(node.blocks)
+                snapshot.end,
+                snapshot.commit_points,
+                tuple(table),
+                _gpu_ids(snapshot.blocks),
             )
             self._stores.setdefault(self._store_event, []).append(
-                (node_id, copy, copied)
+                (snapshot_id, copy, copied)
             )
             self.stats["copied_blocks"] += len(copied)
 
@@ -268,7 +271,10 @@ class SessionHostTier:
         event, host ids, GPU ids); events are -1 when empty."""
         self._prepare_stores()
         (store_gpu, store_host), self._new_stores = self._new_stores, ([], [])
-        (load_gpu, load_host, nodes), self._new_loads = self._new_loads, ([], [], [])
+        (load_gpu, load_host, snapshots), self._new_loads = (
+            self._new_loads,
+            ([], [], []),
+        )
         store_event = load_event = -1
         if store_gpu:
             store_event = self._store_event
@@ -279,11 +285,11 @@ class SessionHostTier:
         if load_gpu:
             load_event = self._load_event
             self._load_event += 1
-            self._loads[load_event] = nodes
+            self._loads[load_event] = snapshots
         else:
-            # Nodes without host blocks (nothing to copy) are back at once.
-            for node_id in nodes:
-                self._finish_reload(node_id)
+            # Snapshots without host blocks (nothing to copy) are back at once.
+            for snapshot_id in snapshots:
+                self._finish_reload(snapshot_id)
         return store_event, store_gpu, store_host, load_event, load_host, load_gpu
 
     def load_event_to_ids(self) -> dict[int, list[str]]:
@@ -299,25 +305,25 @@ class SessionHostTier:
             self._complete(self._stores.pop(event, []))
 
     def _complete(
-        self, records: list[tuple[NodeId, _Copy, list[tuple[int, int, int | None]]]]
+        self, records: list[tuple[SnapshotId, _Copy, list[tuple[int, int, int | None]]]]
     ) -> None:
         store = self.store
         assert store is not None
-        for node_id, copy, copied in records:
-            node = store.nodes.get(node_id)
-            if node is None or copy.gpu_ids != _gpu_ids(node.blocks):
+        for snapshot_id, copy, copied in records:
+            snapshot = store.snapshots.get(snapshot_id)
+            if snapshot is None or copy.gpu_ids != _gpu_ids(snapshot.blocks):
                 self._unref(copy.host_blocks())
                 continue
-            old = self.copies.pop(node_id, None)
+            old = self.copies.pop(snapshot_id, None)
             if old is not None:
                 self._unref(old.host_blocks())
-            self.copies[node_id] = copy
+            self.copies[snapshot_id] = copy
             self.stats["stored_nodes"] += 1
             for block_id, h, fill in copied:
                 self._share(block_id, h, fill)
 
     def _share(self, block_id: int, h: int, fill: int | None) -> None:
-        """Let later copies of nodes holding GPU block `block_id` use host
+        """Let later copies of snapshots holding GPU block `block_id` use host
         block `h` for its first `fill` positions."""
         assert self.store is not None
         if fill is None or block_id not in self.store._held:
@@ -336,22 +342,22 @@ class SessionHostTier:
         done = {r for r in finished if r.startswith(_LOAD_ID_PREFIX)}
         finished.difference_update(done)
         for r in done:
-            for node_id in self._loads.pop(int(r[len(_LOAD_ID_PREFIX) :]), []):
-                self._finish_reload(node_id)
+            for snapshot_id in self._loads.pop(int(r[len(_LOAD_ID_PREFIX) :]), []):
+                self._finish_reload(snapshot_id)
 
-    def _finish_reload(self, node_id: NodeId) -> None:
-        blocks = self.reloading.pop(node_id)
+    def _finish_reload(self, snapshot_id: SnapshotId) -> None:
+        blocks = self.reloading.pop(snapshot_id)
         store = self.store
         assert store is not None
-        copy = self.copies.get(node_id)
-        if node_id not in self.offloaded or copy is None:
+        copy = self.copies.get(snapshot_id)
+        if snapshot_id not in self.offloaded or copy is None:
             # Dropped meanwhile.
             store.block_pool.free_blocks(b for g in blocks for b in g if not b.is_null)
             return
-        self.offloaded.discard(node_id)
+        self.offloaded.discard(snapshot_id)
         copy.gpu_ids = _gpu_ids(blocks)
-        self.copies.move_to_end(node_id)
-        store._reloaded(node_id, copy.end, copy.commit_points, blocks)
+        self.copies.move_to_end(snapshot_id)
+        store._reloaded(snapshot_id, copy.end, copy.commit_points, blocks)
         for g, (host_group, group) in enumerate(zip(copy.host, blocks)):
             for i, (h, b) in enumerate(zip(host_group, group)):
                 if h is not None:

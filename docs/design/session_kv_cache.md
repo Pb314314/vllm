@@ -3,46 +3,46 @@
 `--session-cache` is an experimental alternative to [automatic prefix caching](prefix_caching.md).
 Instead of naming every KV block by a hash of its content and searching the hash table for
 the longest cached prefix, the engine keeps KV in *states* that requests publish, and an
-upper-layer *resolver* tells each request which states share its content. The two modes
+upper-layer *index* tells each request which states share its content. The two modes
 coexist; one engine instance uses one of them, and prefix caching stays the default.
 
 ## Components
 
 ```text
- request ──► SessionResolver ──binding──► SessionKVCacheManager (store) ──► block tables
+ request ──► SessionIndex ──lookup──► SessionKVCacheManager (store) ──► block tables
                  ▲                                   │
                  └────────── seq-numbered events ◄───┘
 ```
 
-- **Resolver** (`vllm/v1/session/resolver.py`): a token radix tree over everything the store
-  has published. For each request it returns a `SessionBinding`: up to four candidate
-  `(node_id, length)` pairs, longest first, the longest content match (`match_length`), the
-  epoch, and the resolver's last applied event `seq`. It also tracks sessions (a sequence of
+- **Index** (`vllm/v1/session/index.py`): a token radix tree over everything the store
+  has published. For each request it returns a `SessionLookup`: up to four candidate
+  `(snapshot_id, length)` pairs, longest first, the longest content match (`match_length`), the
+  epoch, and the index's last applied event `seq`. It also tracks sessions (a sequence of
   turns that extend each other) for bookkeeping; clients may pass `session_id` as a hint but
   never need to.
 - **Store** (`vllm/v1/core/session_kv_cache_manager.py`): owns physical KV as a set of
-  independent *nodes*, one per saved state. A node holds, per KV cache group, every block a
-  request needs to resume it, from position 0 to its `end`. Nodes share blocks only by
-  reference count, never by structure, so any node can be evicted without affecting another.
-  The store never hashes or compares tokens: it trusts the resolver for content and enforces
+  independent *snapshots*, one per saved state. A snapshot holds, per KV cache group, every block a
+  request needs to resume it, from position 0 to its `end`. Snapshots share blocks only by
+  reference count, never by structure, so any snapshot can be evicted without affecting another.
+  The store never hashes or compares tokens: it trusts the index for content and enforces
   only ownership and resumability.
-- **Protocol** (`vllm/v1/session/protocol.py`): plain, serializable messages so the resolver
-  can later move out of the engine process. Store → resolver events: `NodePublished` (a new
-  state with its whole token path), `NodeExtended` (also seals a hybrid node with its commit
-  points), `NodeTruncated`, `RequestFinished`, `StoreReset`. In the resolver's radix tree
+- **Protocol** (`vllm/v1/session/protocol.py`): plain, serializable messages so the index
+  can later move out of the engine process. Store → index events: `SnapshotPublished` (a new
+  state with its whole token path), `SnapshotExtended` (also seals a hybrid snapshot with its commit
+  points), `SnapshotTruncated`, `RequestFinished`, `StoreReset`. In the index's radix tree
   every state owns all vertices on its path, so removing one state never removes the content
   another still holds.
 
 ## Lifecycle of a request
 
-1. **Resolve** (engine `add_request`): the resolver matches the prompt and attaches a binding.
-2. **Attach** (`get_computed_blocks`): the store re-resolves if anything was published since
-   the binding, then takes the first candidate it can still resume from. The block table is
-   the node's own block list, cut to the resume position.
+1. **Lookup** (engine `add_request`): the index matches the prompt and attaches a lookup.
+2. **Attach** (`get_computed_blocks`): the store repeats the lookup if anything was published since
+   the last one, then takes the first candidate it can still resume from. The block table is
+   the snapshot's own block list, cut to the resume position.
 3. **Publish** (`allocate_slots`): each scheduled prompt chunk is published in the request's
-   own node, which it extends chunk by chunk, so other requests can share the prompt from
+   own snapshot, which it extends chunk by chunk, so other requests can share the prompt from
    the step that computes it (every attention layer writes a step's KV before reading it).
-4. **Finish** (`free`): the request publishes up to its computed tokens and reports the node
+4. **Finish** (`free`): the request publishes up to its computed tokens and reports the snapshot
    that its session continues from.
 
 ## Resume rules
@@ -50,17 +50,17 @@ coexist; one engine instance uses one of them, and prefix caching stays the defa
 | Model | Where a request can resume | Why |
 | --- | --- | --- |
 | Attention only | Any block boundary inside the matched content | Recomputing the rest of the block is cheaper than copying it. |
-| Hybrid (Mamba / GDN) or sliding window | Exactly at a node's commit point | A recurrent state exists only for the position it was saved at. The boundary attention block and the state are copied (copy-on-write) so nodes never change after sealing. |
+| Hybrid (Mamba / GDN) or sliding window | Exactly at a snapshot's commit point | A recurrent state exists only for the position it was saved at. The boundary attention block and the state are copied (copy-on-write) so snapshots never change after sealing. |
 | With EAGLE-style drafting (attention only) | The drafter's lookahead (`num_hash_lookahead_tokens`, 0 for DSpark) before the shared content ends | Draft KV at a position also reflects the next tokens. A mismatch would only lower draft acceptance. |
 
-Hybrid nodes are published as *content-only* while the request runs (matchable, not
+Hybrid snapshots are published as *content-only* while the request runs (matchable, not
 resumable) and become resumable when *sealed* with a recurrent state at their end:
 
 - where the request stops (its own state), or
-- at a **divergence checkpoint**: when the resolver reports that a request shares at least
+- at a **divergence checkpoint**: when the index reports that a request shares at least
   an attention block (at most 256 tokens) more content with some state than it can resume from, the store returns that
   position as `shared_prefix_boundary`, the scheduler ends a prefill chunk there, and on the
-  next step the store copies the state into a new node before the request advances it in
+  next step the store copies the state into a new snapshot before the request advances it in
   place. Conversations that share a system prompt therefore resume after the second one.
 - Under speculative decoding the state after the last verified token lives in a
   speculative block chosen by acceptance, so a hybrid request saves a copy where its prefill
@@ -69,11 +69,11 @@ resumable) and become resumable when *sealed* with a recurrent state at their en
 A checkpoint is not resumable in the step that fills it: the worker applies a step's block
 copies as one gather-then-scatter, so chained copies in one step would read stale data.
 
-## Why the resolver matches tokens, not block hashes
+## Why the index matches tokens, not block hashes
 
 Hybrid states resume only at the exact position they were saved at: where a request
 stopped, or where two conversations diverge. Neither is usually a block boundary. A token
-radix tree returns the exact length a request shares with each state, so the resolver can:
+radix tree returns the exact length a request shares with each state, so the index can:
 
 - hand the store a request that matches a state saved at position 1037 (64 full blocks of
   16 tokens and 13 more);
@@ -87,40 +87,41 @@ divergence points. Lookup speed is not the reason: both are cheap at this scale.
 Hashes are content addresses that every process computes the same way, which suits
 cross-instance indexes, routers and shared stores such as Mooncake. If those need them,
 the store can compute block hashes at that boundary, for example when exporting a state.
-Matching inside the engine stays exact. The store never sees how the resolver matches:
-bindings carry only `(state, length)`, so the resolver's index can change without touching
+Matching inside the engine stays exact. The store never sees how the index matches:
+lookups carry only `(state, length)`, so the index's matching structure can change without touching
 the store or the scheduler.
 
 ## State identity
 
-A node id is `NodeId(origin, local)`: `origin` is drawn at random whenever a store starts
-or resets and `local` counts nodes within it. Nodes only grow at their end or shrink, so a
-node id with a length always names the same tokens, and an id is never reused by another
+A snapshot id is `SnapshotId(instance_id, serial)`: `instance_id` is a random id of the
+store instance, drawn again whenever a store starts or resets, and `serial` counts
+snapshots within it. Snapshots only grow at their end or shrink, so a
+snapshot id with a length always names the same tokens, and an id is never reused by another
 engine, after a restart, or after a reset. A reference that went stale (the state was
 evicted, or belongs to another engine) can therefore only fail to resolve; it can never
-resolve to different content. This is what lets bindings, events and future KV connectors
+resolve to different content. This is what lets lookups, events and future KV connectors
 or routers refer to states across processes without agreeing on content hashes. Events and
-bindings are plain data and round-trip through msgpack.
+lookups are plain data and round-trip through msgpack.
 
 ## Invariants
 
-1. A request reads only KV computed from its own token prefix (resolver matches content; the
-   store resumes only at block boundaries or commit points of the candidate node).
-2. A sealed node never changes; only its own running request extends an unsealed node, and
-   only while it is still writing that node's last block.
-3. Every block a node holds carries one reference for that node; a block is free exactly when
-   neither a node nor a request holds it.
-4. The resolver mirrors the store: it applies every event in `seq` order, and a binding older
-   than the store's last publication is re-resolved before use; a binding from an older
+1. A request reads only KV computed from its own token prefix (index matches content; the
+   store resumes only at block boundaries or commit points of the candidate snapshot).
+2. A sealed snapshot never changes; only its own running request extends an unsealed snapshot, and
+   only while it is still writing that snapshot's last block.
+3. Every block a snapshot holds carries one reference for that snapshot; a block is free exactly when
+   neither a snapshot nor a request holds it.
+4. The index mirrors the store: it applies every event in `seq` order, and a lookup older
+   than the store's last publication is repeated before use; a lookup from an older
    epoch (after a cache reset) is ignored.
 5. Eviction frees only blocks of idle states, and only when that lets the allocation fit.
 
 ## Eviction
 
-When an allocation does not fit, the store counts every block that only idle nodes hold. A
-running request holds its own blocks, so only the node it is attaching and the nodes running
+When an allocation does not fit, the store counts every block that only idle snapshots hold. A
+running request holds its own blocks, so only the snapshot it is attaching and the snapshots running
 requests write are protected. If that covers the deficit, it frees the least recently used
-idle nodes:
+idle snapshots:
 
 - In attention-only models, it trims their exclusive tails block by block, in every group
   back to the same resume position, like prefix caching's block LRU.
@@ -133,7 +134,7 @@ keeps one state per branch, not one per turn. Hybrid states are kept: each holds
 saved state at its position.
 
 Admission under memory pressure acts only while sessions keep coming back to states eviction
-removed (over 5% of recent session turns, until under 1%; the resolver keeps the paths of
+removed (over 5% of recent session turns, until under 1%; the index keeps the paths of
 evicted idle sessions' states, without KV, to recognize them), or once the client releases
 the sessions it ends, which tells which idle states are still live. Traffic that does not
 thrash is admitted as with prefix caching. Two rules then apply:
@@ -147,7 +148,7 @@ thrash is admitted as with prefix caching. Two rules then apply:
   the pool; it waits for the running requests. This covers running requests whose
   speculative state alone overflows the pool.
 
-Removing a node frees only the blocks no other node holds. An earlier state of a
+Removing a snapshot frees only the blocks no other snapshot holds. An earlier state of a
 conversation therefore frees its saved recurrent state, while later states keep resuming the
 conversation. The state a queued request will resume goes last, after every other idle
 state; a preempted request's chunks are not protected, matching prefix caching.
@@ -158,7 +159,7 @@ A caller that knows a session has ended (an RL trajectory, a deleted conversatio
 it at once instead of waiting for eviction: `AsyncLLM.release_sessions(session_ids)`, or
 `POST /release_sessions` with `{"session_ids": [...]}` on a server in development mode
 (`VLLM_SERVER_DEV_MODE=1`), takes the client `session_id`s the requests carried (the
-`X-Session-ID` header). The resolver returns the states those sessions published and forgets
+`X-Session-ID` header). The index returns the states those sessions published and forgets
 the sessions. The store removes their own turns' states at once, or once the running request
 writing one stops; a hybrid session's checkpoints (system prompts, divergences) and blocks
 other states share stay for the sessions that use them. Requests without a `session_id` are
@@ -182,10 +183,10 @@ no request stopped at (a system prompt) is not resumable by itself. Three mechan
 
 ## Inputs
 
-Multimodal items and prompt embeddings are matched by content: inside an item, the resolver
+Multimodal items and prompt embeddings are matched by content: inside an item, the index
 uses a key of the item's content hash and offset instead of the placeholder token, and a
 prompt-embedding row is keyed by a hash of the row. Resume points never fall inside a
-multimodal item. LoRA adapters and cache salts partition the resolver, so states are never
+multimodal item. LoRA adapters and cache salts partition the index, so states are never
 shared across adapters.
 
 ## Speculative decoding
@@ -212,7 +213,7 @@ state eviction had removed).
 
 ## Group kinds
 
-| Group | What a node holds |
+| Group | What a snapshot holds |
 | --- | --- |
 | Full attention, MLA, indexer caches | Blocks by token position. Compressed caches (`tokens_per_state > 1`) complete a state only at multiples of the ratio; unless a ring buffer holds the open group, hybrid commit points are multiples of every ratio. |
 | Sliding window | References to the window's blocks before each commit point (null elsewhere). Like Mamba state, a window moves on as a request computes, so models with sliding windows resume at commit points; unlike Mamba it is written by position, so no copy is needed. |

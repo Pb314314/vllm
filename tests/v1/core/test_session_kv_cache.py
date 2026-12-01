@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Session KV reuse through the real scheduler, KV manager and resolver.
+"""Session KV reuse through the real scheduler, KV manager and index.
 
-Requests carry no session id unless stated: the resolver must find reuse from
+Requests carry no session id unless stated: the index must find reuse from
 token content alone, and the store must never hand out KV whose content or
 ownership is wrong.
 """
@@ -29,8 +29,13 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
-from vllm.v1.session.protocol import Candidate, NodeId, NodePublished, SessionBinding
-from vllm.v1.session.resolver import SessionResolver, SessionState, pack_tokens
+from vllm.v1.session.index import SessionIndex, SessionState, pack_tokens
+from vllm.v1.session.protocol import (
+    Candidate,
+    SessionLookup,
+    SnapshotId,
+    SnapshotPublished,
+)
 
 from .utils import (
     EOS_TOKEN_ID,
@@ -114,8 +119,8 @@ class Harness:
             **kwargs,
         )
         self.store: SessionKVCacheManager = self.sched.kv_cache_manager  # type: ignore[assignment]
-        self.resolver = SessionResolver()
-        self.store.connect(self.resolver.apply, self.resolver.resolve)
+        self.index = SessionIndex()
+        self.store.connect(self.index.apply, self.index.lookup)
         self._next = 0
         # Tokens each request reused when it was first scheduled.
         self.cached: dict[str, int] = {}
@@ -148,7 +153,7 @@ class Harness:
             cache_salt=cache_salt,
         )
         self._next += 1
-        request.session_binding = self.resolver.resolve(request)
+        request.session_lookup = self.index.lookup(request)
         self.sched.add_request(request)
         self.store.note_waiting(request)
         return request
@@ -273,16 +278,16 @@ class Harness:
         raise AssertionError("requests did not finish")
 
     def session(self, request: Request):
-        assert request.session_binding is not None
-        return self.resolver.sessions.get(request.session_binding.session_id)
+        assert request.session_lookup is not None
+        return self.index.sessions.get(request.session_lookup.session_id)
 
 
 def check_invariants(h: Harness) -> None:
     store = h.store
     expected: Counter[int] = Counter()
-    for node in store.nodes.values():
-        assert node.end > 0
-        for group in node.blocks:
+    for snapshot in store.snapshots.values():
+        assert snapshot.end > 0
+        for group in snapshot.blocks:
             expected.update(b.block_id for b in group)
     assert store._held == Counter(
         {i: n for i, n in expected.items() if not store.block_pool.blocks[i].is_null}
@@ -306,12 +311,12 @@ def check_invariants(h: Harness) -> None:
             assert block.block_hash is None
     num_free = sum(b.ref_cnt == 0 for b in store.block_pool.blocks if not b.is_null)
     assert store.block_pool.get_num_free_blocks() == num_free
-    # Same process, no lag: the resolver mirrors the store exactly, plus the
+    # Same process, no lag: the index mirrors the store exactly, plus the
     # ghosts of evicted session states.
-    assert h.resolver.seq == store.seq
+    assert h.index.seq == store.seq
     if h.host is not None:
         # Host blocks are referenced by copies, copies in flight and the GPU
-        # blocks nodes hold; the rest are free.
+        # blocks snapshots hold; the rest are free.
         host = h.host
         refs: Counter[int] = Counter()
         for copy in host.copies.values():
@@ -324,14 +329,14 @@ def check_invariants(h: Harness) -> None:
         assert host._of_gpu.keys() <= store._held.keys()
         assert sorted(host._free + list(refs)) == list(range(host.num_blocks))
     offloaded = h.host.offloaded if h.host is not None else set()
-    assert not offloaded & store.nodes.keys()
+    assert not offloaded & store.snapshots.keys()
     assert (
-        h.resolver.nodes.keys() - h.resolver.ghosts.keys()
-        == store.nodes.keys() | offloaded
+        h.index.snapshots.keys() - h.index.ghosts.keys()
+        == store.snapshots.keys() | offloaded
     )
-    assert not h.resolver.ghosts.keys() & store.nodes.keys()
-    for node_id, node in store.nodes.items():
-        assert h.resolver.nodes[node_id].end == node.end
+    assert not h.index.ghosts.keys() & store.snapshots.keys()
+    for snapshot_id, snapshot in store.snapshots.items():
+        assert h.index.snapshots[snapshot_id].end == snapshot.end
     if not store.block_pool.enable_kv_cache_events:
         # Block hashes are computed only to report KV cache events.
         for request in h.sched.requests.values():
@@ -413,7 +418,7 @@ def test_namespaces_are_isolated():
     params = SamplingParams(max_tokens=2, ignore_eos=True)
     params.update_from_generation_config({}, EOS_TOKEN_ID)
     salted = Request("salted", history(first) + [5], params, None, cache_salt="x")
-    salted.session_binding = h.resolver.resolve(salted)
+    salted.session_lookup = h.index.lookup(salted)
     h.sched.add_request(salted)
     h.step()
     assert h.cached[salted.request_id] == 0
@@ -429,7 +434,7 @@ def test_evicted_candidate_falls_back_to_surviving_shorter_state():
     h.run(branch)
     late = h.add(history(branch) + [9])
     # Evict the branch's state before `late` is scheduled.
-    h.store._remove(h.store.nodes[h.session(branch).cursor])
+    h.store._remove(h.store.snapshots[h.session(branch).cursor])
     h.step()
     assert h.cached[late.request_id] == 32
     h.run(late)
@@ -446,8 +451,8 @@ def test_attention_state_covered_by_its_continuation_is_dropped():
     root_id = h.session(root).cursor
     later = h.add(history(root) + list(range(500, 532)))
     h.run(later)
-    assert root_id not in h.store.nodes
-    assert root_id not in h.resolver.nodes
+    assert root_id not in h.store.snapshots
+    assert root_id not in h.index.snapshots
     branch = h.add(history(root) + [9])
     h.step()
     assert h.cached[branch.request_id] == len(history(root)) // BLOCK * BLOCK
@@ -461,14 +466,14 @@ def test_intermediate_hybrid_state_is_evicted_without_its_descendant():
     h = Harness(hybrid=True)
     first = h.add(list(range(40)), max_tokens=3)
     h.run(first)
-    earlier = h.store.nodes[h.session(first).cursor]
+    earlier = h.store.snapshots[h.session(first).cursor]
     second = h.add(history(first) + list(range(300, 310)))
     h.run(second)
-    later = h.store.nodes[h.session(second).cursor]
+    later = h.store.snapshots[h.session(second).cursor]
     assert later.end > earlier.end
     (state,) = earlier.blocks[1]
     # The next turn continued from it, so it is already gone.
-    assert earlier.node_id not in h.store.nodes
+    assert earlier.snapshot_id not in h.store.snapshots
     assert state.ref_cnt == 0
     third = h.add(history(second) + [7, 8])
     h.step()
@@ -483,7 +488,7 @@ def test_memory_pressure_trims_idle_states_not_running_requests():
         request = h.add([1000 * (i + 1) + t for t in range(60)], max_tokens=2)
         h.run(request)
         finished.append(request)
-    assert h.store.nodes
+    assert h.store.snapshots
     big = h.add(list(range(5000, 5000 + 300)), max_tokens=2)
     h.run(big)
     assert big.num_preemptions == 0
@@ -507,13 +512,13 @@ def test_abort_returns_session_to_idle_and_frees_nothing_shared():
     h.run(third)
 
 
-def test_reset_invalidates_bindings():
+def test_reset_invalidates_lookups():
     h = Harness()
     first = h.add(list(range(40)))
     h.run(first)
     pending = h.add(history(first) + [1])
     assert h.sched.reset_prefix_cache()
-    assert not h.store.nodes
+    assert not h.store.snapshots
     h.step()
     assert h.cached[pending.request_id] == 0
     h.run(pending)
@@ -595,22 +600,22 @@ def test_fuzz_invariants(
     while live:
         h.step()
         live = [r for r in live if not r.is_finished()]
-    for state in h.resolver.sessions.values():
+    for state in h.index.sessions.values():
         assert state.state != SessionState.ACTIVE
     assert h.store.num_attached_requests > 0
 
 
 def test_store_rejects_non_commit_point_candidates():
-    """The store, not only the resolver, enforces resumable positions."""
+    """The store, not only the index, enforces resumable positions."""
     h = Harness(hybrid=True)
     first = h.add(list(range(40)))
     h.run(first)
     second = h.add(history(first) + [5])
-    node_id = h.session(first).cursor
-    binding = second.session_binding
-    assert binding is not None
-    second.session_binding = SessionBinding(
-        binding.epoch, binding.session_id, (Candidate(node_id, 30),), h.store.seq
+    snapshot_id = h.session(first).cursor
+    lookup = second.session_lookup
+    assert lookup is not None
+    second.session_lookup = SessionLookup(
+        lookup.epoch, lookup.session_id, (Candidate(snapshot_id, 30),), h.store.seq
     )
     h.step()
     assert h.cached[second.request_id] == 0
@@ -623,13 +628,13 @@ def test_failed_admission_keeps_idle_states():
     h = Harness(num_blocks=24)
     first = h.add(list(range(60)), max_tokens=2)
     h.run(first)
-    nodes = dict(h.store.nodes)
+    snapshots = dict(h.store.snapshots)
     blocker = h.add(list(range(1000, 1000 + 16 * 15)), max_tokens=40)
     h.step()
     too_big = h.add(list(range(2000, 2000 + 16 * 12)), max_tokens=2)
     h.step()
     assert too_big.status == RequestStatus.WAITING
-    assert nodes.keys() <= h.store.nodes.keys()
+    assert snapshots.keys() <= h.store.snapshots.keys()
     h.run(blocker, too_big)
 
 
@@ -671,14 +676,14 @@ def test_prompt_is_shared_while_it_is_still_prefilling():
     assert h.cached[second.request_id] == 64
 
 
-def test_preempted_writer_does_not_extend_a_node_it_no_longer_writes():
+def test_preempted_writer_does_not_extend_a_snapshot_it_no_longer_writes():
     """After preemption a request recomputes into fresh blocks, so it must not
-    append to its old node: that node's partial last block was never filled
+    append to its old snapshot: that snapshot's partial last block was never filled
     past the old end."""
     h = Harness(max_num_batched_tokens=24)
     prompt = list(range(700, 760))
     writer = h.add(prompt, max_tokens=2)
-    h.step()  # computes [0, 24): its node ends inside block 1
+    h.step()  # computes [0, 24): its snapshot ends inside block 1
     h.sched.running.remove(writer)
     h.sched._preempt_request(writer, timestamp=0.0)
     check_invariants(h)
@@ -708,11 +713,11 @@ def test_continued_attention_state_is_dropped_without_eviction():
     h = Harness()
     first = h.add(list(range(40)))
     h.run(first)
-    earlier = h.store.nodes[h.session(first).cursor]
+    earlier = h.store.snapshots[h.session(first).cursor]
     assert earlier.end % BLOCK == 0
     second = h.add(history(first) + list(range(300, 340)))
     h.run(second)
-    assert earlier.node_id not in h.store.nodes
+    assert earlier.snapshot_id not in h.store.snapshots
     assert h.store.num_evicted_blocks == 0
     third = h.add(history(second) + [1])
     h.step()
@@ -725,7 +730,7 @@ def test_preempted_request_chunks_are_reclaimable():
     h = Harness(max_num_batched_tokens=32)
     writer = h.add(list(range(800, 900)), max_tokens=2)
     h.step()
-    h.step()  # [0, 64) published in its own node
+    h.step()  # [0, 64) published in its own snapshot
     h.sched.running.remove(writer)
     h.sched._preempt_request(writer, timestamp=0.0)
     assert h.store._num_reclaimable_blocks(100) == 64 // BLOCK
@@ -831,7 +836,7 @@ def _add_with_priority(h: Harness, tokens: list[int], priority: int) -> Request:
     params.update_from_generation_config({}, EOS_TOKEN_ID)
     request = Request(f"p{h._next}", tokens, params, None, priority=priority)
     h._next += 1
-    request.session_binding = h.resolver.resolve(request)
+    request.session_lookup = h.index.lookup(request)
     h.sched.add_request(request)
     return request
 
@@ -872,7 +877,7 @@ def test_hybrid_checkpoint_sharing_a_block_with_a_later_state_is_reclaimable():
     system = list(range(1000, 1100))
     for suffix in (2000, 3000):
         h.run(h.add(system + list(range(suffix, suffix + 40))))
-    assert any(b.ref_cnt > 1 for n in h.store.nodes.values() for b in n.blocks[0])
+    assert any(b.ref_cnt > 1 for n in h.store.snapshots.values() for b in n.blocks[0])
     assert admits(h, largest)
 
 
@@ -886,11 +891,11 @@ def test_streaming_input_is_rejected():
 def test_reset_with_running_requests_keeps_states():
     h = Harness()
     h.run(h.add(list(range(40))))
-    nodes = dict(h.store.nodes)
+    snapshots = dict(h.store.snapshots)
     running = h.add(list(range(500, 540)), max_tokens=20)
     h.step()
     assert not h.store.reset_prefix_cache()
-    assert nodes.keys() <= h.store.nodes.keys()
+    assert snapshots.keys() <= h.store.snapshots.keys()
     h.run(running)
 
 
@@ -902,7 +907,7 @@ def test_ring_buffer_is_scratch_and_resume_stays_aligned():
     first = h.add(list(range(100, 146)), max_tokens=3)
     h.run(first)
     ring = h.store.coordinator.single_type_managers[1]
-    assert all(not node.blocks[1] for node in h.store.nodes.values())
+    assert all(not snapshot.blocks[1] for snapshot in h.store.snapshots.values())
     second = h.add(history(first) + list(range(200, 210)))
     h.step()
     assert h.cached[second.request_id] == 48
@@ -919,7 +924,7 @@ def test_hybrid_with_compressed_cache_saves_only_whole_groups():
     first = h.add(list(range(41)), max_tokens=3)
     h.run(first)
     assert first.num_computed_tokens % 4
-    points = [p for n in h.store.nodes.values() for p in n.commit_points or ()]
+    points = [p for n in h.store.snapshots.values() for p in n.commit_points or ()]
     assert points and all(p % 4 == 0 for p in points)
     second = h.add(history(first) + list(range(300, 310)))
     h.step()
@@ -927,33 +932,35 @@ def test_hybrid_with_compressed_cache_saves_only_whole_groups():
     h.run(second)
 
 
-def test_node_ids_are_never_reused_across_stores_or_resets():
-    """A node id with a length must name the same tokens wherever it is seen,
+def test_snapshot_ids_are_never_reused_across_stores_or_resets():
+    """A snapshot id with a length must name the same tokens wherever it is seen,
     so ids differ between engines and across resets."""
     first, second = Harness(), Harness()
     for h in (first, second):
         h.run(h.add(list(range(40))))
-    before = set(first.store.nodes)
-    assert before.isdisjoint(second.store.nodes)
+    before = set(first.store.snapshots)
+    assert before.isdisjoint(second.store.snapshots)
     assert first.store.reset_prefix_cache()
     first.run(first.add(list(range(40))))
-    assert before.isdisjoint(first.store.nodes)
+    assert before.isdisjoint(first.store.snapshots)
 
 
 def test_store_events_round_trip_through_msgpack():
-    """Events are plain data so the resolver can run in another process."""
+    """Events are plain data so the index can run in another process."""
     import msgspec
 
-    from vllm.v1.session.protocol import NodeId, NodePublished, SessionBinding
+    from vllm.v1.session.protocol import SessionLookup, SnapshotId, SnapshotPublished
 
-    event = NodePublished(3, NodeId(2**62, 7), 16, b"\x01" * 64, (16,), "r")
-    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(event), type=NodePublished)
-    assert decoded == event and isinstance(decoded.node_id, NodeId)
+    event = SnapshotPublished(3, SnapshotId(2**62, 7), 16, b"\x01" * 64, (16,), "r")
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(event), type=SnapshotPublished
+    )
+    assert decoded == event and isinstance(decoded.snapshot_id, SnapshotId)
     h = Harness()
     h.run(h.add(list(range(40))))
-    binding = h.resolver.resolve(h.add(list(range(40)) + [1]))
-    encoded = msgspec.msgpack.encode(binding)
-    assert msgspec.msgpack.decode(encoded, type=SessionBinding) == binding
+    lookup = h.index.lookup(h.add(list(range(40)) + [1]))
+    encoded = msgspec.msgpack.encode(lookup)
+    assert msgspec.msgpack.decode(encoded, type=SessionLookup) == lookup
 
 
 def test_session_id_continues_its_session_directly():
@@ -963,7 +970,7 @@ def test_session_id_continues_its_session_directly():
     first = h.add(list(range(100, 140)), session_id="s")
     h.run(first)
     second = h.add(history(first) + list(range(200, 210)), session_id="s")
-    assert h.resolver.num_direct == 1
+    assert h.index.num_direct == 1
     h.step()
     assert h.cached[second.request_id] == 32
     assert h.session(second) is h.session(first)
@@ -979,7 +986,7 @@ def test_session_id_with_rewritten_history_falls_back_to_matching():
     h.run(first)
     rewritten = history(first)[:40] + list(range(900, 930))
     second = h.add(rewritten, session_id="s")
-    assert h.resolver.num_direct == 0
+    assert h.index.num_direct == 0
     h.step()
     assert h.cached[second.request_id] == 32
     h.run(second)
@@ -993,14 +1000,14 @@ def test_session_id_is_scoped_by_cache_salt():
     mine = h.add(tokens, session_id="s", cache_salt="a")
     h.run(mine)
     theirs = h.add(history(mine) + [1, 2], session_id="s", cache_salt="b")
-    assert h.resolver.num_direct == 0
+    assert h.index.num_direct == 0
     h.step()
     assert h.cached[theirs.request_id] == 0
     h.run(theirs)
-    assert h.store.release(h.resolver.release(["s"], ("b", None))) > 0
+    assert h.store.release(h.index.release(["s"], ("b", None))) > 0
     check_invariants(h)
     again = h.add(history(mine) + [3], session_id="s", cache_salt="a")
-    assert h.resolver.num_direct == 1
+    assert h.index.num_direct == 1
     h.step()
     assert h.cached[again.request_id] == 64
     h.run(again)
@@ -1019,7 +1026,7 @@ def test_session_id_naming_an_anonymous_session_takes_it_over():
     assert session is not None and session.client_id == "s"
     _release(h, "s")
     again = h.add(history(named) + [3], session_id="s")
-    assert h.resolver.num_direct == 0
+    assert h.index.num_direct == 0
     h.run(again)
 
 
@@ -1049,7 +1056,7 @@ def test_session_id_on_a_busy_session_forks():
     base = history(first)
     child = h.add(base + [1, 1], max_tokens=10, session_id="s")
     sibling = h.add(base + [2, 2], max_tokens=2, session_id="s")
-    assert h.resolver.num_direct == 1
+    assert h.index.num_direct == 1
     assert h.session(sibling) is not h.session(child)
     h.run(child, sibling)
 
@@ -1063,12 +1070,12 @@ def test_eviction_spares_the_state_a_queued_request_resumes_from():
     other = h.add(list(range(500, 564)), session_id="b")
     h.run(other)
     queued = h.add(history(first) + [1], session_id="a")
-    assert queued.session_binding is not None
-    state = queued.session_binding.candidates[0].node_id
-    assert next(iter(h.store.nodes)) == state  # least recently used
-    end = h.store.nodes[state].end
+    assert queued.session_lookup is not None
+    state = queued.session_lookup.candidates[0].snapshot_id
+    assert next(iter(h.store.snapshots)) == state  # least recently used
+    end = h.store.snapshots[state].end
     assert h.store._evict(1)
-    assert h.store.nodes[state].end == end
+    assert h.store.snapshots[state].end == end
     h.step()
     assert h.cached[queued.request_id] == 64
     h.run(queued)
@@ -1082,11 +1089,11 @@ def test_recency_counts_from_when_a_request_stops():
     h.step()
     short = h.add(list(range(500, 564)), max_tokens=2)
     h.step()
-    long_state = h.store._own[long.request_id].node_id
-    short_state = h.store._own[short.request_id].node_id
+    long_state = h.store._own[long.request_id].snapshot_id
+    short_state = h.store._own[short.request_id].snapshot_id
     h.run(short)
     h.run(long)
-    assert list(h.store.nodes) == [short_state, long_state]
+    assert list(h.store.snapshots) == [short_state, long_state]
 
 
 def test_finished_attention_state_drops_its_partial_block():
@@ -1096,7 +1103,7 @@ def test_finished_attention_state_drops_its_partial_block():
     h = Harness()
     first = h.add(list(range(100, 140)))
     h.run(first)
-    (state,) = h.store.nodes.values()
+    (state,) = h.store.snapshots.values()
     assert state.end == 32
     second = h.add(history(first) + list(range(200, 210)))
     h.step()
@@ -1110,10 +1117,10 @@ def test_eviction_trims_every_group_back_to_one_position():
     h = Harness(second_block=2 * BLOCK)
     first = h.add(list(range(100, 228)), max_tokens=1)
     h.run(first)
-    (state,) = h.store.nodes.values()
+    (state,) = h.store.snapshots.values()
     end = state.end
     assert h.store._evict(1)
-    assert state.node_id in h.store.nodes
+    assert state.snapshot_id in h.store.snapshots
     assert 0 < state.end < end and state.end % (2 * BLOCK) == 0
     again = h.add(history(first)[: state.end] + [1, 2])
     h.step()
@@ -1133,7 +1140,7 @@ def test_hybrid_turn_that_drops_the_reply_resumes_at_the_prompt_end():
     h.step()
     assert h.cached[second.request_id] == len(prompt)
     h.run(second)
-    ends = {node.end for node in h.store.nodes.values()}
+    ends = {snapshot.end for snapshot in h.store.snapshots.values()}
     assert len(second.prompt_token_ids) in ends
     assert second.num_computed_tokens not in ends
     third = h.add(list(second.prompt_token_ids) + [7, 8])
@@ -1148,7 +1155,7 @@ def test_hybrid_turn_that_keeps_the_reply_drops_the_prompt_end_state():
     h = Harness(hybrid=True)
     first = h.add(list(range(40)), max_tokens=3)
     h.run(first)
-    assert {n.end for n in h.store.nodes.values()} == {
+    assert {n.end for n in h.store.snapshots.values()} == {
         32,
         40,
         first.num_computed_tokens,
@@ -1157,7 +1164,7 @@ def test_hybrid_turn_that_keeps_the_reply_drops_the_prompt_end_state():
     h.step()
     assert h.cached[second.request_id] == first.num_computed_tokens
     h.run(second)
-    ends = {node.end for node in h.store.nodes.values()}
+    ends = {snapshot.end for snapshot in h.store.snapshots.values()}
     assert 40 not in ends
     assert len(second.prompt_token_ids) not in ends
 
@@ -1184,13 +1191,13 @@ def test_eviction_drops_the_oldest_state_even_if_it_only_shares_blocks():
     h.run(first)
     second = h.add(list(range(100, 164)) + list(range(300, 360)))
     h.run(second)
-    older, newer = list(h.store.nodes.values())
+    older, newer = list(h.store.snapshots.values())
     assert older.end == 96 and newer.end > older.end
     while older.end > 64:  # its own tail goes first
         assert h.store._evict(1)
     end = newer.end
     assert h.store._evict(1)
-    assert older.node_id not in h.store.nodes
+    assert older.snapshot_id not in h.store.snapshots
     assert newer.end == end
 
 
@@ -1212,7 +1219,7 @@ def _reply_dropping_turns(h: Harness, extra: list[int], max_tokens: int) -> Requ
 
 def test_preempted_hybrid_request_resumes_its_own_prompt_end():
     """A preempted request's prompt-end state is no longer protected, and the
-    request, re-resolved, resumes from it instead of its session's cursor."""
+    request, looked up again, resumes from it instead of its session's cursor."""
     h = Harness(hybrid=True)
     third = _reply_dropping_turns(h, list(range(300, 500)), max_tokens=50)
     for _ in range(4):
@@ -1222,7 +1229,7 @@ def test_preempted_hybrid_request_resumes_its_own_prompt_end():
     assert state not in h.store._protected()
     del h.cached[third.request_id]
     h.step()
-    assert h.cached[third.request_id] == h.store.nodes[state].end
+    assert h.cached[third.request_id] == h.store.snapshots[state].end
     h.run(third, max_steps=300)
 
 
@@ -1248,7 +1255,7 @@ def test_reclaimable_count_leaves_out_states_eviction_keeps():
     state = h.store._prompt_end[running.request_id]
     kept = {
         b.block_id
-        for group in h.store.nodes[state].blocks
+        for group in h.store.snapshots[state].blocks
         for b in group
         if not b.is_null and b.ref_cnt == 1
     }
@@ -1257,12 +1264,12 @@ def test_reclaimable_count_leaves_out_states_eviction_keeps():
     # What the pre-check says eviction can free, eviction must free.
     promised = store._num_reclaimable_blocks(10**6)
     assert store._ensure_free_blocks(store.block_pool.get_num_free_blocks() + promised)
-    assert state in store.nodes
+    assert state in store.snapshots
     h.run(running)
 
 
 def test_preempted_fork_keeps_its_session():
-    """A request re-resolved after preemption keeps its session, so no session
+    """A request looked up again after preemption keeps its session, so no session
     is left active with no writer to finish it."""
     h = Harness()
     prompt = list(range(100, 140))
@@ -1275,12 +1282,12 @@ def test_preempted_fork_keeps_its_session():
     _preempt(h, r1)
     h.run(r0, r1)
     assert all(
-        session.state == SessionState.IDLE for session in h.resolver.sessions.values()
+        session.state == SessionState.IDLE for session in h.index.sessions.values()
     )
 
 
 def _release(h: Harness, *client_ids: str) -> int:
-    freed = h.store.release(h.resolver.release(list(client_ids)))
+    freed = h.store.release(h.index.release(list(client_ids)))
     check_invariants(h)
     return freed
 
@@ -1297,7 +1304,7 @@ def test_release_frees_an_ended_session():
     assert h.store.block_pool.get_num_free_blocks() < free
     assert _release(h, "traj") > 0
     assert h.store.block_pool.get_num_free_blocks() == free
-    assert not h.store.nodes
+    assert not h.store.snapshots
     again = h.add(history(turn) + [1], session_id="traj")
     h.step()
     assert h.cached[again.request_id] == 0
@@ -1321,7 +1328,7 @@ def test_release_keeps_a_prompt_other_sessions_share_until_they_end():
     assert h.cached[third.request_id] == 64
     h.run(third)
     _release(h, "b", "c")
-    assert not h.store.nodes
+    assert not h.store.snapshots
     assert h.store.block_pool.get_num_free_blocks() == free
 
 
@@ -1332,11 +1339,11 @@ def test_release_of_a_running_session_waits_for_its_request():
     free = h.store.block_pool.get_num_free_blocks()
     running = h.add(list(range(500, 560)), max_tokens=20, session_id="s")
     h.step()
-    own = h.store._own[running.request_id].node_id
+    own = h.store._own[running.request_id].snapshot_id
     _release(h, "s")
-    assert own in h.store.nodes
+    assert own in h.store.snapshots
     h.run(running)
-    assert not h.store.nodes
+    assert not h.store.snapshots
     assert h.store.block_pool.get_num_free_blocks() == free
     assert _release(h, "unknown") == 0
 
@@ -1348,13 +1355,13 @@ def test_sliding_window_state_keeps_only_the_window_before_commit_points():
     h = Harness(sliding_window=32)
     first = h.add(list(range(100, 400)), max_tokens=3)
     h.run(first)
-    node = max(h.store.nodes.values(), key=lambda n: n.end)
-    window = [b for b in node.blocks[1] if not b.is_null]
+    snapshot = max(h.store.snapshots.values(), key=lambda n: n.end)
+    window = [b for b in snapshot.blocks[1] if not b.is_null]
     assert len(window) <= 32 // BLOCK + 2
-    assert len(node.blocks[0]) == cdiv(node.end, BLOCK)
+    assert len(snapshot.blocks[0]) == cdiv(snapshot.end, BLOCK)
     second = h.add(history(first) + list(range(500, 520)))
     h.step()
-    assert h.cached[second.request_id] == node.end
+    assert h.cached[second.request_id] == snapshot.end
     h.run(second)
 
 
@@ -1369,7 +1376,7 @@ def test_sliding_window_states_are_saved_for_any_window_size(
     h = Harness(sliding_window=sliding_window, window_block=window_block)
     first = h.add(list(range(100, 200)), max_tokens=3)
     h.run(first)
-    assert any(n.commit_points for n in h.store.nodes.values())
+    assert any(n.commit_points for n in h.store.snapshots.values())
     second = h.add(history(first) + list(range(500, 520)))
     h.step()
     assert h.cached[second.request_id] == first.num_computed_tokens
@@ -1420,17 +1427,17 @@ def test_hybrid_spec_decode_resume_one_token_before_prefill_end():
 def test_attention_candidates_prefer_states_reaching_the_match():
     """Newer states holding only a prefix of the match must not crowd out an
     older state that holds all of it."""
-    resolver = SessionResolver()
+    index = SessionIndex()
     tokens = list(range(1000))
-    for local, end in enumerate((1000, 100, 200, 300, 400), start=1):
-        resolver.apply(
-            NodePublished(
-                local, NodeId(1, local), end, pack_tokens(tokens[:end]), None, "r"
+    for serial, end in enumerate((1000, 100, 200, 300, 400), start=1):
+        index.apply(
+            SnapshotPublished(
+                serial, SnapshotId(1, serial), end, pack_tokens(tokens[:end]), None, "r"
             )
         )
-    path, matched = resolver._match(None, pack_tokens(tokens + [5]), 1000)
-    candidates = resolver._candidates(path, matched)
-    assert candidates[0] == Candidate(NodeId(1, 1), 1000)
+    path, matched = index._match(None, pack_tokens(tokens + [5]), 1000)
+    candidates = index._candidates(path, matched)
+    assert candidates[0] == Candidate(SnapshotId(1, 1), 1000)
 
 
 def _image(identifier: str, offset: int, length: int):
@@ -1463,7 +1470,7 @@ def _add_with_images(h: Harness, prefix: list[int], images: list[str], suffix):
     params.update_from_generation_config({}, EOS_TOKEN_ID)
     request = _TextScheduled(f"m{h._next}", tokens, params, None, mm_features=features)
     h._next += 1
-    request.session_binding = h.resolver.resolve(request)
+    request.session_lookup = h.index.lookup(request)
     h.sched.add_request(request)
     return request
 
@@ -1472,7 +1479,7 @@ def _add_with_images(h: Harness, prefix: list[int], images: list[str], suffix):
 def test_multimodal_prompts_match_only_as_far_as_their_media(hybrid: bool):
     """Prompts with the same placeholder tokens but different images share
     nothing past the first image they differ in; the same image is reused."""
-    import vllm.v1.session.resolver as resolver
+    import vllm.v1.session.index as index
 
     prefix = list(range(100, 132))
     h = Harness(hybrid=hybrid)
@@ -1487,13 +1494,13 @@ def test_multimodal_prompts_match_only_as_far_as_their_media(hybrid: bool):
             pooling_params=None,
             mm_features=[_image(images[0], 32, 40)],
         )
-        binding = h.resolver.resolve(request)
-        best = max((c.length for c in binding.candidates), default=0)
+        lookup = h.index.lookup(request)
+        best = max((c.length for c in lookup.candidates), default=0)
         reach = expected if hybrid else expected - expected % BLOCK
         if images == ["dog"] and hybrid:
             # A hybrid state resumes only at its commit points.
             reach = 0
-        assert best <= expected and resolver.cut_to_item_start(request, best) == best
+        assert best <= expected and index.cut_to_item_start(request, best) == best
         assert best >= reach
 
 
@@ -1558,7 +1565,7 @@ def test_hybrid_spec_session_keeping_replies_drops_its_prompt_end_states():
     second = h.add(history(first) + list(range(300, 310)), max_tokens=5)
     h.run(second)
     assert h.cached[second.request_id] == first.num_computed_tokens
-    ends = {node.end for node in h.store.nodes.values()}
+    ends = {snapshot.end for snapshot in h.store.snapshots.values()}
     assert second.num_computed_tokens in ends
     assert len(second.prompt_token_ids) not in ends
 
@@ -1579,7 +1586,7 @@ def test_hybrid_spec_session_supersedes_its_previous_states():
         h.run(request)
         assert h.cached[request.request_id] == finals[-1]
         finals.append(request.num_computed_tokens)
-    ends = {node.end for node in h.store.nodes.values()}
+    ends = {snapshot.end for snapshot in h.store.snapshots.values()}
     assert not ends & set(finals[:-1])
 
 
@@ -1635,7 +1642,7 @@ def test_hybrid_hinted_system_prompt_end_resumes_from_the_second_request():
         )
         request = Request(f"h{h._next}", tokens, params, None, kv_hints=hints)
         h._next += 1
-        request.session_binding = h.resolver.resolve(request)
+        request.session_lookup = h.index.lookup(request)
         h.sched.add_request(request)
         return request
 
@@ -1732,15 +1739,15 @@ def test_ghost_paths_do_not_count_as_shared_prefix():
     sees no shared prefix to stop at or save."""
     tight = Harness(num_blocks=320, hybrid=True)
     _two_turn_sessions(tight, 48, 512, ids=False)
-    resolver = tight.resolver
-    assert resolver.ghosts
-    ghost = next(iter(resolver.ghosts))
-    path = resolver._node_path(resolver.nodes[ghost])
+    index = tight.index
+    assert index.ghosts
+    ghost = next(iter(index.ghosts))
+    path = index._snapshot_path(index.snapshots[ghost])
     tokens = list(array("i", path)) + [5, 6, 7]
     request = tight.add(tokens, max_tokens=1)
-    binding = request.session_binding
-    assert binding.lost_state
-    assert binding.match_length == 0 and not binding.candidates
+    lookup = request.session_lookup
+    assert lookup.lost_state
+    assert lookup.match_length == 0 and not lookup.candidates
 
 
 def test_inactive_horizon_is_learned_from_session_return_gaps():
@@ -1800,7 +1807,7 @@ def test_new_session_waits_instead_of_evicting_live_sessions(monkeypatch):
 def test_multimodal_position_keys_collide_independently():
     """Two items whose content hashes are adjacent, or that share a few
     position keys by chance, still differ at almost every position."""
-    from vllm.v1.session.resolver import _position_key
+    from vllm.v1.session.index import _position_key
 
     keys = [[_position_key(item, offset) for offset in range(256)] for item in (7, 8)]
     assert sum(a == b for a, b in zip(*keys)) <= 1
@@ -1817,7 +1824,7 @@ def test_release_keeps_hybrid_checkpoints_other_sessions_resume():
     h.run(a)
     b = h.add(shared + [4, 5, 6] * 20, max_tokens=2, session_id="b")
     h.run(b)
-    h.store.release(h.resolver.release(["b"]))
+    h.store.release(h.index.release(["b"]))
     c = h.add(shared + [7, 8, 9] * 20, max_tokens=2, session_id="c")
     h.run(c)
     assert h.store.num_attached_tokens >= 256
@@ -1849,11 +1856,11 @@ def test_session_pressure_reports_live_states_and_idle_share():
     h.store._horizon = 10.0
     h.store._refresh_stats()
     pressure = dict(h.store._pressure)
-    assert 0 < pressure["live_states"] < len(h.store.nodes)
+    assert 0 < pressure["live_states"] < len(h.store.snapshots)
     assert pressure["idle_states"] > 0
     h.store._horizon = 1000.0
     h.store._refresh_stats()
-    assert h.store._pressure["live_states"] == len(h.store.nodes)
+    assert h.store._pressure["live_states"] == len(h.store.snapshots)
 
 
 def test_kv_cache_events_report_prefix_caching_block_hashes():
@@ -1954,7 +1961,7 @@ def test_new_sessions_wait_from_the_start_once_clients_release(
     h.step()
     newcomer = h.add([70000 + t for t in range(400)], max_tokens=2, session_id="new")
     assert not store.wait_for_live_sessions(newcomer)
-    store.release(h.resolver.release(["s0"]))
+    store.release(h.index.release(["s0"]))
     assert store.wait_for_live_sessions(newcomer)
 
 

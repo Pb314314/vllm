@@ -1,61 +1,62 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Messages between the session resolver (content) and the KV state store
+"""Messages between the session index (content) and the KV state store
 (physical memory).
 
-The resolver only hands out references to content it has compared token by
+The index only hands out references to content it has compared token by
 token; the store only checks that a referenced state still exists. Every
-message is plain data so the resolver can later run in another process.
+message is plain data so the index can later run in another process.
 """
 
 from dataclasses import dataclass
 from typing import NamedTuple
 
 
-class NodeId(NamedTuple):
-    """Identity of a saved state (a store node). `origin` is drawn at
-    random whenever a store starts or resets, so an id is never reused across
-    stores, restarts or resets, and a node id with a length always names the
-    same tokens wherever it is seen (another engine, a KV connector, a
-    router's index). `local` counts nodes within one origin."""
+class SnapshotId(NamedTuple):
+    """Identity of a saved state (a snapshot in the store). `instance_id` is
+    a random id of the store instance, drawn again whenever a store starts or
+    resets, so an id is never reused across stores, restarts or resets, and a
+    snapshot id with a length always names the same tokens wherever it is seen
+    (another engine, a KV connector, a router's index). `serial` counts
+    snapshots within one instance."""
 
-    origin: int
-    local: int
+    instance_id: int
+    serial: int
 
 
 @dataclass(frozen=True)
 class Candidate:
-    """The first `length` tokens of the request equal those of `node_id`."""
+    """The first `length` tokens of the request equal those of `snapshot_id`."""
 
-    node_id: NodeId
+    snapshot_id: SnapshotId
     length: int
 
 
 @dataclass(frozen=True)
-class SessionBinding:
+class SessionLookup:
     epoch: int
     session_id: int
     # Longest first. The store takes the first one it can still resume from.
     candidates: tuple[Candidate, ...]
-    # Last store event the resolver had applied when it produced this binding.
+    # Last store event the index had applied when it produced this lookup.
     seq: int
     # Longest prefix this request shares with any state, resumable or not.
     match_length: int = 0
     # States the match stopped inside of or at the end of, with how many
     # tokens they go on.
-    overshoot: tuple[tuple[NodeId, int], ...] = ()
+    overshoot: tuple[tuple[SnapshotId, int], ...] = ()
     # Whether this request continues a session: from a live state (False), or
     # one that eviction removed before the session came back (True). None for
-    # new sessions and re-resolves.
+    # new sessions and repeat lookups.
     lost_state: bool | None = None
 
 
 @dataclass(frozen=True)
-class NodePublished:
+class SnapshotPublished:
     """A new state: the KV of path positions `[0, end)`, held on its own."""
 
     seq: int
-    node_id: NodeId
+    snapshot_id: SnapshotId
     end: int
     # Packed int32 tokens [0, end).
     tokens: bytes
@@ -66,13 +67,13 @@ class NodePublished:
 
 
 @dataclass(frozen=True)
-class NodeExtended:
+class SnapshotExtended:
     """The publishing request computed more tokens: `[start, end)` now follow
-    the node's previous end `start`. Earlier content is unchanged. A hybrid
-    node becomes resumable when it is sealed with `commit_points`."""
+    the snapshot's previous end `start`. Earlier content is unchanged. A hybrid
+    snapshot becomes resumable when it is sealed with `commit_points`."""
 
     seq: int
-    node_id: NodeId
+    snapshot_id: SnapshotId
     start: int
     end: int
     tokens: bytes
@@ -80,9 +81,9 @@ class NodeExtended:
 
 
 @dataclass(frozen=True)
-class NodeTruncated:
+class SnapshotTruncated:
     seq: int
-    node_id: NodeId
+    snapshot_id: SnapshotId
     # New exclusive end; 0 means the state was removed.
     end: int
     commit_points: tuple[int, ...] | None
@@ -95,9 +96,9 @@ class NodeTruncated:
 class RequestFinished:
     seq: int
     request_id: str
-    # The node ending at the request's final committed position, or None if
+    # The snapshot ending at the request's final committed position, or None if
     # the request committed nothing (aborted, failed, or preempted for good).
-    node_id: NodeId | None
+    snapshot_id: SnapshotId | None
 
 
 @dataclass(frozen=True)
@@ -106,4 +107,10 @@ class StoreReset:
     epoch: int
 
 
-StoreEvent = NodePublished | NodeExtended | NodeTruncated | RequestFinished | StoreReset
+StoreEvent = (
+    SnapshotPublished
+    | SnapshotExtended
+    | SnapshotTruncated
+    | RequestFinished
+    | StoreReset
+)

@@ -121,7 +121,7 @@ from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
-from vllm.v1.session.resolver import SessionResolver
+from vllm.v1.session.index import SessionIndex
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.version import __version__ as VLLM_VERSION
 
@@ -215,13 +215,13 @@ class EngineCore:
             block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
         )
-        self.session_resolver: SessionResolver | None = None
+        self.session_index: SessionIndex | None = None
         if vllm_config.cache_config.session_cache:
             # Colocated with the store for now; they only share plain messages.
             store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
             assert isinstance(store, SessionKVCacheManager)
-            self.session_resolver = SessionResolver()
-            store.connect(self.session_resolver.apply, self.session_resolver.resolve)
+            self.session_index = SessionIndex()
+            store.connect(self.session_index.apply, self.session_index.lookup)
         self._initialize_effective_attention_block_size()
         self.use_spec_decode = vllm_config.speculative_config is not None
         self.check_for_draft_tokens = (
@@ -620,10 +620,10 @@ class EngineCore:
                 "Disabling ECTransfer for this request."
             )
 
-        if self.session_resolver is not None:
-            request.session_binding = self.session_resolver.resolve(request)
+        if self.session_index is not None:
+            request.session_lookup = self.session_index.lookup(request)
         self.scheduler.add_request(request)
-        if self.session_resolver is not None:
+        if self.session_index is not None:
             store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
             store.note_waiting(request)
         if request.abort_immediately:
@@ -939,12 +939,12 @@ class EngineCore:
 
     def shutdown(self):
         logger.debug_once("[shutdown] EngineCore: tearing down local resources")
-        resolver = getattr(self, "session_resolver", None)
-        if resolver is not None:
+        index = getattr(self, "session_index", None)
+        if index is not None:
             store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
             logger.info(
-                "Session KV cache stats: resolver %s, store %s",
-                resolver.stats(),
+                "Session KV cache stats: index %s, store %s",
+                index.stats(),
                 store.session_stats(),
             )
         self.structured_output_manager.clear_backend()
@@ -1009,10 +1009,10 @@ class EngineCore:
         and no LoRA adapter. Blocks other states share stay with them, and a
         state a running request still writes goes once it stops. Returns the
         number of blocks freed now."""
-        if self.session_resolver is None:
+        if self.session_index is None:
             return 0
         store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
-        released = self.session_resolver.release(session_ids, (cache_salt, None))
+        released = self.session_index.release(session_ids, (cache_salt, None))
         return store.release(released)
 
     def reset_encoder_cache(self) -> None:
@@ -1367,7 +1367,7 @@ class EngineCore:
         req = Request.from_engine_core_request(
             request, self.request_block_hasher, frontend_hashes
         )
-        if self.session_resolver is not None:
+        if self.session_index is not None:
             validate_session_request(req)
         if req.use_structured_output:
             # Note on thread safety: no race condition.
