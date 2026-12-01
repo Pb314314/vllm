@@ -212,10 +212,14 @@ class SessionKVCacheManager(KVCacheManager):
         # e.g. GLM-5.3-Flash's indexer tail) is state too: saved at commit
         # points like Mamba state. Attention-only models resume at block
         # boundaries, where the ring is empty, so it stays per-request scratch.
+        # (With VLLM_SESSION_APC_POINTS=1 states sit on block boundaries like
+        # attention-only resumes, so the ring stays per-request scratch.)
         self._ring_groups = [
             g
             for g, m in enumerate(managers)
-            if self.commit_points_only and isinstance(m, CircularBufferManager)
+            if self.commit_points_only
+            and isinstance(m, CircularBufferManager)
+            and os.environ.get("VLLM_SESSION_APC_POINTS", "0") != "1"
         ]
         # With speculative decoding, the state after the last verified token
         # lives in whichever speculative block the acceptance count selects,
