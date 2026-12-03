@@ -315,6 +315,11 @@ class SessionKVCacheManager(KVCacheManager):
         # final) until the session's next turn picks one, instead of
         # predicting which one it will need.
         self._keep_both = os.environ.get("VLLM_SESSION_KEEP_BOTH", "0") == "1"
+        # Experiment knob: never keep a turn's final state (reply end); keep
+        # its prompt-end state instead, as prefix caching would.
+        self._no_final = self.commit_points_only and (
+            os.environ.get("VLLM_SESSION_NO_FINAL", "0") == "1"
+        )
         # Experiment knob: evict a hybrid checkpoint whose attention blocks
         # other states still hold (a fork point on a live session's prefix,
         # freeing only its recurrent state) only once nothing else is left.
@@ -692,7 +697,7 @@ class SessionKVCacheManager(KVCacheManager):
         return prefill_end if prefill_end > resume else 0
 
     def _wants_prompt_end(self, request: Request) -> bool:
-        if self._keep_both:
+        if self._keep_both or self._no_final:
             return True
         lineage = self._lineage.get(request.request_id)
         if lineage is not None:
@@ -1277,10 +1282,25 @@ class SessionKVCacheManager(KVCacheManager):
             if node_id is not None:
                 self._kind.setdefault(node_id, "final")
             if (
+                self._no_final
+                and node_id is not None
+                and (prompt_end is None or prompt_end not in self.nodes)
+            ):
+                if end <= request.num_prompt_tokens:
+                    # Nothing past the prompt was computed (a 1-token reply
+                    # stops before its prompt-end save): the final state is
+                    # the prompt-end state.
+                    self._count("no_final_kept_at_prompt")
+                    self._kind[node_id] = "prompt_end"
+                else:
+                    self._count("no_final_dropped")
+                    self._remove(self.nodes[node_id])
+                    node_id = None
+            if (
                 node_id is not None
                 and prompt_end is not None
                 and prompt_end != node_id
-                and lineage == "prompt_end"
+                and (lineage == "prompt_end" or self._no_final)
                 and prompt_end in self.nodes
                 and not self._keep_both
             ):

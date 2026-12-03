@@ -1977,3 +1977,18 @@ def test_evicted_state_comes_back_from_host_memory(hybrid: bool):
     end = len(history(first))
     assert h.cached[later.request_id] == (end - 1 if hybrid else end - end % BLOCK)
     assert h.host.stats["reloads"] == 1
+
+
+def test_hybrid_no_final_keeps_one_token_reply_state_at_prompt_end(monkeypatch):
+    """With replies never kept, a request that stops one token after its
+    prompt never reaches its prompt-end save; its final state is that state
+    and must stay resumable."""
+    monkeypatch.setenv("VLLM_SESSION_NO_FINAL", "1")
+    h = Harness(hybrid=True)
+    first = h.add(list(range(40)), max_tokens=1)
+    h.run(first)
+    prompt = list(first.prompt_token_ids)
+    second = h.add(prompt + list(range(300, 310)))
+    h.step()
+    assert h.cached[second.request_id] == len(prompt)
+    h.run(second)
