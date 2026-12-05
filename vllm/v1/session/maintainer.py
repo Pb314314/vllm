@@ -27,7 +27,8 @@ import secrets
 import threading
 import time
 from array import array
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
+from typing import Any
 from dataclasses import dataclass, field
 
 import zmq
@@ -49,37 +50,64 @@ logger = init_logger(__name__)
 
 DEFAULT_NAMESPACE: Hashable = (None, None)
 HEARTBEAT_S = 1.0
+# Bumped when the event or query messages change; a stream that speaks
+# another version is refused rather than misread.
+PROTOCOL_VERSION = 2
 # A stream whose engine sent nothing for this long is dropped with its states.
 STREAM_TIMEOUT_S = 15.0
 
 
 # --------------------------------------------------------------------- engine
 class EventPublisher:
-    """Store listener that forwards every event to the maintainer. Sends are
-    queued by ZMQ, so the engine never waits on the maintainer."""
+    """Store listener that forwards every event to the maintainer.
+
+    Events go over a PUSH socket, queued by ZMQ, so the engine never waits on
+    the maintainer. A heartbeat thread asks the maintainer, once a second,
+    whether it still follows this store (a DEALER request with the last seq
+    sent and the engine's load). If not (the maintainer restarted, or lost
+    events of this stream), the next store event, on the engine thread,
+    starts a new stream and sends a dump of every state the engine's
+    resolver holds, then the events continue on the new stream.
+    """
 
     def __init__(
-        self, address: str, instance: str, alignment: int = 1, lookahead: int = 0
+        self,
+        address: str,
+        instance: str,
+        alignment: int = 1,
+        lookahead: int = 0,
+        dump: Callable[[], tuple[list, list]] | None = None,
+        load: Callable[[], dict] | None = None,
+        query_address: str | None = None,
+        transport: Any = None,
     ) -> None:
+        """`transport` (tests): an object with send(message) and
+        ask(query) -> reply, used instead of ZMQ sockets and the heartbeat
+        thread; call beat_once() to beat."""
         self.address = address
+        self.query_address = query_address or _next_port(address)
         self.instance = instance
-        # Identifies this store's event stream (seq restarts per stream).
-        self.stream = secrets.randbits(63)
-        self._ctx = zmq.Context.instance()
-        self._sock = self._ctx.socket(zmq.PUSH)
-        self._sock.setsockopt(zmq.SNDHWM, 0)
-        self._sock.setsockopt(zmq.LINGER, 0)
-        self._sock.connect(address)
-        # How the store rounds a candidate down (see SessionKVCacheManager).
-        self._sock.send(
-            pickle.dumps(("hello", self.stream, instance, alignment, lookahead))
-        )
+        self.alignment = alignment
+        self.lookahead = lookahead
+        self._dump = dump
+        self._load = load
         self.sent_seq = 0
+        self.num_resyncs = 0
+        self._resync = threading.Event()
         self._stop = threading.Event()
-        self._beat = threading.Thread(
-            target=self._heartbeat, name="snapshot-heartbeat", daemon=True
-        )
-        self._beat.start()
+        self._transport = transport
+        if transport is None:
+            self._ctx = zmq.Context.instance()
+            self._sock = self._ctx.socket(zmq.PUSH)
+            self._sock.setsockopt(zmq.SNDHWM, 0)
+            self._sock.setsockopt(zmq.LINGER, 0)
+            self._sock.connect(address)
+        self._start_stream(base_seq=0)
+        if transport is None:
+            self._beat = threading.Thread(
+                target=self._heartbeat, name="snapshot-heartbeat", daemon=True
+            )
+            self._beat.start()
         logger.info(
             "Snapshot events -> %s as instance %s (stream %x)",
             address,
@@ -87,24 +115,141 @@ class EventPublisher:
             self.stream,
         )
 
+    def _start_stream(self, base_seq: int, dump_follows: bool = False) -> None:
+        # Identifies this store's event stream; its events continue base_seq.
+        # With dump_follows the maintainer trusts the stream only once the
+        # dump has arrived (a lost dump must not leave it silently empty).
+        self.stream = secrets.randbits(63)
+        self._send(
+            (
+                "hello",
+                self.stream,
+                self.instance,
+                self.alignment,
+                self.lookahead,
+                base_seq,
+                PROTOCOL_VERSION,
+                dump_follows,
+            )
+        )
+
     def __call__(self, event: StoreEvent) -> None:
+        if self._resync.is_set() and self._dump is not None:
+            # The resolver has already applied `event`: the dump includes it.
+            self._resync.clear()
+            self.num_resyncs += 1
+            self._start_stream(base_seq=event.seq, dump_follows=True)
+            states, sessions = self._dump()
+            self._send(("dump", self.stream, states, sessions))
+            self.sent_seq = event.seq
+            logger.info(
+                "Snapshot stream resynced: %d states, %d sessions (stream %x)",
+                len(states),
+                len(sessions),
+                self.stream,
+            )
+            return
         self.sent_seq = event.seq
-        self._sock.send(pickle.dumps(("event", self.stream, event), protocol=5))
+        self._send(("event", self.stream, event))
+
+    def _send(self, message: tuple) -> None:
+        if self._transport is not None:
+            self._transport.send(message)
+        else:
+            self._sock.send(pickle.dumps(message, protocol=5))
+
+    def _beat_message(self) -> tuple:
+        load = None
+        if self._load is not None:
+            try:
+                load = self._load()
+            except Exception:  # racy read of scheduler queues; next beat
+                load = None
+        return ("beat", self.stream, self.instance, self.sent_seq, load)
+
+    def beat_once(self) -> None:
+        """One heartbeat through the test transport."""
+        if self._transport.ask(self._beat_message()) == "resync":
+            self._resync.set()
 
     def _heartbeat(self) -> None:
         # Own socket: ZMQ sockets are not thread safe.
-        sock = self._ctx.socket(zmq.PUSH)
+        sock = self._ctx.socket(zmq.DEALER)
         sock.setsockopt(zmq.LINGER, 0)
-        sock.connect(self.address)
+        sock.connect(self.query_address)
+        poller = zmq.Poller()
+        poller.register(sock, zmq.POLLIN)
         while not self._stop.wait(HEARTBEAT_S):
-            sock.send(
-                pickle.dumps(("beat", self.stream, self.instance, self.sent_seq))
-            )
+            tag = secrets.token_bytes(8)
+            sock.send_multipart([pickle.dumps((tag, self._beat_message()))])
+            if not dict(poller.poll(int(1000 * HEARTBEAT_S))):
+                # No answer (maintainer down): ask again next beat.
+                continue
+            while True:
+                try:
+                    rtag, raw = sock.recv_multipart(zmq.NOBLOCK)
+                except zmq.Again:
+                    break
+                if rtag == tag and pickle.loads(raw) == "resync":
+                    self._resync.set()
         sock.close()
 
     def close(self) -> None:
         self._stop.set()
-        self._sock.close()
+        if self._transport is None:
+            self._sock.close()
+
+
+def _next_port(address: str) -> str:
+    host, port = address.rsplit(":", 1)
+    return f"{host}:{int(port) + 1}"
+
+
+def resolver_dump(resolver: SessionResolver) -> Callable[[], tuple[list, list]]:
+    """Every state the engine's resolver can offer (not ghosts: they hold no
+    KV), with its tokens; and each client session's latest state."""
+
+    def dump() -> tuple[list, list]:
+        states = [
+            (
+                node_id,
+                node.end,
+                resolver._node_path(node),
+                node.commit_points,
+                node.namespace,
+            )
+            for node_id, node in resolver.nodes.items()
+            if node_id not in resolver.ghosts and node.end > 0
+        ]
+        sessions = [
+            (session.namespace, session.client_id, session.cursor)
+            for session in resolver.sessions.values()
+            if session.client_id is not None and session.cursor is not None
+        ]
+        return states, sessions
+
+    return dump
+
+
+def scheduler_load(scheduler: Any) -> Callable[[], dict]:
+    """Requests waiting and running, and the prompt tokens still to prefill
+    (read from another thread: a racy but harmless snapshot)."""
+
+    def load() -> dict:
+        waiting = list(scheduler.waiting)
+        running = list(scheduler.running)
+        pending = sum(max(0, r.num_prompt_tokens - r.num_computed_tokens) for r in waiting)
+        pending += sum(
+            max(0, r.num_prompt_tokens - r.num_computed_tokens) for r in running
+        )
+        return {
+            "waiting": len(waiting),
+            "running": len(running),
+            "pending_prefill": pending,
+            "time": time.time(),
+        }
+
+    return load
 
 
 # --------------------------------------------------------------- the tree
@@ -213,17 +358,36 @@ class _Stream:
     # Last seq the engine reports having sent (heartbeat): seq lag.
     sent_seq: int = 0
     synced: bool = True
+    awaiting_dump: bool = False
     last_seen: float = field(default_factory=time.monotonic)
     nodes: set = field(default_factory=set)
 
 
 @dataclass
 class _Load:
-    # Uncached prompt tokens of routed requests whose first output has not
-    # come back yet (prefill still queued or running).
+    # Router accounting: uncached prompt tokens of routed requests whose
+    # first output has not come back yet, and requests in flight.
     pending_prefill: int = 0
     inflight: int = 0
     routed: int = 0
+    # The engine's own report (heartbeat) and when it arrived (monotonic).
+    engine: dict | None = None
+    engine_at: float = 0.0
+    # Routed, first output not yet seen: request id -> (routed at, uncached).
+    unprefilled: dict = field(default_factory=dict)
+
+    def estimate(self, now: float) -> tuple[float, float]:
+        """(prefill tokens queued, requests in flight). The engine's report
+        plus what was routed after it; router accounting alone when the
+        report is stale (engine silent) -- so a lost router or a request the
+        router never saw cannot skew it for long."""
+        if self.engine is None or now - self.engine_at > 3 * HEARTBEAT_S:
+            return self.pending_prefill, self.inflight
+        newer = [u for t, u in self.unprefilled.values() if t > self.engine_at]
+        return (
+            self.engine["pending_prefill"] + sum(newer),
+            self.engine["waiting"] + self.engine["running"] + len(newer),
+        )
 
 
 class SnapshotMaintainer:
@@ -244,6 +408,9 @@ class SnapshotMaintainer:
         self.sessions: dict[tuple, NodeId] = {}
         self.cursor_of: dict[NodeId, set] = {}
         self.last_hint: str | None = None
+        self.num_refused = 0
+        self.num_dumps = 0
+        self.num_resync_requests = 0
         self.num_session_verified = 0
         self.num_session_mismatch = 0
         self.num_session_unknown = 0
@@ -255,18 +422,46 @@ class SnapshotMaintainer:
         kind, stream_id = message[0], message[1]
         stream = self.streams.get(stream_id)
         if kind == "hello":
+            instance = message[2]
             alignment, lookahead = message[3:5] if len(message) > 3 else (1, 0)
-            if stream is not None:
-                self.tree.drop(stream)
-            self.streams[stream_id] = _Stream(message[2], alignment, lookahead)
-            self.load.setdefault(message[2], _Load())
-            logger.info("Snapshot stream %x from %s", stream_id, message[2])
+            base_seq = message[5] if len(message) > 5 else 0
+            version = message[6] if len(message) > 6 else 1
+            if version != PROTOCOL_VERSION:
+                self.num_refused += 1
+                logger.error(
+                    "Snapshot stream %x of %s speaks protocol %s, not %s: refused",
+                    stream_id, instance, version, PROTOCOL_VERSION,
+                )
+                return
+            # A new stream replaces every older stream of the same store.
+            for old_id, old in list(self.streams.items()):
+                if old.instance == instance or old_id == stream_id:
+                    self.tree.drop(old)
+                    del self.streams[old_id]
+            dump_follows = bool(message[7]) if len(message) > 7 else False
+            self.streams[stream_id] = _Stream(
+                instance,
+                alignment,
+                lookahead,
+                seq=base_seq,
+                sent_seq=base_seq,
+                synced=not dump_follows,
+                awaiting_dump=dump_follows,
+            )
+            self.load.setdefault(instance, _Load())
+            logger.info("Snapshot stream %x from %s", stream_id, instance)
             return
         if stream is None:
             # A stream this maintainer never saw start (it restarted): unusable
             # until the engine resends its states.
             return
         stream.last_seen = time.monotonic()
+        if kind == "dump":
+            if stream.awaiting_dump:
+                stream.awaiting_dump = False
+                stream.synced = True
+                self._apply_dump(stream, message[2], message[3])
+            return
         if kind == "beat":
             if len(message) > 3:
                 stream.sent_seq = message[3]
@@ -303,6 +498,43 @@ class SnapshotMaintainer:
                                stream.instance)
                 self.tree.drop(stream)
                 del self.streams[stream_id]
+
+    def _apply_dump(self, stream: _Stream, states: list, sessions: list) -> None:
+        """A store's full state, sent when it (re)starts a stream."""
+        self.num_dumps += 1
+        for node_id, end, tokens, commit_points, namespace in states:
+            self.tree.insert(
+                stream,
+                NodePublished(0, node_id, end, tokens, commit_points, "", namespace),
+            )
+        for namespace, client_id, node_id in sessions:
+            if node_id in self.tree.nodes:
+                key = (namespace, client_id)
+                self.sessions[key] = node_id
+                self.cursor_of.setdefault(node_id, set()).add(key)
+
+    def beat(self, stream_id: int, instance: str, sent_seq: int, load) -> str:
+        """An engine's heartbeat (a query): 'resync' when this maintainer does
+        not follow its stream (never saw it start, or lost its events)."""
+        stream = self.streams.get(stream_id)
+        record = self.load.setdefault(instance, _Load())
+        if load is not None:
+            record.engine = load
+            record.engine_at = time.monotonic()
+        if stream is None:
+            # The instance now runs a stream this maintainer has not seen
+            # start (a restart, or its hello was lost): whatever it holds for
+            # the instance under older streams is gone with that engine.
+            for old_id, old in list(self.streams.items()):
+                if old.instance == instance:
+                    self.tree.drop(old)
+                    del self.streams[old_id]
+        if stream is None or not stream.synced:
+            self.num_resync_requests += 1
+            return "resync"
+        stream.last_seen = time.monotonic()
+        stream.sent_seq = sent_seq
+        return "ok"
 
     # ------------------------------------------------------------ sessions
     def _on_finished(self, stream: _Stream, event: RequestFinished) -> None:
@@ -371,21 +603,27 @@ class SnapshotMaintainer:
         instances: list[str],
         namespace: Hashable = DEFAULT_NAMESPACE,
         session_id: str | None = None,
+        policy: str = "aware",
     ) -> tuple[str, int, dict[str, tuple[int, int]]]:
-        """Pick the instance with the earliest expected prefill finish:
-        uncached tokens + queued prefill + decode_weight x in-flight."""
+        """Pick an instance.
+        aware: lowest uncached tokens + queued prefill + decode_weight x
+          in-flight (workload- and cache-aware);
+        cache: longest hit; load breaks ties (cache-aware only).
+        Equal costs go to the instance the session's hint names."""
         hits = self.lookup(tokens, limit, namespace, session_id)
         hint = self.last_hint
         num_tokens = len(tokens) // 4
 
-        def cost(instance: str) -> tuple[float, int]:
+        now = time.monotonic()
+
+        def cost(instance: str) -> tuple:
             load = self.load.setdefault(instance, _Load())
             uncached = num_tokens - hits.get(instance, (0, 0))[0]
-            return (
-                uncached + load.pending_prefill + self.decode_weight * load.inflight,
-                instance != hint,
-                load.routed,
-            )
+            queued, inflight = load.estimate(now)
+            busy = queued + self.decode_weight * inflight
+            if policy == "cache":
+                return (uncached, instance != hint, busy, load.routed)
+            return (uncached + busy, instance != hint, load.routed)
 
         chosen = min(instances, key=cost)
         hit = hits.get(chosen, (0, 0))[0]
@@ -393,6 +631,7 @@ class SnapshotMaintainer:
         load.pending_prefill += num_tokens - hit
         load.inflight += 1
         load.routed += 1
+        load.unprefilled[request_id] = (now, num_tokens - hit)
         self.inflight_requests[request_id] = (chosen, num_tokens - hit, True)
         self.route_tokens += num_tokens
         self.route_hit_tokens += hit
@@ -404,6 +643,7 @@ class SnapshotMaintainer:
             return
         instance, uncached, _ = entry
         self.load[instance].pending_prefill -= uncached
+        self.load[instance].unprefilled.pop(request_id, None)
         self.inflight_requests[request_id] = (instance, uncached, False)
 
     def finished(self, request_id: str) -> None:
@@ -426,10 +666,21 @@ class SnapshotMaintainer:
             },
             "tree_nodes": len(self.tree.nodes),
             "sessions": len(self.sessions),
+            "dumps": self.num_dumps,
+            "resync_requests": self.num_resync_requests,
+            "refused_streams": self.num_refused,
             "session_verified": self.num_session_verified,
             "session_mismatch": self.num_session_mismatch,
             "session_unknown": self.num_session_unknown,
-            "load": {k: vars(v) for k, v in self.load.items()},
+            "load": {
+                k: {
+                    "pending_prefill": v.pending_prefill,
+                    "inflight": v.inflight,
+                    "routed": v.routed,
+                    "engine": v.engine,
+                }
+                for k, v in self.load.items()
+            },
             "events": self.num_events,
             "gaps": self.num_gaps,
             "lookups": self.num_lookups,
@@ -495,6 +746,8 @@ def serve(event_address: str, query_address: str, decode_weight: float) -> None:
                 elif op == "done":
                     maintainer.finished(query[1])
                     continue
+                elif op == "beat":
+                    reply = maintainer.beat(*query[1:])
                 elif op == "stats":
                     reply = maintainer.stats()
                 else:

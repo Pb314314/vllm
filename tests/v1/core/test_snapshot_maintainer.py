@@ -8,16 +8,20 @@ import random
 
 import pytest
 
-from vllm.v1.session.maintainer import SnapshotMaintainer, pack
+from vllm.v1.session.maintainer import PROTOCOL_VERSION, SnapshotMaintainer, pack
 from vllm.v1.session.protocol import NodeId, NodePublished, StoreReset
 
 from .test_session_kv_cache import Harness
 
 
+def _hello(stream, instance, alignment=1, lookahead=0, base_seq=0):
+    return ("hello", stream, instance, alignment, lookahead, base_seq, PROTOCOL_VERSION)
+
+
 def _attach(h: Harness, maintainer: SnapshotMaintainer, instance: str) -> None:
     stream = random.getrandbits(63)
     maintainer.on_message(
-        ("hello", stream, instance, h.store.resume_alignment, h.store.draft_lookahead)
+        _hello(stream, instance, h.store.resume_alignment, h.store.draft_lookahead)
     )
 
     def forward(event):
@@ -66,7 +70,7 @@ def test_lookup_matches_what_each_store_reuses(hybrid, num_blocks):
 
 def test_lost_event_marks_stream_unsynced():
     maintainer = SnapshotMaintainer()
-    maintainer.on_message(("hello", 1, "a"))
+    maintainer.on_message(_hello(1, "a"))
     event = NodePublished(2, NodeId(1, 0), 4, pack([1, 2, 3, 4]), None, "r")
     maintainer.on_message(("event", 1, event))
     assert not maintainer.streams[1].synced
@@ -75,8 +79,8 @@ def test_lost_event_marks_stream_unsynced():
 
 def test_route_prefers_hits_until_loaded():
     maintainer = SnapshotMaintainer(decode_weight=100)
-    maintainer.on_message(("hello", 1, "a"))
-    maintainer.on_message(("hello", 2, "b"))
+    maintainer.on_message(_hello(1, "a"))
+    maintainer.on_message(_hello(2, "b"))
     tokens = list(range(1000))
     published = NodePublished(1, NodeId(1, 0), 900, pack(tokens[:900]), None, "r")
     maintainer.on_message(("event", 1, published))
@@ -103,7 +107,7 @@ def test_shared_prefix_stored_once_and_reset_drops_one_store():
     maintainer = SnapshotMaintainer()
     system = list(range(500))
     for stream, name in ((1, "a"), (2, "b")):
-        maintainer.on_message(("hello", stream, name))
+        maintainer.on_message(_hello(stream, name))
         tokens = system + [stream] * 100
         event = NodePublished(1, NodeId(stream, 0), 600, pack(tokens), None, "r")
         maintainer.on_message(("event", stream, event))
@@ -120,7 +124,7 @@ def test_shared_prefix_stored_once_and_reset_drops_one_store():
 
 def test_timeout_drops_the_store():
     maintainer = SnapshotMaintainer()
-    maintainer.on_message(("hello", 1, "a"))
+    maintainer.on_message(_hello(1, "a"))
     event = NodePublished(1, NodeId(1, 0), 4, pack([1, 2, 3, 4]), None, "r")
     maintainer.on_message(("event", 1, event))
     maintainer.streams[1].last_seen -= 3600

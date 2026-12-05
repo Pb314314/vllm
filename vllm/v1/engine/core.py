@@ -223,13 +223,20 @@ class EngineCore:
             self.session_resolver = SessionResolver()
             store.connect(self.session_resolver.apply, self.session_resolver.resolve)
             if address := os.environ.get("VLLM_SNAPSHOT_MAINTAINER"):
-                from vllm.v1.session.maintainer import EventPublisher
+                from vllm.v1.session.maintainer import (
+                    EventPublisher,
+                    resolver_dump,
+                    scheduler_load,
+                )
 
                 publisher = EventPublisher(
                     address,
                     os.environ.get("VLLM_SNAPSHOT_INSTANCE", ""),
                     store.resume_alignment,
                     store.draft_lookahead,
+                    dump=resolver_dump(self.session_resolver),
+                    load=scheduler_load(self.scheduler),
+                    query_address=os.environ.get("VLLM_SNAPSHOT_MAINTAINER_QUERIES"),
                 )
                 store.connect(publisher, self.session_resolver.resolve)
         self._initialize_effective_attention_block_size()
