@@ -100,7 +100,7 @@ def test_route_prefers_hits_until_loaded():
     published = NodePublished(1, NodeId(1, 0), 900, pack(tokens[:900]), None, "r")
     maintainer.on_message(("event", 1, published))
     assert maintainer.lookup(pack(tokens), 999) == {"a": (900, 900)}
-    instance, hit, _ = maintainer.route("q0", pack(tokens), 999, ["a", "b"])
+    instance, hit, _, _ = maintainer.route("q0", pack(tokens), 999, ["a", "b"])
     assert (instance, hit) == ("a", 900)
     # A cold request goes to the idle instance.
     assert maintainer.route("q1", pack([7] * 50), 49, ["a", "b"])[0] == "b"
@@ -206,7 +206,7 @@ def test_session_hint_verified_and_breaks_ties():
     previous, _ = _turn(engines["b"], system + [2] * 100, session_id="s")
     # The next turn carries the reply.
     tokens = list(previous.all_token_ids) + [3] * 50
-    instance, hit, hits = maintainer.route(
+    instance, hit, hits, _ = maintainer.route(
         "q", pack(tokens), len(tokens) - 1, ["a", "b"], (None, None), "s"
     )
     assert instance == "b" and hit == hits["b"][0] > hits.get("a", (0, 0))[0]

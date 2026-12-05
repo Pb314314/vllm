@@ -317,7 +317,8 @@ def check_invariants(h: Harness) -> None:
     assert store.block_pool.get_num_free_blocks() == num_free
     # Same process, no lag: the resolver mirrors the store exactly, plus the
     # ghosts of evicted session states.
-    assert h.resolver.seq == store.seq
+    if h.resolver is not None:
+        assert h.resolver.seq == store.seq
     if h.host is not None:
         # Host blocks are referenced by copies, copies in flight and the GPU
         # blocks nodes hold; the rest are free.
@@ -343,13 +344,21 @@ def check_invariants(h: Harness) -> None:
             assert host.keyed_used <= host.capacity_blocks
     offloaded = h.host.offloaded if h.host is not None else set()
     assert not offloaded & store.nodes.keys()
-    assert (
-        h.resolver.nodes.keys() - h.resolver.ghosts.keys()
-        == store.nodes.keys() | offloaded
-    )
-    assert not h.resolver.ghosts.keys() & store.nodes.keys()
-    for node_id, node in store.nodes.items():
-        assert h.resolver.nodes[node_id].end == node.end
+    if h.resolver is None:
+        # No resolver (external maintainer): the engine's index records
+        # exactly the store's states.
+        index = h.index
+        assert index.entries.keys() == store.nodes.keys() | offloaded
+        for node_id, node in store.nodes.items():
+            assert index.entries[node_id].length == node.end
+    else:
+        assert (
+            h.resolver.nodes.keys() - h.resolver.ghosts.keys()
+            == store.nodes.keys() | offloaded
+        )
+        assert not h.resolver.ghosts.keys() & store.nodes.keys()
+        for node_id, node in store.nodes.items():
+            assert h.resolver.nodes[node_id].end == node.end
     if not store.block_pool.enable_kv_cache_events:
         # Block hashes are computed only to report KV cache events.
         for request in h.sched.requests.values():

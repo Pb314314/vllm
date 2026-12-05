@@ -446,6 +446,65 @@ class GlobalTree(SessionResolver):
         return hits, matched
 
 
+    def binding_for(
+        self, tokens: bytes, limit: int, namespace: Hashable, stream: "_Stream"
+    ) -> dict:
+        """What one store needs to continue this request without a resolver
+        of its own (VLLM_SESSION_EXTERNAL): its candidates, longest first, as
+        its resolver would rank them; how far the request agrees with its
+        states; the states the match stops at or inside of; and its states on
+        the request's path by end position (to save a state once)."""
+        path, matched = self._match(namespace, tokens, limit)
+        offered: dict[NodeId, int] = {}
+        states: list[list[int]] = []
+        match_length = 0
+
+        def offer(node_id: NodeId, length: int) -> None:
+            if node_id not in offered:
+                offered[node_id] = length
+
+        for vertex in reversed(path):
+            reach = min(vertex.depth, matched)
+            if self.resume_anywhere:
+                for node_id in reversed(vertex.owners):
+                    node = self.nodes[node_id]
+                    if (
+                        self.owner.get(node_id) is stream
+                        and node.commit_points is None
+                        and node.end >= reach
+                    ):
+                        offer(node_id, reach)
+            for node_id in reversed(vertex.ends):
+                if self.owner.get(node_id) is not stream:
+                    continue
+                node = self.nodes[node_id]
+                length = self._resume_length(node, reach)
+                if length:
+                    offer(node_id, length)
+                if node.end <= matched:
+                    states.append([node_id.origin, node_id.local, node.end])
+            if not match_length and any(
+                self.owner.get(n) is stream for n in vertex.owners
+            ):
+                match_length = reach
+        ranked = sorted(offered.items(), key=lambda kv: (-kv[1], -kv[0].local))
+        overshoot = (
+            [
+                [n.origin, n.local, self.nodes[n].end - matched]
+                for n in path[-1].ends
+                if self.owner.get(n) is stream and self.nodes[n].end >= matched
+            ]
+            if path
+            else []
+        )
+        return {
+            "c": [[n.origin, n.local, length] for n, length in ranked[:MAX_CANDIDATES]],
+            "m": match_length,
+            "o": overshoot,
+            "s": states,
+        }
+
+
 @dataclass(eq=False)
 class _Stream:
     instance: str
@@ -811,7 +870,19 @@ class SnapshotMaintainer:
         self.inflight_started[request_id] = now
         self.route_tokens += num_tokens
         self.route_hit_tokens += hit
-        return chosen, hit, hits
+        return chosen, hit, hits, self.binding_for(chosen, tokens, limit, namespace)
+
+    def binding_for(
+        self, instance: str, tokens: bytes, limit: int, namespace: Hashable
+    ) -> dict | None:
+        """The binding payload for `instance`'s engine (see GlobalTree), or
+        None when its stream is unknown or out of sync."""
+        for stream_id, stream in self.streams.items():
+            if stream.instance == instance and stream.synced:
+                payload = self.tree.binding_for(tokens, limit, namespace, stream)
+                payload["stream"] = stream_id
+                return payload
+        return None
 
     def first_output(self, request_id: str) -> None:
         entry = self.inflight_requests.get(request_id)
@@ -921,7 +992,7 @@ def serve(event_address: str, query_address: str, decode_weight: float) -> None:
     Queries (DEALER -> ROUTER, one frame: pickled (tag, query); replies are
     [tag, pickled answer], none when tag is None):
       ("lookup", tokens, limit)                    -> {instance: (hit, matched)}
-      ("route", request_id, tokens, limit, [urls]) -> (instance, hit, lookup)
+      ("route", request_id, tokens, limit, [urls]) -> (instance, hit, lookup, binding)
       ("first", request_id) / ("done", request_id) -> no reply
       ("stats",)                                   -> dict
     """
