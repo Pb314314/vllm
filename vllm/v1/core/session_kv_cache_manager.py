@@ -377,6 +377,13 @@ class SessionKVCacheManager(KVCacheManager):
             os.environ.get("VLLM_SESSION_APC_POINTS", "0") == "1"
         )
         self._apc_block = self.checkpoint_block or self.commit_alignment
+        # Experiment knob: VLLM_SESSION_EXACT_GATE=x saves prompt-end states at
+        # the block boundary below (as prefix caching does) instead of exactly
+        # while above a share x of the last 128 session turns came back to an
+        # evicted state, and exactly again once that share is below x / 4.
+        self._exact_gate = float(os.environ.get("VLLM_SESSION_EXACT_GATE", "0"))
+        self._recent_lost: deque[bool] = deque(maxlen=128)
+        self._exact_off = False
         self._keep_prefix_states = (
             os.environ.get("VLLM_SESSION_KEEP_PREFIX_STATES", "0") == "1"
         )
@@ -717,7 +724,7 @@ class SessionKVCacheManager(KVCacheManager):
         # costs every request a step. Copies sent together (parallel samples)
         # resume where they diverge, one token short, from the checkpoint the
         # second one saves there.
-        if self._apc_points:
+        if self._apc_points or self._exact_gated():
             end = request.num_prompt_tokens - 1
             end -= end % self._apc_block
             return max(end - end % self.commit_alignment, 0)
@@ -731,6 +738,18 @@ class SessionKVCacheManager(KVCacheManager):
             return max(end - end % self.commit_alignment, 0)
         end = request.num_prompt_tokens - self._prompt_tail(request)
         return max(end - end % self.commit_alignment, 0)
+
+    def _exact_gated(self) -> bool:
+        if not self._exact_gate or len(self._recent_lost) < 32:
+            return self._exact_off
+        rate = sum(self._recent_lost) / len(self._recent_lost)
+        off = rate > (self._exact_gate / 4 if self._exact_off else self._exact_gate)
+        if off != self._exact_off:
+            self._count("exact_off" if off else "exact_on")
+            self._exact_off = off
+        if off:
+            self._count("exact_gated_saves")
+        return off
 
     def _prompt_tail(self, request: Request) -> int:
         """How many trailing tokens of this prompt later turns drop: the tail
@@ -836,6 +855,7 @@ class SessionKVCacheManager(KVCacheManager):
             and request.num_preemptions == 0
         ):
             self._resume_outcomes[lost] += 1
+            self._recent_lost.append(lost)
             if self._resume_outcomes.total() > 1024:
                 for key in self._resume_outcomes:
                     self._resume_outcomes[key] //= 2
