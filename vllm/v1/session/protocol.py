@@ -63,6 +63,12 @@ class NodePublished:
     # (attention-only models).
     commit_points: tuple[int, ...] | None
     request_id: str
+    # Who may reuse it: (cache salt, LoRA name); a state is matched only by
+    # requests of the same namespace.
+    namespace: tuple | None = None
+    # The client's session id of the publishing request, if any (a hint for
+    # an external index, never trusted for content).
+    session_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -98,6 +104,7 @@ class RequestFinished:
     # The node ending at the request's final committed position, or None if
     # the request committed nothing (aborted, failed, or preempted for good).
     node_id: NodeId | None
+    session_id: str | None = None
 
 
 @dataclass(frozen=True)

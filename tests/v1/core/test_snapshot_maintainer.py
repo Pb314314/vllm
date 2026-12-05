@@ -127,3 +127,83 @@ def test_timeout_drops_the_store():
     maintainer.expire()
     assert maintainer.lookup(pack([1, 2, 3, 4, 5]), 4) == {}
     assert maintainer.stats()["tree_nodes"] == 0
+
+
+def _two_engines(hybrid=True):
+    maintainer = SnapshotMaintainer()
+    engines = {name: Harness(hybrid=hybrid) for name in ("a", "b")}
+    for name, h in engines.items():
+        _attach(h, maintainer, name)
+    return maintainer, engines
+
+
+def _turn(h, tokens, session_id=None, cache_salt=None):
+    request = h.add(tokens, max_tokens=2, session_id=session_id, cache_salt=cache_salt)
+    h.step()
+    cached = h.cached[request.request_id]
+    h.run(request)
+    return request, cached
+
+
+def test_namespaces_never_share_states():
+    maintainer, engines = _two_engines()
+    tokens = list(range(1000, 1600))
+    _turn(engines["a"], tokens, cache_salt="tenant-a")
+    probe = pack(tokens + [1])
+    # Same tokens, another tenant (or none): nothing anywhere.
+    assert maintainer.lookup(probe, 600, ("tenant-b", None)) == {}
+    assert maintainer.lookup(probe, 600) == {}
+    assert maintainer.lookup(probe, 600, ("tenant-a", None))["a"][0] > 0
+    # And the engine agrees: tenant b recomputes.
+    _, cached = _turn(engines["a"], tokens + [1], cache_salt="tenant-b")
+    assert cached == 0
+
+
+def test_someone_elses_session_id_grants_nothing():
+    maintainer, engines = _two_engines()
+    victim = list(range(1000, 1600))
+    _turn(engines["a"], victim, session_id="victim")
+    stats = maintainer.stats()
+    assert stats["sessions"] == 1
+    # An attacker names the victim's session with other tokens.
+    attacker = list(range(5000, 5600))
+    hits = maintainer.route("q", pack(attacker), 599, ["a", "b"], (None, None), "victim")
+    assert hits[1] == 0 and hits[2] == {}
+    assert maintainer.stats()["session_mismatch"] == 1
+    maintainer.finished("q")
+    # The engine reuses nothing either.
+    _, cached = _turn(engines["a"], attacker, session_id="victim")
+    assert cached == 0
+    # The real session still continues (by its tokens).
+    request, cached = _turn(engines["a"], victim + [7] * 50, session_id="victim")
+    assert cached > 0
+
+
+def test_session_hint_verified_and_breaks_ties():
+    maintainer, engines = _two_engines()
+    system = list(range(1000, 1500))
+    # The same system prompt on both instances; the session lives on b.
+    _turn(engines["a"], system + [1] * 100)
+    previous, _ = _turn(engines["b"], system + [2] * 100, session_id="s")
+    # The next turn carries the reply.
+    tokens = list(previous.all_token_ids) + [3] * 50
+    instance, hit, hits = maintainer.route(
+        "q", pack(tokens), len(tokens) - 1, ["a", "b"], (None, None), "s"
+    )
+    assert instance == "b" and hit == hits["b"][0] > hits.get("a", (0, 0))[0]
+    assert maintainer.stats()["session_verified"] == 1
+
+
+def test_new_sessions_reuse_the_system_prompt_state():
+    """A new session (no session id, or an unknown one) is matched from the
+    root, so it starts from the shared system prompt's state."""
+    maintainer, engines = _two_engines()
+    h = engines["a"]
+    system = list(range(1000, 1700))
+    _turn(h, system + [1] * 100, session_id="s1")
+    _turn(h, system + [2] * 100, session_id="s2")
+    tokens = system + [3] * 100
+    predicted = maintainer.lookup(pack(tokens), len(tokens) - 1, (None, None), "s3")
+    _, cached = _turn(h, tokens, session_id="s3")
+    assert cached == predicted["a"][0] > 0
+    assert cached >= len(system) - len(system) % h.store.resume_alignment - 64

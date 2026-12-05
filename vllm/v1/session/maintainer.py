@@ -39,6 +39,7 @@ from vllm.v1.session.protocol import (
     NodeId,
     NodePublished,
     NodeTruncated,
+    RequestFinished,
     StoreEvent,
     StoreReset,
 )
@@ -114,24 +115,29 @@ class GlobalTree(SessionResolver):
     path runs through it, whichever store holds it. The tree assigns no
     sessions; it only answers, per store, how far a token sequence resumes."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_remove=None) -> None:
         super().__init__()
         self.owner: dict[NodeId, "_Stream"] = {}
+        self.on_remove = on_remove
 
     def insert(self, stream: "_Stream", event: NodePublished) -> None:
-        self.nodes[event.node_id] = _Node(
-            event.end, event.commit_points, DEFAULT_NAMESPACE
-        )
+        namespace = event.namespace if event.namespace is not None else DEFAULT_NAMESPACE
+        self.nodes[event.node_id] = _Node(event.end, event.commit_points, namespace)
         self.owner[event.node_id] = stream
         stream.nodes.add(event.node_id)
         if event.commit_points is None:
             self.resume_anywhere = True
         self._add_path(event.node_id, event.tokens)
 
+    def path_of(self, node_id: NodeId) -> bytes:
+        return self._node_path(self.nodes[node_id])
+
     def remove(self, node_id: NodeId) -> None:
         stream = self.owner.pop(node_id, None)
         if stream is not None:
             stream.nodes.discard(node_id)
+        if self.on_remove is not None:
+            self.on_remove(node_id)
         self._truncate(node_id, 0, None)
 
     def apply_event(self, stream: "_Stream", event: StoreEvent) -> None:
@@ -153,11 +159,15 @@ class GlobalTree(SessionResolver):
         for node_id in list(stream.nodes):
             self.remove(node_id)
 
-    def peek(self, tokens: bytes, limit: int) -> tuple[dict["_Stream", int], int]:
+    def peek(
+        self, tokens: bytes, limit: int, namespace: Hashable = DEFAULT_NAMESPACE
+    ) -> tuple[dict["_Stream", int], int]:
         """Per store: the length its store would resume (its candidates in
         the order its own resolver ranks them, each rounded the way that store
         rounds); and the matched length over all stores."""
-        path, matched = self._match(DEFAULT_NAMESPACE, tokens, limit)
+        # A namespace has its own root: states of another namespace are never
+        # on the path, whatever the tokens.
+        path, matched = self._match(namespace, tokens, limit)
         found: dict[_Stream, dict[NodeId, int]] = {}
 
         def offer(node_id: NodeId, length: int) -> None:
@@ -221,7 +231,7 @@ class SnapshotMaintainer:
 
     def __init__(self, decode_weight: float = 2048.0) -> None:
         self.streams: dict[int, _Stream] = {}
-        self.tree = GlobalTree()
+        self.tree = GlobalTree(on_remove=self._forget_node)
         self.load: dict[str, _Load] = {}
         # Cost of one in-flight request, in prefill tokens: keeps decode load
         # and KV memory from piling onto the instance with the best hits.
@@ -231,6 +241,12 @@ class SnapshotMaintainer:
         self.num_gaps = 0
         self.num_lookups = 0
         self.lookup_seconds = 0.0
+        self.sessions: dict[tuple, NodeId] = {}
+        self.cursor_of: dict[NodeId, set] = {}
+        self.last_hint: str | None = None
+        self.num_session_verified = 0
+        self.num_session_mismatch = 0
+        self.num_session_unknown = 0
         self.route_hit_tokens = 0
         self.route_tokens = 0
 
@@ -274,7 +290,10 @@ class SnapshotMaintainer:
             )
             return
         stream.seq = event.seq
-        self.tree.apply_event(stream, event)
+        if isinstance(event, RequestFinished):
+            self._on_finished(stream, event)
+        else:
+            self.tree.apply_event(stream, event)
 
     def expire(self) -> None:
         now = time.monotonic()
@@ -285,25 +304,78 @@ class SnapshotMaintainer:
                 self.tree.drop(stream)
                 del self.streams[stream_id]
 
+    # ------------------------------------------------------------ sessions
+    def _on_finished(self, stream: _Stream, event: RequestFinished) -> None:
+        """Remember a client session's latest state, as a hint only."""
+        node_id = event.node_id
+        if event.session_id is None or node_id is None or node_id not in self.tree.nodes:
+            return
+        key = (self.tree.nodes[node_id].namespace, event.session_id)
+        previous = self.sessions.get(key)
+        if previous is not None and previous != node_id:
+            self.cursor_of[previous].discard(key)
+        self.sessions[key] = node_id
+        self.cursor_of.setdefault(node_id, set()).add(key)
+
+    def _forget_node(self, node_id: NodeId) -> None:
+        for key in self.cursor_of.pop(node_id, ()):
+            if self.sessions.get(key) == node_id:
+                del self.sessions[key]
+
+    def _session_hint(
+        self, tokens: bytes, namespace: Hashable, session_id: str | None
+    ) -> str | None:
+        """The instance holding the session's latest state, if the request's
+        tokens really extend that state's content; else None. A session id
+        never grants content: a wrong, stale or someone else's id only loses
+        the hint (and is counted)."""
+        if session_id is None:
+            return None
+        node_id = self.sessions.get((namespace, session_id))
+        if node_id is None:
+            self.num_session_unknown += 1
+            return None
+        path = self.tree.path_of(node_id)
+        if not tokens.startswith(path):
+            self.num_session_mismatch += 1
+            return None
+        self.num_session_verified += 1
+        return self.tree.owner[node_id].instance
+
     # -------------------------------------------------------------- queries
-    def lookup(self, tokens: bytes, limit: int) -> dict[str, tuple[int, int]]:
-        """instance -> (resumable length, matched length over all instances)."""
+    def lookup(
+        self,
+        tokens: bytes,
+        limit: int,
+        namespace: Hashable = DEFAULT_NAMESPACE,
+        session_id: str | None = None,
+    ) -> dict[str, tuple[int, int]]:
+        """instance -> (resumable length, matched length over all instances),
+        by token match within the namespace. The session id cannot change it."""
         start = time.perf_counter()
-        per_stream, matched = self.tree.peek(tokens, limit)
+        per_stream, matched = self.tree.peek(tokens, limit, namespace)
         hits: dict[str, tuple[int, int]] = {}
         for stream, length in per_stream.items():
             if stream.synced and length > hits.get(stream.instance, (0, 0))[0]:
                 hits[stream.instance] = (length, matched)
+        self.last_hint = self._session_hint(tokens, namespace, session_id)
         self.num_lookups += 1
         self.lookup_seconds += time.perf_counter() - start
         return hits
 
     def route(
-        self, request_id: str, tokens: bytes, limit: int, instances: list[str]
+        self,
+        request_id: str,
+        tokens: bytes,
+        limit: int,
+        instances: list[str],
+        namespace: Hashable = DEFAULT_NAMESPACE,
+        session_id: str | None = None,
     ) -> tuple[str, int, dict[str, tuple[int, int]]]:
         """Pick the instance with the earliest expected prefill finish:
         uncached tokens + queued prefill + decode_weight x in-flight."""
-        hits = self.lookup(tokens, limit)
+        hits = self.lookup(tokens, limit, namespace, session_id)
+        hint = self.last_hint
         num_tokens = len(tokens) // 4
 
         def cost(instance: str) -> tuple[float, int]:
@@ -311,6 +383,7 @@ class SnapshotMaintainer:
             uncached = num_tokens - hits.get(instance, (0, 0))[0]
             return (
                 uncached + load.pending_prefill + self.decode_weight * load.inflight,
+                instance != hint,
                 load.routed,
             )
 
@@ -352,6 +425,10 @@ class SnapshotMaintainer:
                 for k, s in self.streams.items()
             },
             "tree_nodes": len(self.tree.nodes),
+            "sessions": len(self.sessions),
+            "session_verified": self.num_session_verified,
+            "session_mismatch": self.num_session_mismatch,
+            "session_unknown": self.num_session_unknown,
             "load": {k: vars(v) for k, v in self.load.items()},
             "events": self.num_events,
             "gaps": self.num_gaps,

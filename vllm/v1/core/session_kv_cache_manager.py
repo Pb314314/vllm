@@ -170,6 +170,12 @@ class _Node:
         return _resume_length(self.end, self.commit_points, length, alignment)
 
 
+def _namespace(request: Request) -> tuple:
+    """Same as SessionResolver.namespace: who may reuse a state."""
+    lora = request.lora_request.lora_name if request.lora_request else None
+    return (request.cache_salt, lora)
+
+
 def _resume_length(
     end: int, commit_points: tuple[int, ...] | None, length: int, alignment: int
 ) -> int:
@@ -1033,7 +1039,14 @@ class SessionKVCacheManager(KVCacheManager):
         tokens = pack_request_tokens(request, 0, end)
         self._emit(
             lambda seq: NodePublished(
-                seq, node.node_id, end, tokens, commit_points, request.request_id
+                seq,
+                node.node_id,
+                end,
+                tokens,
+                commit_points,
+                request.request_id,
+                _namespace(request),
+                request.session_id,
             )
         )
         return node
@@ -1350,7 +1363,11 @@ class SessionKVCacheManager(KVCacheManager):
                     # reply; the prompt-end state holds little and is the only
                     # one a turn that drops the reply can resume from.
                     self._touch(prompt_end)
-            self._emit(lambda seq: RequestFinished(seq, request_id, node_id))
+            self._emit(
+                lambda seq: RequestFinished(
+                    seq, request_id, node_id, request.session_id
+                )
+            )
             # The state the request attached to: a prompt-end or divergence
             # copy saved meanwhile replaces it in `_resumed`.
             resumed, length = self._attach_point.get(request_id, (None, 0))
