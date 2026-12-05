@@ -217,6 +217,8 @@ class EngineCore:
         )
         self.session_resolver: SessionResolver | None = None
         self.snapshot_publisher = None
+        if os.environ.get("VLLM_SESSION_TIMING") == "1":
+            _time_scheduler(self.scheduler)
         if vllm_config.cache_config.session_cache:
             # Colocated with the store for now; they only share plain messages.
             store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
@@ -3285,3 +3287,49 @@ class EngineCoreActor(EngineCoreActorMixin, EngineCoreProc):
             collect_stats,
             engine_index=dp_rank,
         )
+
+
+def _time_scheduler(scheduler) -> None:
+    """Debug knob VLLM_SESSION_TIMING=1: add the engine thread's time in
+    schedule() and update_from_output(), and the time between schedule()
+    calls, to the session store's per-step log (milliseconds per step)."""
+    import time as _time
+
+    profile = getattr(scheduler.kv_cache_manager, "_step_profile", None)
+    if profile is None:
+        return
+    last = [None]
+
+    def wrap(name, key):
+        inner = getattr(scheduler, name)
+
+        def timed(*args, **kwargs):
+            t = _time.perf_counter()
+            if key == "sched_ms":
+                if last[0] is not None:
+                    profile["cycle_ms"] += 1e3 * (t - last[0])
+                last[0] = t
+            try:
+                return inner(*args, **kwargs)
+            finally:
+                profile[key] += 1e3 * (_time.perf_counter() - t)
+
+        setattr(scheduler, name, timed)
+
+    wrap("schedule", "sched_ms")
+    wrap("update_from_output", "update_ms")
+    store = scheduler.kv_cache_manager
+    for name in ("get_computed_blocks", "allocate_slots", "free", "_ensure_free_blocks", "_evict"):
+        if not hasattr(store, name):
+            continue
+        inner_store = getattr(store, name)
+
+        def timed_store(*args, _inner=inner_store, _key=f"{name.strip('_')}_ms", **kwargs):
+            t = _time.perf_counter()
+            try:
+                return _inner(*args, **kwargs)
+            finally:
+                profile[_key] += 1e3 * (_time.perf_counter() - t)
+
+        setattr(store, name, timed_store)
+
