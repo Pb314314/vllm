@@ -17,7 +17,7 @@ from vllm.v1.session.maintainer import (
 )
 from vllm.v1.session.protocol import NodeId, NodePublished, StoreReset
 
-from .test_session_kv_cache import Harness
+from .test_session_kv_cache import Harness, history
 
 
 def _hello(stream, instance, alignment=1, lookahead=0, base_seq=0):
@@ -317,3 +317,17 @@ def test_a_delta_against_an_unknown_state_drops_the_stream():
     maintainer.on_message(("event", 1, event))
     assert maintainer.num_gaps == 1
     assert maintainer.beat(1, "a", 1, None) == "resync"
+
+
+def test_engine_load_counts_only_uncached_prefill():
+    from vllm.v1.session.maintainer import scheduler_load
+
+    h = Harness()
+    first = h.add(list(range(100, 900)), max_tokens=2)
+    h.run(first)
+    # Queued, not yet scheduled: it will resume from the first turn's state.
+    second = h.add(history(first) + list(range(1, 50)), max_tokens=2)
+    load = scheduler_load(h.sched)()
+    assert load["waiting"] == 1
+    assert load["pending_prefill"] < 100
+    h.run(second)

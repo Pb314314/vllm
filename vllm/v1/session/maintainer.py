@@ -313,7 +313,19 @@ def scheduler_load(scheduler: Any) -> Callable[[], dict]:
     def load() -> dict:
         waiting = list(scheduler.waiting)
         running = list(scheduler.running)
-        pending = sum(max(0, r.num_prompt_tokens - r.num_computed_tokens) for r in waiting)
+
+        def expected_hit(request: Any) -> int:
+            # A queued request has computed nothing yet, but will resume from
+            # its binding's best state: only the rest is prefill work.
+            binding = getattr(request, "session_binding", None)
+            if binding is None or not binding.candidates:
+                return 0
+            return binding.candidates[0].length
+
+        pending = sum(
+            max(0, r.num_prompt_tokens - max(r.num_computed_tokens, expected_hit(r)))
+            for r in waiting
+        )
         pending += sum(
             max(0, r.num_prompt_tokens - r.num_computed_tokens) for r in running
         )
