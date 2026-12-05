@@ -11,6 +11,7 @@ import pickle
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -82,7 +83,7 @@ def test_maintainer_killed_and_restarted():
     ctx = zmq.Context.instance()
     client = ctx.socket(zmq.DEALER)
     client.connect(f"tcp://127.0.0.1:{port + 1}")
-    engines = {}
+    engines, publishers, woken = {}, {}, {}
     for name in ("a", "b"):
         h = Harness(hybrid=True)
         publisher = EventPublisher(
@@ -91,6 +92,11 @@ def test_maintainer_killed_and_restarted():
         )
         h.store.connect(publisher, h.resolver.resolve)
         engines[name] = h
+        publishers[name] = publisher
+        # Like the engine loop: the heartbeat thread wakes it, and it sends
+        # the dump between steps.
+        woken[name] = threading.Event()
+        publisher.wake = woken[name].set
     system = list(range(1000, 1400))
     history = {}
 
@@ -123,7 +129,8 @@ def test_maintainer_killed_and_restarted():
         time.sleep(2)
         agree()
         stats = _ask(client, "stats")
-        assert stats["dumps"] == 0 and stats["gaps"] == 0
+        # Startup: a beat overtaking the hello must not cost a resync.
+        assert stats["dumps"] == 0 and stats["gaps"] == 0, stats
         nodes_before = stats["tree_nodes"]
         assert nodes_before > 0
 
@@ -134,17 +141,25 @@ def test_maintainer_killed_and_restarted():
         maintainer.start()
         # Traffic goes on; heartbeats get 'resync' and the next event of each
         # engine sends a dump.
+        # Engine a keeps serving; engine b is idle (no store events) and must
+        # resync through its wake-up alone.
         deadline = time.monotonic() + 90
+        k = 0
         while time.monotonic() < deadline:
-            for name in ("a", "b"):
-                turn(name, (name, 0))
+            k += 1
+            turn("a", ("a", "probe", k))
+            for name, event in woken.items():
+                if event.is_set():
+                    event.clear()
+                    publishers[name].resync_now()
             try:
                 if _ask(client, "stats", timeout=1.0)["dumps"] >= 2:
                     break
             except TimeoutError:
                 pass
             time.sleep(1.0)
-        assert _ask(client, "stats")["dumps"] >= 2
+        final = _ask(client, "stats")
+        assert final["dumps"] >= 2, (final, {n: (e.store is not None) for n, e in engines.items()})
         stats = _ask(client, "stats")
         assert all(s["synced"] for s in stats["streams"].values())
         assert stats["tree_nodes"] > 0

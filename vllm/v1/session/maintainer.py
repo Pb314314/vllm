@@ -10,10 +10,14 @@ question for a request's tokens: how many of them can each instance resume
 from, exactly as that instance's store would. A router (SMG, or the
 maintainer's own routing mode) uses the answer to pick the instance.
 
-Experiment version:
+Current version:
   * the engine still resolves locally, so a stale or wrong answer here can
     only cost hits, never correctness;
-  * one namespace (no cache salt, no LoRA), text tokens only;
+  * content is matched by tokens within a namespace (cache salt, LoRA);
+    a session id is only a hint, verified against the tokens;
+  * a restarted maintainer, or one that lost events, asks the engine (via
+    its heartbeat) to resend its states;
+  * text tokens only (multimodal requests are not indexed);
   * transport: ZMQ PUSH/PULL for events, DEALER/ROUTER for queries, pickled
     plain data (trusted, cluster-internal).
 
@@ -57,6 +61,9 @@ PROTOCOL_VERSION = 2
 EVENT_BATCH_S = 0.005
 # A stream whose engine sent nothing for this long is dropped with its states.
 STREAM_TIMEOUT_S = 15.0
+# A routed request the router never reported done (the router died) stops
+# counting as load after this long.
+INFLIGHT_TIMEOUT_S = 1800.0
 
 
 # --------------------------------------------------------------------- engine
@@ -97,6 +104,8 @@ class EventPublisher:
         self.num_resyncs = 0
         self._resync = threading.Event()
         self._stop = threading.Event()
+        # Set by the engine: wakes its loop to call resync_now().
+        self.wake: Callable[[], None] | None = None
         self._transport = transport
         if transport is None:
             self._ctx = zmq.Context.instance()
@@ -138,21 +147,39 @@ class EventPublisher:
     def __call__(self, event: StoreEvent) -> None:
         if self._resync.is_set() and self._dump is not None:
             # The resolver has already applied `event`: the dump includes it.
-            self._resync.clear()
-            self.num_resyncs += 1
-            self._start_stream(base_seq=event.seq, dump_follows=True)
-            states, sessions = self._dump()
-            self._send(("dump", self.stream, states, sessions))
-            self.sent_seq = event.seq
-            logger.info(
-                "Snapshot stream resynced: %d states, %d sessions (stream %x)",
-                len(states),
-                len(sessions),
-                self.stream,
-            )
+            self._send_dump(event.seq)
             return
         self.sent_seq = event.seq
         self._send(("event", self.stream, event))
+
+    def resync_now(self) -> None:
+        """On the engine thread, between steps: send the dump the maintainer
+        asked for without waiting for a store event (an idle engine has none,
+        and a router that cannot see its states would keep it idle)."""
+        if self._resync.is_set() and self._dump is not None:
+            self._send_dump(self.sent_seq)
+
+    def _send_dump(self, base_seq: int) -> None:
+        self._resync.clear()
+        self.num_resyncs += 1
+        self._start_stream(base_seq=base_seq, dump_follows=True)
+        states, sessions = self._dump()
+        self._send(("dump", self.stream, states, sessions))
+        self.sent_seq = base_seq
+        logger.info(
+            "Snapshot stream resynced: %d states, %d sessions (stream %x)",
+            len(states),
+            len(sessions),
+            self.stream,
+        )
+
+    def _request_resync(self) -> None:
+        self._resync.set()
+        if self.wake is not None:
+            try:
+                self.wake()
+            except Exception:  # the next store event resyncs instead
+                pass
 
     def _send(self, message: tuple) -> None:
         if self._transport is not None:
@@ -172,28 +199,38 @@ class EventPublisher:
     def beat_once(self) -> None:
         """One heartbeat through the test transport."""
         if self._transport.ask(self._beat_message()) == "resync":
-            self._resync.set()
+            self._request_resync()
 
     def _heartbeat(self) -> None:
         # Own socket: ZMQ sockets are not thread safe.
         sock = self._ctx.socket(zmq.DEALER)
         sock.setsockopt(zmq.LINGER, 0)
+        # No queueing while the maintainer is down: a backlog of old beats
+        # delivered at once to a restarted maintainer only adds noise.
+        sock.setsockopt(zmq.IMMEDIATE, 1)
         sock.connect(self.query_address)
         poller = zmq.Poller()
         poller.register(sock, zmq.POLLIN)
         while not self._stop.wait(HEARTBEAT_S):
-            tag = secrets.token_bytes(8)
-            sock.send_multipart([pickle.dumps((tag, self._beat_message()))])
+            message = self._beat_message()
+            # The tag names the stream the beat was about: any reply about
+            # the current stream counts, whichever beat it answers (replies
+            # can arrive late, after a newer beat was sent).
+            tag = message[1].to_bytes(8, "little") + secrets.token_bytes(4)
+            try:
+                sock.send_multipart([pickle.dumps((tag, message))], zmq.NOBLOCK)
+            except zmq.Again:
+                continue  # Maintainer not connected: beat again later.
             if not dict(poller.poll(int(1000 * HEARTBEAT_S))):
-                # No answer (maintainer down): ask again next beat.
                 continue
             while True:
                 try:
                     rtag, raw = sock.recv_multipart(zmq.NOBLOCK)
                 except zmq.Again:
                     break
-                if rtag == tag and pickle.loads(raw) == "resync":
-                    self._resync.set()
+                about = int.from_bytes(rtag[:8], "little")
+                if about == self.stream and pickle.loads(raw) == "resync":
+                    self._request_resync()
         sock.close()
 
     def close(self) -> None:
@@ -403,6 +440,7 @@ class SnapshotMaintainer:
         # and KV memory from piling onto the instance with the best hits.
         self.decode_weight = decode_weight
         self.inflight_requests: dict[str, tuple[str, int, bool]] = {}
+        self.inflight_started: dict[str, float] = {}
         self.num_events = 0
         self.num_gaps = 0
         self.num_lookups = 0
@@ -419,6 +457,13 @@ class SnapshotMaintainer:
         self.num_session_unknown = 0
         self.route_hit_tokens = 0
         self.route_tokens = 0
+        # Streams replaced by a newer stream of the same instance. One that
+        # keeps talking means two engines share an instance name.
+        self.superseded: dict[int, list] = {}
+        self.num_instance_conflicts = 0
+        self.num_bad_messages = 0
+        self.num_bad_queries = 0
+        self.num_unknown_candidates = 0
 
     # -------------------------------------------------------------- events
     def on_message(self, message: tuple) -> None:
@@ -439,8 +484,7 @@ class SnapshotMaintainer:
             # A new stream replaces every older stream of the same store.
             for old_id, old in list(self.streams.items()):
                 if old.instance == instance or old_id == stream_id:
-                    self.tree.drop(old)
-                    del self.streams[old_id]
+                    self._retire(old_id)
             dump_follows = bool(message[7]) if len(message) > 7 else False
             self.streams[stream_id] = _Stream(
                 instance,
@@ -457,6 +501,7 @@ class SnapshotMaintainer:
         if stream is None:
             # A stream this maintainer never saw start (it restarted): unusable
             # until the engine resends its states.
+            self._note_superseded(stream_id)
             return
         stream.last_seen = time.monotonic()
         if kind == "dump":
@@ -493,6 +538,41 @@ class SnapshotMaintainer:
         else:
             self.tree.apply_event(stream, event)
 
+    def _retire(self, stream_id: int) -> None:
+        stream = self.streams.pop(stream_id)
+        self.tree.drop(stream)
+        self.superseded[stream_id] = [stream.instance, 0]
+        while len(self.superseded) > 4096:
+            self.superseded.pop(next(iter(self.superseded)))
+
+    def _note_superseded(self, stream_id: int) -> bool:
+        """True when a replaced stream keeps talking: two live engines claim
+        one instance name. (One late message right after a resync is not
+        enough: a beat built before the new hello can still be in flight.)"""
+        entry = self.superseded.get(stream_id)
+        if entry is None:
+            return False
+        entry[1] += 1
+        if entry[1] < 2:
+            return False
+        if entry[1] == 2:
+            self.num_instance_conflicts += 1
+            logger.error(
+                "Two engines report as instance %s (stream %x was replaced "
+                "but is still sending); give each engine its own "
+                "VLLM_SNAPSHOT_INSTANCE", entry[0], stream_id,
+            )
+        return True
+
+    def drop_stream(self, stream_id: int, reason: str) -> None:
+        """Stop trusting a stream (its engine is asked to resync)."""
+        stream = self.streams.get(stream_id)
+        if stream is not None and stream.synced:
+            stream.synced = False
+            self.tree.drop(stream)
+            logger.warning("Snapshot stream %x of %s dropped: %s", stream_id,
+                           stream.instance, reason)
+
     def expire(self) -> None:
         now = time.monotonic()
         for stream_id, stream in list(self.streams.items()):
@@ -501,6 +581,10 @@ class SnapshotMaintainer:
                                stream.instance)
                 self.tree.drop(stream)
                 del self.streams[stream_id]
+        for request_id, (instance, _, _) in list(self.inflight_requests.items()):
+            routed_at = self.inflight_started.get(request_id, now)
+            if now - routed_at > INFLIGHT_TIMEOUT_S:
+                self.finished(request_id)
 
     def _apply_dump(self, stream: _Stream, states: list, sessions: list) -> None:
         """A store's full state, sent when it (re)starts a stream."""
@@ -524,14 +608,25 @@ class SnapshotMaintainer:
         if load is not None:
             record.engine = load
             record.engine_at = time.monotonic()
+        if stream is None and sent_seq == 0:
+            # Beats and events use separate sockets, so a new engine's first
+            # beat can overtake its hello. With no event sent yet there is
+            # nothing to resend: wait for the hello instead of a resync (a
+            # lost hello is caught by the first beat after an event).
+            return "wait"
+        if stream is None and stream_id in self.superseded:
+            # A stream already replaced by a newer one of this instance: a
+            # late beat (harmless), or, if it keeps beating, a duplicate
+            # engine -- ignored, never allowed to replace the newer stream
+            # (the two would keep replacing each other), and reported.
+            return "conflict" if self._note_superseded(stream_id) else "stale"
         if stream is None:
             # The instance now runs a stream this maintainer has not seen
             # start (a restart, or its hello was lost): whatever it holds for
             # the instance under older streams is gone with that engine.
             for old_id, old in list(self.streams.items()):
                 if old.instance == instance:
-                    self.tree.drop(old)
-                    del self.streams[old_id]
+                    self._retire(old_id)
         if stream is None or not stream.synced:
             self.num_resync_requests += 1
             return "resync"
@@ -587,6 +682,9 @@ class SnapshotMaintainer:
     ) -> dict[str, tuple[int, int]]:
         """instance -> (resumable length, matched length over all instances),
         by token match within the namespace. The session id cannot change it."""
+        if not isinstance(tokens, bytes) or len(tokens) % 4:
+            raise ValueError("tokens must be packed int32 bytes")
+        limit = max(0, min(int(limit), len(tokens) // 4))
         start = time.perf_counter()
         per_stream, matched = self.tree.peek(tokens, limit, namespace)
         hits: dict[str, tuple[int, int]] = {}
@@ -616,6 +714,17 @@ class SnapshotMaintainer:
         hits = self.lookup(tokens, limit, namespace, session_id)
         hint = self.last_hint
         num_tokens = len(tokens) // 4
+        known = {stream.instance for stream in self.streams.values()}
+        if known and not known.intersection(instances):
+            # The router names instances differently from the engines
+            # (VLLM_SNAPSHOT_INSTANCE): every hit would be invisible.
+            self.num_unknown_candidates += 1
+            if self.num_unknown_candidates in (1, 100, 10000):
+                logger.warning(
+                    "Route candidates %s match no engine instance %s; set "
+                    "VLLM_SNAPSHOT_INSTANCE to the URL the router uses",
+                    instances[:4], sorted(known)[:4],
+                )
 
         now = time.monotonic()
 
@@ -636,6 +745,7 @@ class SnapshotMaintainer:
         load.routed += 1
         load.unprefilled[request_id] = (now, num_tokens - hit)
         self.inflight_requests[request_id] = (chosen, num_tokens - hit, True)
+        self.inflight_started[request_id] = now
         self.route_tokens += num_tokens
         self.route_hit_tokens += hit
         return chosen, hit, hits
@@ -652,6 +762,7 @@ class SnapshotMaintainer:
     def finished(self, request_id: str) -> None:
         self.first_output(request_id)
         entry = self.inflight_requests.pop(request_id, None)
+        self.inflight_started.pop(request_id, None)
         if entry is not None:
             self.load[entry[0]].inflight -= 1
 
@@ -687,6 +798,11 @@ class SnapshotMaintainer:
             "events": self.num_events,
             "event_bytes": self.num_event_bytes,
             "gaps": self.num_gaps,
+            "instance_conflicts": self.num_instance_conflicts,
+            "bad_messages": self.num_bad_messages,
+            "bad_queries": self.num_bad_queries,
+            "unknown_candidates": self.num_unknown_candidates,
+            "inflight_requests": len(self.inflight_requests),
             "lookups": self.num_lookups,
             "lookup_ms_mean": 1e3 * self.lookup_seconds / max(1, self.num_lookups),
             "route_hit_ratio": self.route_hit_tokens / max(1, self.route_tokens),
@@ -696,6 +812,44 @@ class SnapshotMaintainer:
 # ---------------------------------------------------------------- server
 def pack(tokens: list[int]) -> bytes:
     return array("i", tokens).tobytes()
+
+
+def answer(maintainer: SnapshotMaintainer, query: tuple):
+    op = query[0]
+    if op == "route":
+        return maintainer.route(*query[1:])
+    if op == "lookup":
+        return maintainer.lookup(*query[1:])
+    if op == "first":
+        maintainer.first_output(query[1])
+        return None
+    if op == "done":
+        maintainer.finished(query[1])
+        return None
+    if op == "beat":
+        return maintainer.beat(*query[1:])
+    if op == "stats":
+        return maintainer.stats()
+    raise ValueError(f"unknown op {op!r}")
+
+
+def _apply_safely(maintainer: SnapshotMaintainer, raw: bytes) -> None:
+    """Apply one engine message; one that cannot be applied costs its stream
+    a resync, never the maintainer."""
+    try:
+        message = pickle.loads(raw)
+    except Exception:
+        maintainer.num_bad_messages += 1
+        return
+    try:
+        maintainer.on_message(message)
+    except Exception as e:
+        maintainer.num_bad_messages += 1
+        stream_id = message[1] if isinstance(message, tuple) and len(message) > 1 else None
+        logger.warning("Bad snapshot message %r: %s",
+                       message[0] if isinstance(message, tuple) else type(message), e)
+        if stream_id is not None:
+            maintainer.drop_stream(stream_id, f"bad message: {e!r}")
 
 
 def serve(event_address: str, query_address: str, decode_weight: float) -> None:
@@ -734,8 +888,8 @@ def serve(event_address: str, query_address: str, decode_weight: float) -> None:
                     raw = events.recv(zmq.NOBLOCK)
                 except zmq.Again:
                     break
-                maintainer.on_message(pickle.loads(raw))
                 maintainer.num_event_bytes += len(raw)
+                _apply_safely(maintainer, raw)
         if queries in ready:
             while True:
                 try:
@@ -743,24 +897,20 @@ def serve(event_address: str, query_address: str, decode_weight: float) -> None:
                 except zmq.Again:
                     break
                 # (tag, query): the reply carries the tag back; no tag, no reply.
-                tag, query = pickle.loads(raw)
-                op = query[0]
-                if op == "route":
-                    reply = maintainer.route(*query[1:])
-                elif op == "lookup":
-                    reply = maintainer.lookup(*query[1:])
-                elif op == "first":
-                    maintainer.first_output(query[1])
+                try:
+                    tag, query = pickle.loads(raw)
+                except Exception:
+                    maintainer.num_bad_queries += 1
                     continue
-                elif op == "done":
-                    maintainer.finished(query[1])
-                    continue
-                elif op == "beat":
-                    reply = maintainer.beat(*query[1:])
-                elif op == "stats":
-                    reply = maintainer.stats()
-                else:
-                    reply = None
+                try:
+                    reply = answer(maintainer, query)
+                except Exception as e:
+                    # A bad query must not take the index down: answer with
+                    # an error (the router falls back to its own choice).
+                    maintainer.num_bad_queries += 1
+                    logger.warning("Bad snapshot query %r: %s",
+                                   query[0] if query else query, e)
+                    reply = ("error", repr(e))
                 if tag is not None:
                     queries.send_multipart([ident, tag, pickle.dumps(reply)])
         if time.monotonic() - last_expire > HEARTBEAT_S:

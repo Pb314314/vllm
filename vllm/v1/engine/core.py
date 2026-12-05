@@ -216,6 +216,7 @@ class EngineCore:
             hash_block_size=hash_block_size,
         )
         self.session_resolver: SessionResolver | None = None
+        self.snapshot_publisher = None
         if vllm_config.cache_config.session_cache:
             # Colocated with the store for now; they only share plain messages.
             store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
@@ -239,6 +240,14 @@ class EngineCore:
                     query_address=os.environ.get("VLLM_SNAPSHOT_MAINTAINER_QUERIES"),
                 )
                 store.connect(publisher, self.session_resolver.resolve)
+                self.snapshot_publisher = publisher
+                if (input_queue := getattr(self, "input_queue", None)) is not None:
+                    # A maintainer that asks for a resync gets the dump at
+                    # once, even from an idle engine (no store event to wait
+                    # for). EngineCoreProc made the queue before this.
+                    publisher.wake = lambda: input_queue.put_nowait(
+                        (EngineCoreRequestType.WAKEUP, None)
+                    )
         self._initialize_effective_attention_block_size()
         self.use_spec_decode = vllm_config.speculative_config is not None
         self.check_for_draft_tokens = (
@@ -2079,6 +2088,8 @@ class EngineCoreProc(EngineCore):
     ) -> None:
         """Dispatch request from client."""
         if request_type == EngineCoreRequestType.WAKEUP:
+            if self.snapshot_publisher is not None:
+                self.snapshot_publisher.resync_now()
             return
         elif request_type == EngineCoreRequestType.ADD:
             req, request_wave = request

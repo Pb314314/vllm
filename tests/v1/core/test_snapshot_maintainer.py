@@ -211,3 +211,66 @@ def test_new_sessions_reuse_the_system_prompt_state():
     _, cached = _turn(h, tokens, session_id="s3")
     assert cached == predicted["a"][0] > 0
     assert cached >= len(system) - len(system) % h.store.resume_alignment - 64
+
+
+def test_bad_messages_and_queries_never_take_the_maintainer_down():
+    from vllm.v1.session.maintainer import _apply_safely, answer
+
+    maintainer = SnapshotMaintainer()
+    h = Harness(hybrid=True)
+    _attach(h, maintainer, "a")
+    request, _ = _turn(h, list(range(100, 700)))
+    tokens = list(request.all_token_ids) + [1] * 20
+    assert _predicted(maintainer, "a", tokens) > 0
+    # Garbage bytes, a message of the wrong shape, an event that cannot apply.
+    _apply_safely(maintainer, b"not a pickle")
+    _apply_safely(maintainer, pickle.dumps(("event",)))
+    sid = next(iter(maintainer.streams))
+    _apply_safely(maintainer, pickle.dumps(("event", sid, object())))
+    assert maintainer.num_bad_messages == 3
+    # The stream with the bad event is no longer trusted: no answer, and its
+    # next heartbeat asks for a resync.
+    assert "a" not in maintainer.lookup(pack(tokens), len(tokens) - 1)
+    assert maintainer.beat(sid, "a", 0, None) == "resync"
+    # Bad queries get an error reply; good ones still work.
+    for query in [("nope",), ("lookup", b"\x01\x02\x03", 2), ("route",)]:
+        try:
+            answer(maintainer, query)
+        except Exception:
+            maintainer.num_bad_queries += 1
+    assert maintainer.num_bad_queries == 3
+    assert answer(maintainer, ("stats",))["bad_messages"] == 3
+
+
+def test_two_engines_with_one_instance_name_are_reported():
+    maintainer = SnapshotMaintainer()
+    maintainer.on_message(_hello(1, "dup"))
+    maintainer.on_message(_hello(2, "dup"))  # replaces stream 1
+    assert maintainer.num_instance_conflicts == 0
+    # One late beat of the replaced stream (built before a resync) is fine.
+    assert maintainer.beat(1, "dup", 5, None) == "stale"
+    assert maintainer.num_instance_conflicts == 0 and 2 in maintainer.streams
+    # Stream 1 keeps beating: a second live engine with the same name. It is
+    # reported and ignored; the newer stream keeps its place.
+    assert maintainer.beat(1, "dup", 6, None) == "conflict"
+    assert maintainer.num_instance_conflicts == 1
+    assert 2 in maintainer.streams
+    # A restarted engine (old stream silent) is not a conflict.
+    maintainer.on_message(_hello(3, "solo"))
+    maintainer.on_message(_hello(4, "solo"))
+    maintainer.beat(4, "solo", 5, None)
+    assert maintainer.num_instance_conflicts == 1
+
+
+def test_lost_router_does_not_leave_load_forever(monkeypatch):
+    import vllm.v1.session.maintainer as m
+
+    maintainer = SnapshotMaintainer()
+    maintainer.on_message(_hello(1, "a"))
+    maintainer.route("r1", pack(list(range(50))), 49, ["a"])
+    assert maintainer.load["a"].inflight == 1
+    monkeypatch.setattr(m, "INFLIGHT_TIMEOUT_S", 0.0)
+    maintainer.expire()
+    assert maintainer.load["a"].inflight == 0
+    assert maintainer.load["a"].pending_prefill == 0
+    assert not maintainer.inflight_requests
