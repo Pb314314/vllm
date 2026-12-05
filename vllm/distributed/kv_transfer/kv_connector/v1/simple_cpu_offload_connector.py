@@ -55,7 +55,7 @@ logger = init_logger(__name__)
 # Default CPU capacity: 8 GB
 DEFAULT_CPU_CAPACITY_BYTES = 8 * (1024**3)
 
-VALID_KV_OFFLOAD_BACKENDS = ("cpu", "disk")
+VALID_KV_OFFLOAD_BACKENDS = ("cpu", "disk", "mooncake")
 # Keys that only apply to the disk backend, warned about under "cpu".
 _DISK_ONLY_KEYS = (
     "disk_path",
@@ -168,6 +168,16 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError(
                 "--session-cache supports the CPU offload backend in eager mode only"
             )
+        # Mooncake: session snapshots in a Mooncake store; cpu_bytes_to_use
+        # sizes the host staging, mooncake_capacity_bytes the snapshots.
+        mooncake_mode = kv_offload_backend == "mooncake"
+        if mooncake_mode and not session_cache:
+            raise ValueError('kv_offload_backend="mooncake" needs --session-cache')
+        snapshot_capacity_bytes = (
+            int(extra_config.get("mooncake_capacity_bytes", 64 * (1024**3)))
+            if mooncake_mode
+            else None
+        )
 
         if not enable_prefix_caching and not session_cache:
             logger.warning(
@@ -196,7 +206,11 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         if role == KVConnectorRole.SCHEDULER and session_cache:
             assert kv_cache_config is not None
             self.scheduler_manager = SessionOffloadScheduler(
-                vllm_config, kv_cache_config, cpu_capacity_per_rank, num_cpu_blocks
+                vllm_config,
+                kv_cache_config,
+                cpu_capacity_per_rank,
+                num_cpu_blocks,
+                snapshot_capacity_bytes,
             )
         elif role == KVConnectorRole.SCHEDULER:
             from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
@@ -228,6 +242,7 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 use_page_cache=use_page_cache,
                 num_cpu_blocks=num_cpu_blocks,
                 cpu_hugepage_size=cpu_hugepage_size,
+                mooncake_config=extra_config if mooncake_mode else None,
             )
 
     # --- Worker-side methods ---

@@ -66,6 +66,7 @@ class Harness:
         compress_ratio: int = 1,
         second_block: int | None = None,
         host_blocks: int | None = None,
+        snapshot_blocks: int | None = None,
         **kwargs,
     ):
         def spec(block_size: int, tokens_per_state: int = 1) -> AttentionSpec:
@@ -129,7 +130,7 @@ class Harness:
         self.host = None
         self.host_kv: dict[int, tuple[dict[int, int], int | None]] = {}
         if host_blocks is not None:
-            self.host = SessionHostTier(host_blocks)
+            self.host = SessionHostTier(host_blocks, snapshot_blocks)
             self.store.attach_host_tier(self.host)
 
     def add(
@@ -159,15 +160,7 @@ class Harness:
         output = self.sched.schedule()
         transfers = self.host.build_transfers() if self.host is not None else None
         if transfers is not None:
-            # Copies back run before the forward reads them.
-            _, _, _, _, load_host, load_gpu = transfers
-            for h, g in zip(load_host, load_gpu):
-                slots, state = self.host_kv[h]
-                self.slots[g] = dict(slots)
-                if state is None:
-                    self.states.pop(g, None)
-                else:
-                    self.states[g] = state
+            self._start_transfers(transfers)
         for new in output.scheduled_new_reqs:
             self.cached.setdefault(new.req_id, new.num_computed_tokens)
         # The worker gathers every source before writing any destination.
@@ -213,18 +206,32 @@ class Harness:
             ),
         )
         if transfers is not None:
-            # Stores read what this step's forward wrote; both complete now.
-            store_event, store_gpu, store_host, load_event, _, _ = transfers
-            for g, h in zip(store_gpu, store_host):
-                self.host_kv[h] = (dict(self.slots.get(g, {})), self.states.get(g))
-            if store_event >= 0:
-                self.host.on_store_reports({store_event: 1}, 1)
-            if load_event >= 0:
-                self.host.take_finished_loads(
-                    set(self.host.load_event_to_ids()[load_event])
-                )
+            self._finish_transfers(transfers)
         check_invariants(self)
         return output
+
+    def _start_transfers(self, transfers) -> None:
+        # Copies back run before the forward reads them.
+        _, _, _, _, load_host, load_gpu = transfers
+        for h, g in zip(load_host, load_gpu):
+            slots, state = self.host_kv[h]
+            self.slots[g] = dict(slots)
+            if state is None:
+                self.states.pop(g, None)
+            else:
+                self.states[g] = state
+
+    def _finish_transfers(self, transfers) -> None:
+        # Stores read what this step's forward wrote; both complete now.
+        store_event, store_gpu, store_host, load_event, _, _ = transfers
+        for g, h in zip(store_gpu, store_host):
+            self.host_kv[h] = (dict(self.slots.get(g, {})), self.states.get(g))
+        if store_event >= 0:
+            self.host.on_store_reports({store_event: 1}, 1)
+        if load_event >= 0:
+            self.host.take_finished_loads(
+                set(self.host.load_event_to_ids()[load_event])
+            )
 
     def _recurrent(self, manager) -> bool:
         """Groups holding one state block updated in place: Mamba, and ring
@@ -317,7 +324,8 @@ def check_invariants(h: Harness) -> None:
         host = h.host
         refs: Counter[int] = Counter()
         for copy in host.copies.values():
-            refs.update(copy.host_blocks())
+            if copy.key is None:
+                refs.update(copy.host_blocks())
         for records in host._stores.values():
             for _, copy, _ in records:
                 refs.update(copy.host_blocks())
@@ -325,6 +333,14 @@ def check_invariants(h: Harness) -> None:
         assert host._refs == refs
         assert host._of_gpu.keys() <= store._held.keys()
         assert sorted(host._free + list(refs)) == list(range(host.num_blocks))
+        if host.keyed:
+            # Snapshot store space: completed copies and stores in flight.
+            assert host.keyed_used == sum(
+                len(c.host_blocks()) for c in host.copies.values()
+            ) + sum(refs.values()) - sum(
+                1 for entry in host._of_gpu.values()
+            )
+            assert host.keyed_used <= host.capacity_blocks
     offloaded = h.host.offloaded if h.host is not None else set()
     assert not offloaded & store.nodes.keys()
     assert (

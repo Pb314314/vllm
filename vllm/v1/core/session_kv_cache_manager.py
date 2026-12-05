@@ -56,6 +56,7 @@ from vllm.v1.session.protocol import (
     resume_length,
     NodeExtended,
     NodeId,
+    IMPORTED,
     NodePublished,
     NodeTruncated,
     RequestFinished,
@@ -667,6 +668,36 @@ class SessionKVCacheManager(KVCacheManager):
         self.nodes[node_id] = _Node(node_id, end, blocks, commit_points)
         self._held.update(b.block_id for g in blocks for b in g if not b.is_null)
         self._touch(node_id)
+
+    def import_snapshot(
+        self,
+        node_id: NodeId,
+        end: int,
+        commit_points: tuple[int, ...] | None,
+        tokens: bytes,
+        shape: tuple[tuple[bool, ...], ...],
+        key: str,
+        namespace: tuple = (None, None),
+    ) -> bool:
+        """Know a state another instance stored in the snapshot store under
+        `key`: tokens `[0, end)` (packed), and per KV cache group which of
+        its blocks hold data. It lives in the snapshot store only, and a
+        request that resumes it copies it in like any offloaded state (a
+        failed copy drops it and the request recomputes)."""
+        host = self.host
+        if host is None or not host.keyed or node_id in self.nodes:
+            return False
+        if node_id in host.copies:
+            return False
+        if not host.import_copy(node_id, end, commit_points, shape, key):
+            return False
+        self._touched[node_id] = self._clock()
+        self._emit(
+            lambda seq: NodePublished(
+                seq, node_id, end, tokens, commit_points, IMPORTED, namespace
+            )
+        )
+        return True
 
     def take_kv_cache_block_copies(
         self,

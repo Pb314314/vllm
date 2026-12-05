@@ -26,6 +26,7 @@ from vllm.v1.session.protocol import (
     Candidate,
     NodeExtended,
     NodeId,
+    IMPORTED,
     NodePublished,
     NodeTruncated,
     RequestFinished,
@@ -524,6 +525,8 @@ class SessionResolver:
         namespace = (
             self.sessions[request_session].namespace
             if request_session is not None
+            else event.namespace
+            if event.request_id == IMPORTED
             else None
         )
         self.nodes[event.node_id] = _Node(event.end, event.commit_points, namespace)

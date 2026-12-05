@@ -12,6 +12,14 @@ its own shards of the same block ids.
 Nodes share attention blocks on the GPU (a session's prompt-end and final
 states, checkpoints, common prefixes); their copies share the host blocks
 copied from them, while those GPU blocks are held.
+
+With `capacity_blocks` set, copies live in an external snapshot store
+(Mooncake) instead: each copy is written once under its own snapshot id
+(`{origin}-{local}.{n}`, never reused), host blocks only stage stores in
+flight, and `capacity_blocks` bounds the blocks the copies hold there. The
+workers report a copy they could not write or read back (store down, a block
+evicted or corrupt, another layout) as failed: a failed store leaves no copy,
+a failed reload drops its node, and requests waiting for it recompute.
 """
 
 from collections import Counter, OrderedDict
@@ -36,7 +44,7 @@ class _Copy:
     """A node's blocks in host memory, valid while the node's GPU blocks are
     the ones copied (or the node lives on host only)."""
 
-    __slots__ = ("end", "commit_points", "host", "gpu_ids")
+    __slots__ = ("end", "commit_points", "host", "gpu_ids", "key")
 
     def __init__(
         self,
@@ -50,6 +58,8 @@ class _Copy:
         # Per KV cache group, a host block per node block (None: null block).
         self.host = host
         self.gpu_ids = gpu_ids
+        # Snapshot id in the external store (None: copy in host memory).
+        self.key: str | None = None
 
     def host_blocks(self) -> list[int]:
         return [b for group in self.host for b in group if b is not None]
@@ -60,8 +70,19 @@ def _gpu_ids(blocks: Blocks) -> tuple[tuple[int, ...], ...]:
 
 
 class SessionHostTier:
-    def __init__(self, num_blocks: int) -> None:
+    def __init__(self, num_blocks: int, capacity_blocks: int | None = None) -> None:
         self.num_blocks = num_blocks
+        # External snapshot store: its block budget, the blocks copies (and
+        # stores in flight) hold there, and the ids of the next copies.
+        self.keyed = capacity_blocks is not None
+        self.capacity_blocks = capacity_blocks or 0
+        self.keyed_used = 0
+        self._copy_seq = 0
+        # Copies the workers failed to store or load.
+        self._failed: set[str] = set()
+        # This step's snapshot stores (id, end, [(group, index, GPU block,
+        # host block)]), loads (id, [(group, index, GPU block)]) and removes.
+        self._new_snapshot_ops: tuple[list, list, list[str]] = ([], [], [])
         self._free = list(range(num_blocks - 1, -1, -1))
         # References to each host block: copies, and `_of_gpu`.
         self._refs: Counter[int] = Counter()
@@ -97,6 +118,8 @@ class SessionHostTier:
             "offloaded": 0,
             "reloads": 0,
             "dropped": 0,
+            "store_failed": 0,
+            "reload_failed": 0,
         }
 
     def bind(self, store: "SessionKVCacheManager") -> None:
@@ -148,16 +171,51 @@ class SessionHostTier:
         self.offloaded.discard(node_id)
         copy = self.copies.pop(node_id, None)
         if copy is not None:
+            self._release(copy)
+
+    def _release(self, copy: _Copy) -> None:
+        """Free a completed copy's space."""
+        if copy.key is None:
             self._unref(copy.host_blocks())
+            return
+        self.keyed_used -= len(copy.host_blocks())
+        self._new_snapshot_ops[2].append(copy.key)
+
+    def import_copy(
+        self,
+        node_id: NodeId,
+        end: int,
+        commit_points: tuple[int, ...] | None,
+        shape: tuple[tuple[bool, ...], ...],
+        key: str,
+    ) -> bool:
+        """An offloaded node whose copy another instance stored under `key`
+        (`{its key base}|{snapshot id}`); dropping it never deletes it."""
+        assert self.keyed
+        num = sum(map(sum, shape))
+        if not self._reserve_keyed(num):
+            return False
+        copy = _Copy(
+            end, commit_points, tuple([-1 if b else None for b in g] for g in shape), ()
+        )
+        copy.key = key
+        self.keyed_used += num
+        self.copies[node_id] = copy
+        self.offloaded.add(node_id)
+        return True
 
     def start_reload(self, node_id: NodeId, blocks: Blocks) -> None:
         copy = self.copies[node_id]
         gpu, host, nodes = self._new_loads
-        for host_group, gpu_group in zip(copy.host, blocks):
-            for h, b in zip(host_group, gpu_group):
+        keyed = []
+        for g, (host_group, gpu_group) in enumerate(zip(copy.host, blocks)):
+            for i, (h, b) in enumerate(zip(host_group, gpu_group)):
                 if h is not None:
                     gpu.append(b.block_id)
                     host.append(h)
+                    keyed.append((g, i, b.block_id))
+        if copy.key is not None and keyed:
+            self._new_snapshot_ops[1].append((copy.key, keyed))
         nodes.append(node_id)
         self.reloading[node_id] = blocks
         self.stats["reloads"] += 1
@@ -166,6 +224,9 @@ class SessionHostTier:
         """Forget every copy (no node is being copied back, none holds GPU
         blocks)."""
         assert not self.reloading
+        for copy in self.copies.values():
+            if copy.key is not None:
+                self._new_snapshot_ops[2].append(copy.key)
         self.copies.clear()
         self.offloaded.clear()
         self._dirty.clear()
@@ -178,6 +239,7 @@ class SessionHostTier:
             for _, c, _ in recs
             for h in c.host_blocks()
         )
+        self.keyed_used = sum(self._refs.values()) if self.keyed else 0
         self._free = [
             b for b in range(self.num_blocks - 1, -1, -1) if b not in self._refs
         ]
@@ -195,6 +257,25 @@ class SessionHostTier:
                 continue
             if victim in self.offloaded:
                 # Its only copy: the session loses this state.
+                self.store._drop_offloaded(victim, evicted=True)
+            else:
+                self.drop(victim)
+            self.stats["dropped"] += 1
+        return True
+
+    def _reserve_keyed(self, num_blocks: int) -> bool:
+        """Free external store space by dropping least recently used copies."""
+        assert self.store is not None
+        if num_blocks > self.capacity_blocks:
+            return False
+        victims = iter(list(self.copies))
+        while self.keyed_used + num_blocks > self.capacity_blocks:
+            victim = next(victims, None)
+            if victim is None:
+                return False
+            if victim in self.reloading:
+                continue
+            if victim in self.offloaded:
                 self.store._drop_offloaded(victim, evicted=True)
             else:
                 self.drop(victim)
@@ -225,7 +306,8 @@ class SessionHostTier:
                     entry = self._of_gpu.get(b.block_id)
                     fill = self._fill(g, i, node.end)
                     reuse = (
-                        not b.is_null
+                        not self.keyed
+                        and not b.is_null
                         and fill is not None
                         and entry is not None
                         and entry[1] is not None
@@ -233,7 +315,17 @@ class SessionHostTier:
                     )
                     shared.append(entry[0] if reuse else None)
                     num_new += not b.is_null and not reuse
-            if not self._reserve(num_new):
+            if self.keyed:
+                # Host blocks only stage the copy: wait for stores in flight
+                # to return theirs.
+                if num_new > len(self._free):
+                    if num_new <= self.num_blocks:
+                        self._dirty[node_id] = None
+                    continue
+                if not self._reserve_keyed(num_new):
+                    continue
+                self.keyed_used += num_new
+            elif not self._reserve(num_new):
                 continue
             table = []
             copied = []
@@ -256,6 +348,24 @@ class SessionHostTier:
             copy = _Copy(
                 node.end, node.commit_points, tuple(table), _gpu_ids(node.blocks)
             )
+            if self.keyed:
+                copy.key = f"{node_id.origin:x}-{node_id.local}.{self._copy_seq}"
+                self._copy_seq += 1
+                if copied:
+                    self._new_snapshot_ops[0].append(
+                        (
+                            copy.key,
+                            node.end,
+                            [
+                                (g, i, b.block_id, h)
+                                for g, (group, ids) in enumerate(
+                                    zip(node.blocks, table)
+                                )
+                                for i, (b, h) in enumerate(zip(group, ids))
+                                if h is not None
+                            ],
+                        )
+                    )
             self._stores.setdefault(self._store_event, []).append(
                 (node_id, copy, copied)
             )
@@ -286,6 +396,17 @@ class SessionHostTier:
                 self._finish_reload(node_id)
         return store_event, store_gpu, store_host, load_event, load_host, load_gpu
 
+    def take_snapshot_ops(self) -> tuple[list, list, list[str]]:
+        """The snapshot stores, loads and removes of the transfers just built
+        (external store only)."""
+        ops, self._new_snapshot_ops = self._new_snapshot_ops, ([], [], [])
+        return ops
+
+    def on_failed(self, keys: list[str]) -> None:
+        """Copies a worker failed to store or load; reported no later than
+        the transfer's completion."""
+        self._failed.update(keys)
+
     def load_event_to_ids(self) -> dict[int, list[str]]:
         return {e: [f"{_LOAD_ID_PREFIX}{e}"] for e in self._loads}
 
@@ -305,12 +426,26 @@ class SessionHostTier:
         assert store is not None
         for node_id, copy, copied in records:
             node = store.nodes.get(node_id)
-            if node is None or copy.gpu_ids != _gpu_ids(node.blocks):
+            failed = copy.key in self._failed
+            if failed:
+                self._failed.discard(copy.key)
+                self.stats["store_failed"] += 1
+            if node is None or copy.gpu_ids != _gpu_ids(node.blocks) or failed:
                 self._unref(copy.host_blocks())
+                if copy.key is not None:
+                    self.keyed_used -= len(copy.host_blocks())
+                    self._new_snapshot_ops[2].append(copy.key)
                 continue
             old = self.copies.pop(node_id, None)
             if old is not None:
-                self._unref(old.host_blocks())
+                self._release(old)
+            if copy.key is not None:
+                # The external store holds it now; staging blocks go back.
+                self._unref(copy.host_blocks())
+                copy.host = tuple(
+                    [None if h is None else -1 for h in group] for group in copy.host
+                )
+                copied = []
             self.copies[node_id] = copy
             self.stats["stored_nodes"] += 1
             for block_id, h, fill in copied:
@@ -320,7 +455,7 @@ class SessionHostTier:
         """Let later copies of nodes holding GPU block `block_id` use host
         block `h` for its first `fill` positions."""
         assert self.store is not None
-        if fill is None or block_id not in self.store._held:
+        if fill is None or self.keyed or block_id not in self.store._held:
             return
         entry = self._of_gpu.get(block_id)
         if entry is not None:
@@ -344,9 +479,16 @@ class SessionHostTier:
         store = self.store
         assert store is not None
         copy = self.copies.get(node_id)
-        if node_id not in self.offloaded or copy is None:
-            # Dropped meanwhile.
+        failed = copy is not None and copy.key in self._failed
+        if failed:
+            self._failed.discard(copy.key)
+        if node_id not in self.offloaded or copy is None or failed:
+            # Dropped meanwhile, or not read back: the node is lost and
+            # requests waiting for it recompute.
             store.block_pool.free_blocks(b for g in blocks for b in g if not b.is_null)
+            if failed and node_id in self.offloaded:
+                self.stats["reload_failed"] += 1
+                store._drop_offloaded(node_id, evicted=True)
             return
         self.offloaded.discard(node_id)
         copy.gpu_ids = _gpu_ids(blocks)
