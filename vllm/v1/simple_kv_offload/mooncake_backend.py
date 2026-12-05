@@ -50,6 +50,15 @@ def manifest_key(base: str, sid: str) -> str:
     return f"{base}/{sid}/{MANIFEST}"
 
 
+def split_id(base: str, sid: str) -> tuple[str, str, bool]:
+    """(key base, snapshot id, whether this rank stored it): an imported
+    snapshot's id is `{its key base}|{snapshot id}`."""
+    if "|" in sid:
+        other, sid = sid.split("|", 1)
+        return other, sid, other == base
+    return base, sid, True
+
+
 def connect(config: dict[str, Any]) -> Any:
     """A Mooncake client that mounts no memory of its own."""
     from mooncake.store import MooncakeDistributedStore
@@ -315,6 +324,8 @@ class MooncakeSnapshotBackend:
         return True
 
     def _remove(self, sid: str, keys: list[str] | None = None) -> None:
+        if not split_id(self.base, sid)[2]:
+            return  # another instance's snapshot: never ours to delete
         stored = self._keys.pop(sid, None)
         keys = keys if keys is not None else stored
         if self.store is None:
@@ -369,8 +380,9 @@ class MooncakeSnapshotBackend:
         if self.store is None:
             return "down"
         t0 = time.monotonic()
+        base, sid, _ = split_id(self.base, sid)
         try:
-            raw = self.store.get(manifest_key(self.base, sid))
+            raw = self.store.get(manifest_key(base, sid))
         except Exception:
             return "down"
         if not raw:
@@ -385,7 +397,7 @@ class MooncakeSnapshotBackend:
             return "corrupt"
         if manifest.get("fp") != self.fingerprint:
             return "fingerprint"
-        keys = [block_key(self.base, sid, g, i) for g, i, _ in entries]
+        keys = [block_key(base, sid, g, i) for g, i, _ in entries]
         if [b[0] for b in blocks] != keys or any(b[1] != self.total for b in blocks):
             return "layout"
         n = len(self.load_staging)

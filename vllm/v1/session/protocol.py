@@ -50,6 +50,11 @@ class SessionBinding:
     lost_state: bool | None = None
 
 
+# `NodePublished.request_id` of a state imported from another instance's
+# snapshot (no request of this engine computed it).
+IMPORTED = "snapshot-import"
+
+
 @dataclass(frozen=True)
 class NodePublished:
     """A new state: the KV of path positions `[0, end)`, held on its own."""

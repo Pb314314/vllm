@@ -31,6 +31,7 @@ import torch
 
 from vllm.v1.core.session_kv_cache_manager import SessionKVCacheManager
 from vllm.v1.request import RequestStatus
+from vllm.v1.session.resolver import pack_tokens
 from vllm.v1.simple_kv_offload.mooncake_backend import (
     MooncakeSnapshotBackend,
     block_key,
@@ -592,3 +593,69 @@ def test_real_store_service_killed(mooncake):
         h.step()
         time.sleep(1)
     check_invariants(h)
+
+
+# ------------------------------------------------------ cross-instance import
+def _export(a: SnapshotHarness, first):
+    """What a router would hand another instance for `first`'s state on `a`:
+    the offloaded node of the full history and its copy."""
+    tokens = history(first)
+    (node_id,) = [
+        n for n in a.host.offloaded if a.host.copies[n].end == max(
+            a.host.copies[m].end for m in a.host.offloaded)
+    ]
+    copy = a.host.copies[node_id]
+    shape = tuple(tuple(h is not None for h in g) for g in copy.host)
+    return (node_id, copy.end, copy.commit_points,
+            pack_tokens(tokens[: copy.end]), shape,
+            f"{a.backend.base}|{copy.key}")
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize("source_gone", [False, True])
+def test_fake_import_snapshot_from_another_instance(hybrid: bool, source_gone: bool):
+    store = FakeMooncake()
+    a = SnapshotHarness(store, 12, 40, 40, hybrid=hybrid)
+    first = _evict_first_session(a, hybrid)
+    node_id, end, commit_points, tokens, shape, key = _export(a, first)
+    b = SnapshotHarness(store, 12, 40, 40, hybrid=hybrid)
+    assert b.store.import_snapshot(node_id, end, commit_points, tokens, shape, key)
+    check_invariants(b)
+    if source_gone:
+        a.host.drop(node_id)
+        a.backend.remove_snapshots(a.host.take_snapshot_ops()[2])
+        deadline = time.monotonic() + 10
+        while any(f"/{key.split('|')[1]}/" in k for k in store.data):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+    later = b.add(history(first) + [5, 6])
+    b.run(later)
+    # Resumed from A's snapshot, every read checked against B's own tokens;
+    # or recomputed when it is gone.
+    if source_gone:
+        assert b.cached[later.request_id] == 0
+        assert b.host.stats["reload_failed"] == 1
+    else:
+        assert b.cached[later.request_id] == min(end, _expected(first, hybrid))
+        assert b.host.stats["reloads"] == 1 and b.host.stats["reload_failed"] == 0
+    # B never deletes A's snapshot.
+    b.store.reset_prefix_cache()
+    b.step()
+    b.backend.remove_snapshots(b.host.take_snapshot_ops()[2])
+    time.sleep(0.1)
+    assert source_gone or any(f"/{key.split('|')[1]}/" in k for k in store.data)
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_real_import_snapshot_from_another_instance(mooncake, hybrid: bool):
+    mooncake["service"](64)
+    a = SnapshotHarness(mooncake["client"](), 12, 40, 40, hybrid=hybrid)
+    first = _evict_first_session(a, hybrid)
+    node_id, end, commit_points, tokens, shape, key = _export(a, first)
+    # Another engine: its own client of the same Mooncake store.
+    b = SnapshotHarness(mooncake["client"](), 12, 40, 40, hybrid=hybrid)
+    assert b.store.import_snapshot(node_id, end, commit_points, tokens, shape, key)
+    later = b.add(history(first) + [5, 6])
+    b.run(later)
+    assert b.cached[later.request_id] == min(end, _expected(first, hybrid))
+    assert b.host.stats["reloads"] == 1 and b.backend.stats["load_ok"] == 1

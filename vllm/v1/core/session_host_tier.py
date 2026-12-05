@@ -181,6 +181,29 @@ class SessionHostTier:
         self.keyed_used -= len(copy.host_blocks())
         self._new_snapshot_ops[2].append(copy.key)
 
+    def import_copy(
+        self,
+        node_id: NodeId,
+        end: int,
+        commit_points: tuple[int, ...] | None,
+        shape: tuple[tuple[bool, ...], ...],
+        key: str,
+    ) -> bool:
+        """An offloaded node whose copy another instance stored under `key`
+        (`{its key base}|{snapshot id}`); dropping it never deletes it."""
+        assert self.keyed
+        num = sum(map(sum, shape))
+        if not self._reserve_keyed(num):
+            return False
+        copy = _Copy(
+            end, commit_points, tuple([-1 if b else None for b in g] for g in shape), ()
+        )
+        copy.key = key
+        self.keyed_used += num
+        self.copies[node_id] = copy
+        self.offloaded.add(node_id)
+        return True
+
     def start_reload(self, node_id: NodeId, blocks: Blocks) -> None:
         copy = self.copies[node_id]
         gpu, host, nodes = self._new_loads
