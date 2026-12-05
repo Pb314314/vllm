@@ -115,7 +115,9 @@ class Harness:
         )
         self.store: SessionKVCacheManager = self.sched.kv_cache_manager  # type: ignore[assignment]
         self.resolver = SessionResolver()
-        self.store.connect(self.resolver.apply, self.resolver.resolve)
+        self.store.connect(
+            self.resolver.apply, self.resolver.resolve, self.resolver.state_at
+        )
         self._next = 0
         # Tokens each request reused when it was first scheduled.
         self.cached: dict[str, int] = {}
@@ -435,11 +437,13 @@ def test_evicted_candidate_falls_back_to_surviving_shorter_state():
     h.run(late)
 
 
-def test_attention_state_covered_by_its_continuation_is_dropped():
+def test_attention_state_covered_by_its_continuation_is_dropped(monkeypatch):
     """Attention-only: a continuation that resumed an earlier state at its
     last block boundary holds every position that state can be resumed at,
     so once it finishes the earlier state is dropped; a request matching only
     the earlier prefix resumes from the continuation's state."""
+    # The old default: a state its own continuation covers is dropped.
+    monkeypatch.setenv("VLLM_SESSION_KEEP_SUPERSEDED", "0")
     h = Harness()
     root = h.add(list(range(48)))
     h.run(root)
@@ -454,10 +458,12 @@ def test_attention_state_covered_by_its_continuation_is_dropped():
     h.run(branch)
 
 
-def test_intermediate_hybrid_state_is_evicted_without_its_descendant():
+def test_intermediate_hybrid_state_is_evicted_without_its_descendant(monkeypatch):
     """A state holds every block it needs, so evicting an earlier state of a
     conversation frees its saved recurrent state while the later state still
     resumes the whole conversation."""
+    # The old default: a state its own continuation covers is dropped.
+    monkeypatch.setenv("VLLM_SESSION_KEEP_SUPERSEDED", "0")
     h = Harness(hybrid=True)
     first = h.add(list(range(40)), max_tokens=3)
     h.run(first)
@@ -702,9 +708,11 @@ def test_waiting_request_match_does_not_preempt_running_requests():
     assert running.num_preemptions == 0
 
 
-def test_continued_attention_state_is_dropped_without_eviction():
+def test_continued_attention_state_is_dropped_without_eviction(monkeypatch):
     """A continuation that covers the earlier state replaces it once it
     finishes, freeing nothing through eviction."""
+    # The old default: a state its own continuation covers is dropped.
+    monkeypatch.setenv("VLLM_SESSION_KEEP_SUPERSEDED", "0")
     h = Harness()
     first = h.add(list(range(40)))
     h.run(first)
@@ -1563,10 +1571,12 @@ def test_hybrid_spec_session_keeping_replies_drops_its_prompt_end_states():
     assert len(second.prompt_token_ids) not in ends
 
 
-def test_hybrid_spec_session_supersedes_its_previous_states():
+def test_hybrid_spec_session_supersedes_its_previous_states(monkeypatch):
     """A speculative hybrid request saves a prompt-end copy while it runs; at
     finish the state it attached to (the previous turn's) still goes, so a
     session keeps its latest states only instead of one per turn."""
+    # The old default: a state its own continuation covers is dropped.
+    monkeypatch.setenv("VLLM_SESSION_KEEP_SUPERSEDED", "0")
     h = Harness(hybrid=True, num_speculative_blocks=2)
     request = h.add(list(range(40)), max_tokens=5)
     h.run(request)
@@ -1992,3 +2002,49 @@ def test_hybrid_no_final_keeps_one_token_reply_state_at_prompt_end(monkeypatch):
     h.step()
     assert h.cached[second.request_id] == len(prompt)
     h.run(second)
+
+
+def test_continued_state_stays_cached_by_default():
+    """A state the next turn continued past is not dropped: it ages out by LRU
+    like any other, and a turn that rewrites the latest reply resumes it."""
+    h = Harness(hybrid=True)
+    first = h.add(list(range(100, 740)), max_tokens=2)
+    h.run(first)
+    second = h.add(history(first) + list(range(200, 300)), max_tokens=2)
+    h.run(second)
+    # A retry of the second turn's question with a different ending.
+    retry = h.add(history(first) + list(range(200, 260)) + [7] * 20, max_tokens=2)
+    h.step()
+    assert h.cached[retry.request_id] >= 640
+    h.run(retry)
+
+
+@pytest.mark.parametrize("no_final", ["0", "1"])
+def test_identical_states_are_saved_once(monkeypatch, no_final):
+    """The same prompt, again or at the same time: one state per position."""
+    monkeypatch.setenv("VLLM_SESSION_NO_FINAL", no_final)
+    for concurrent in (False, True):
+        h = Harness(hybrid=True)
+        prompt = list(range(1000, 1700))
+        if concurrent:
+            a, b = h.add(prompt, max_tokens=2), h.add(prompt, max_tokens=2)
+            h.step()
+            h.run(a, b)
+        else:
+            for _ in range(2):
+                r = h.add(prompt, max_tokens=2)
+                h.step()
+                h.run(r)
+        seen = {}
+        for node in h.store.nodes.values():
+            assert node.commit_points, "an unsealed node was left behind"
+            key = (node.end, h.resolver._node_path(h.resolver.nodes[node.node_id]))
+            assert key not in seen, (concurrent, node.end)
+            seen[key] = node.node_id
+        if concurrent:
+            assert h.store._debug_counts.get("dedup_states", 0) >= 1
+        # And the next identical prompt still reuses all it can.
+        r = h.add(prompt, max_tokens=2)
+        h.step()
+        assert h.cached[r.request_id] >= 688
+        h.run(r)

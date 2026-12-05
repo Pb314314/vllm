@@ -335,6 +335,18 @@ class SessionResolver:
             # Another request is writing it: this one forks.
             return None
         node = self.nodes[session.cursor]
+        vertex = node.terminal
+        if vertex is not None and any(
+            # Every state going on past this vertex also owns it.
+            other != session.cursor
+            and other not in self.ghosts
+            and self.nodes[other].end > node.end
+            for other in vertex.owners
+        ):
+            # Some state goes on past the session's latest one (a turn sent
+            # without the session id, or another session on the same path):
+            # it may be longer for this request, so match in full.
+            return None
         end = min(node.end, limit)
         if len(tokens) < node.end * _ITEMSIZE or tokens[
             : node.end * _ITEMSIZE
@@ -417,6 +429,19 @@ class SessionResolver:
                 break
         ranked = sorted(found.items(), key=lambda kv: (-kv[1], -kv[0].local))
         return tuple(Candidate(n, length) for n, length in ranked[:MAX_CANDIDATES])
+
+    def state_at(self, request: Request, end: int, exclude: NodeId | None = None) -> NodeId | None:
+        """A live state on this request's own path that resumes at exactly
+        `end`, if any: a new state there would duplicate it."""
+        namespace = self.namespace(request)
+        tokens = pack_request_tokens(request, 0, end)
+        path, matched = self._match(namespace, tokens, end)
+        if matched < end:
+            return None
+        for candidate in self._candidates(path, end):
+            if candidate.length == end and candidate.node_id != exclude:
+                return candidate.node_id
+        return None
 
     @staticmethod
     def _resume_length(node: _Node, reach: int) -> int:

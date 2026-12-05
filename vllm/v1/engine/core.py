@@ -222,7 +222,11 @@ class EngineCore:
             store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
             assert isinstance(store, SessionKVCacheManager)
             self.session_resolver = SessionResolver()
-            store.connect(self.session_resolver.apply, self.session_resolver.resolve)
+            store.connect(
+                self.session_resolver.apply,
+                self.session_resolver.resolve,
+                self.session_resolver.state_at,
+            )
             if address := os.environ.get("VLLM_SNAPSHOT_MAINTAINER"):
                 from vllm.v1.session.maintainer import (
                     EventPublisher,

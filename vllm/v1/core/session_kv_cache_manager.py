@@ -327,7 +327,9 @@ class SessionKVCacheManager(KVCacheManager):
         # Experiment knob: keep the state a session continued from, as the
         # first to evict, for later turns that diverge before the new one.
         # ("lru": kept in plain recency order, like any other state.)
-        self._keep_superseded = os.environ.get("VLLM_SESSION_KEEP_SUPERSEDED", "0")
+        # A state a later turn continued past stays cached, aging out by LRU
+        # like any other (forks and rewrites still resume from it).
+        self._keep_superseded = os.environ.get("VLLM_SESSION_KEEP_SUPERSEDED", "lru")
         self._superseded_lru = self._keep_superseded == "lru"
         self._keep_superseded = self._keep_superseded in ("1", "lru")
         # Experiment knob: save a state every this many prompt tokens in every
@@ -464,6 +466,10 @@ class SessionKVCacheManager(KVCacheManager):
         # Divergence points a request's prefill stopped at before moving on.
         self._stops: dict[str, int] = {}
         self._listeners: list[Callable[[StoreEvent], None]] = []
+        self._find_state: Callable[..., NodeId | None] | None = None
+        # Save a state only once per instance: a request reaching a position
+        # where an identical state is already saved uses that one.
+        self._dedup = os.environ.get("VLLM_SESSION_DEDUP", "1") == "1"
         self._rebind: Callable[[Request], SessionBinding] | None = None
         # The attach just handed to the scheduler, protected from eviction
         # only while that request allocates; after that the request holds the
@@ -512,9 +518,26 @@ class SessionKVCacheManager(KVCacheManager):
         self,
         listener: Callable[[StoreEvent], None],
         rebind: Callable[[Request], SessionBinding] | None = None,
+        find_state: Callable[..., NodeId | None] | None = None,
     ) -> None:
         self._listeners.append(listener)
         self._rebind = rebind
+        if find_state is not None:
+            # The resolver's state_at(): lets a request about to save a state
+            # find an identical one already saved (same namespace, path and
+            # position) and use it instead of saving a second copy.
+            self._find_state = find_state
+
+    def _duplicate_of(self, request: Request, end: int) -> "_Node | None":
+        if not self._dedup or self._find_state is None or not self.commit_points_only:
+            return None
+        node_id = self._find_state(request, end)
+        node = self.nodes.get(node_id) if node_id is not None else None
+        if node is None or end not in (node.commit_points or ()):
+            return None
+        self._count("dedup_states")
+        self._touch(node.node_id)
+        return node
 
     def _emit(self, make_event: Callable[[int], StoreEvent]) -> None:
         self.seq += 1
@@ -951,10 +974,14 @@ class SessionKVCacheManager(KVCacheManager):
             # The previous chunk stopped where this request diverges from
             # others, or where its prefill state must be saved; save a copy
             # of its state before this step advances it.
-            checkpoint = self._publish(request, boundary)
-            sealed = checkpoint is not None and self._seal(
-                request, checkpoint, boundary, copy=True
-            )
+            checkpoint = self._duplicate_of(request, boundary)
+            if checkpoint is not None:
+                sealed = True
+            else:
+                checkpoint = self._publish(request, boundary)
+                sealed = checkpoint is not None and self._seal(
+                    request, checkpoint, boundary, copy=True
+                )
             if not sealed:
                 self._seal_fallback("checkpoint", checkpoint is None)
             if sealed and self._anchor_hints and boundary in hinted_positions(request):
@@ -1255,7 +1282,25 @@ class SessionKVCacheManager(KVCacheManager):
             committed = None
             # Speculative tokens still in flight may be rejected.
             end = min(request.num_computed_tokens, request.num_tokens)
-            if request.status in _PUBLISHED and end > 0:
+            # (Not with NO_FINAL: the final state is dropped below, and a
+            # duplicate is someone else's.)
+            duplicate = (
+                self._duplicate_of(request, end)
+                if request.status in _PUBLISHED and end > 0 and not self._no_final
+                else None
+            )
+            if duplicate is not None:
+                committed = duplicate
+                own = self._own.get(request_id)
+                if (
+                    own is not None
+                    and own is not duplicate
+                    and own.node_id in self.nodes
+                    and not own.commit_points
+                ):
+                    # The request's own chunks were never sealed: unusable.
+                    self._remove(own)
+            elif request.status in _PUBLISHED and end > 0:
                 committed = self._publish(request, end)
                 if committed is None:
                     self._fallback("final_publish_failed")
@@ -1601,13 +1646,39 @@ class SessionKVCacheManager(KVCacheManager):
             self._count("admission_waits_for_reserve")
             return False
 
-        if self._num_reclaimable_blocks(deficit) < deficit:
-            return False
+        if self._num_reclaimable_blocks(deficit) < deficit and not (
+            self._cut_pending_tail()
+            and self._num_reclaimable_blocks(
+                deficit := num_blocks - self.block_pool.get_num_free_blocks()
+            )
+            >= deficit
+        ):
+            return deficit <= 0
         while (
             deficit := num_blocks - self.block_pool.get_num_free_blocks()
         ) > 0 and self._evict(deficit):
             pass
         return deficit <= 0
+
+    def _cut_pending_tail(self) -> bool:
+        """Last resort when nothing else frees enough: the state the request
+        being allocated resumes from is kept for it, but only up to where it
+        resumes -- past that, its blocks are of no use to this request, and
+        keeping them could leave it waiting forever (state + request larger
+        than the pool)."""
+        if self._pending is None:
+            return False
+        _, node, length = self._pending
+        if (
+            node.commit_points is not None
+            or node.node_id not in self.nodes
+            or node in self._own.values()
+            or node.end <= length
+        ):
+            return False
+        self._count("pending_tail_cut")
+        self._cut(node, length)
+        return True
 
     def _hold(self, blocks: list[KVCacheBlock]) -> None:
         """Take a node's reference on each of `blocks`."""
