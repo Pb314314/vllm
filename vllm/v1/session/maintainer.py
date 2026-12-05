@@ -4,9 +4,10 @@
 
 Every engine that runs a session KV store pushes its store events (states
 published, extended, truncated, requests finished, resets) to the maintainer.
-The maintainer mirrors each store's states in a radix tree, the same one the
-engine's own resolver keeps, and answers one question for a request's tokens:
-how many of them can each instance resume from. A router (SMG, or the
+The maintainer keeps the states of all stores in one radix tree (shared
+prefixes stored once, each state tagged with its store) and answers one
+question for a request's tokens: how many of them can each instance resume
+from, exactly as that instance's store would. A router (SMG, or the
 maintainer's own routing mode) uses the answer to pick the instance.
 
 Experiment version:
@@ -33,8 +34,15 @@ import zmq
 
 from vllm.logger import init_logger
 from vllm.v1.core.session_kv_cache_manager import _resume_length
-from vllm.v1.session.protocol import NodePublished, StoreEvent, StoreReset
-from vllm.v1.session.resolver import SessionResolver, _Node
+from vllm.v1.session.protocol import (
+    NodeExtended,
+    NodeId,
+    NodePublished,
+    NodeTruncated,
+    StoreEvent,
+    StoreReset,
+)
+from vllm.v1.session.resolver import MAX_CANDIDATES, SessionResolver, _Node
 
 logger = init_logger(__name__)
 
@@ -65,6 +73,7 @@ class EventPublisher:
         self._sock.send(
             pickle.dumps(("hello", self.stream, instance, alignment, lookahead))
         )
+        self.sent_seq = 0
         self._stop = threading.Event()
         self._beat = threading.Thread(
             target=self._heartbeat, name="snapshot-heartbeat", daemon=True
@@ -78,6 +87,7 @@ class EventPublisher:
         )
 
     def __call__(self, event: StoreEvent) -> None:
+        self.sent_seq = event.seq
         self._sock.send(pickle.dumps(("event", self.stream, event), protocol=5))
 
     def _heartbeat(self) -> None:
@@ -86,7 +96,9 @@ class EventPublisher:
         sock.setsockopt(zmq.LINGER, 0)
         sock.connect(self.address)
         while not self._stop.wait(HEARTBEAT_S):
-            sock.send(pickle.dumps(("beat", self.stream, self.instance)))
+            sock.send(
+                pickle.dumps(("beat", self.stream, self.instance, self.sent_seq))
+            )
         sock.close()
 
     def close(self) -> None:
@@ -94,47 +106,105 @@ class EventPublisher:
         self._sock.close()
 
 
-# ------------------------------------------------------------------ mirrors
-class MirrorResolver(SessionResolver):
-    """The engine resolver's tree, fed only by store events. It assigns no
-    sessions; it only answers how far a token sequence resumes."""
+# --------------------------------------------------------------- the tree
+class GlobalTree(SessionResolver):
+    """One radix tree over the states of every store. A state (node) belongs
+    to exactly one store: its NodeId's origin is drawn per store, so ids never
+    collide. Shared prefixes are stored once; a vertex lists every state whose
+    path runs through it, whichever store holds it. The tree assigns no
+    sessions; it only answers, per store, how far a token sequence resumes."""
 
-    def __init__(self, alignment: int = 1, lookahead: int = 0) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        self.alignment = alignment
-        self.lookahead = lookahead
+        self.owner: dict[NodeId, "_Stream"] = {}
 
-    def _insert(self, event: NodePublished) -> None:
+    def insert(self, stream: "_Stream", event: NodePublished) -> None:
         self.nodes[event.node_id] = _Node(
             event.end, event.commit_points, DEFAULT_NAMESPACE
         )
-        self.resume_anywhere = event.commit_points is None
+        self.owner[event.node_id] = stream
+        stream.nodes.add(event.node_id)
+        if event.commit_points is None:
+            self.resume_anywhere = True
         self._add_path(event.node_id, event.tokens)
 
-    def peek(self, tokens: bytes, limit: int) -> tuple[int, int]:
-        """(resumable length, matched length) for packed tokens."""
+    def remove(self, node_id: NodeId) -> None:
+        stream = self.owner.pop(node_id, None)
+        if stream is not None:
+            stream.nodes.discard(node_id)
+        self._truncate(node_id, 0, None)
+
+    def apply_event(self, stream: "_Stream", event: StoreEvent) -> None:
+        if isinstance(event, NodePublished):
+            self.insert(stream, event)
+        elif isinstance(event, NodeExtended):
+            if event.node_id in self.nodes:
+                self._extend(event)
+        elif isinstance(event, NodeTruncated):
+            if event.end == 0:
+                self.remove(event.node_id)
+            else:
+                self._truncate(event.node_id, event.end, event.commit_points)
+        elif isinstance(event, StoreReset):
+            self.drop(stream)
+
+    def drop(self, stream: "_Stream") -> None:
+        """Forget every state of one store (reset, resync, timeout)."""
+        for node_id in list(stream.nodes):
+            self.remove(node_id)
+
+    def peek(self, tokens: bytes, limit: int) -> tuple[dict["_Stream", int], int]:
+        """Per store: the length its store would resume (its candidates in
+        the order its own resolver ranks them, each rounded the way that store
+        rounds); and the matched length over all stores."""
         path, matched = self._match(DEFAULT_NAMESPACE, tokens, limit)
-        path, matched = self._live_match(path, matched)
-        for candidate in self._candidates(path, matched):
-            # The store's own rounding of a candidate.
-            node = self.nodes[candidate.node_id]
-            length = _resume_length(
-                node.end,
-                node.commit_points,
-                min(candidate.length - self.lookahead, limit),
-                self.alignment,
-            )
-            if length:
-                return length, matched
-        return 0, matched
+        found: dict[_Stream, dict[NodeId, int]] = {}
+
+        def offer(node_id: NodeId, length: int) -> None:
+            stream = self.owner[node_id]
+            mine = found.setdefault(stream, {})
+            if node_id not in mine and len(mine) < MAX_CANDIDATES:
+                mine[node_id] = length
+
+        for vertex in reversed(path):
+            reach = min(vertex.depth, matched)
+            if self.resume_anywhere:
+                for node_id in reversed(vertex.owners):
+                    node = self.nodes[node_id]
+                    if node.commit_points is None and node.end >= reach:
+                        offer(node_id, reach)
+            for node_id in reversed(vertex.ends):
+                length = self._resume_length(self.nodes[node_id], reach)
+                if length:
+                    offer(node_id, length)
+        hits: dict[_Stream, int] = {}
+        for stream, candidates in found.items():
+            ranked = sorted(candidates.items(), key=lambda kv: (-kv[1], -kv[0].local))
+            for node_id, length in ranked[:MAX_CANDIDATES]:
+                node = self.nodes[node_id]
+                rounded = _resume_length(
+                    node.end,
+                    node.commit_points,
+                    min(length - stream.lookahead, limit),
+                    stream.alignment,
+                )
+                if rounded:
+                    hits[stream] = rounded
+                    break
+        return hits, matched
 
 
-@dataclass
+@dataclass(eq=False)
 class _Stream:
     instance: str
-    mirror: MirrorResolver
+    alignment: int = 1
+    lookahead: int = 0
+    seq: int = 0
+    # Last seq the engine reports having sent (heartbeat): seq lag.
+    sent_seq: int = 0
     synced: bool = True
     last_seen: float = field(default_factory=time.monotonic)
+    nodes: set = field(default_factory=set)
 
 
 @dataclass
@@ -151,6 +221,7 @@ class SnapshotMaintainer:
 
     def __init__(self, decode_weight: float = 2048.0) -> None:
         self.streams: dict[int, _Stream] = {}
+        self.tree = GlobalTree()
         self.load: dict[str, _Load] = {}
         # Cost of one in-flight request, in prefill tokens: keeps decode load
         # and KV memory from piling onto the instance with the best hits.
@@ -169,41 +240,41 @@ class SnapshotMaintainer:
         stream = self.streams.get(stream_id)
         if kind == "hello":
             alignment, lookahead = message[3:5] if len(message) > 3 else (1, 0)
-            self.streams[stream_id] = _Stream(
-                message[2], MirrorResolver(alignment, lookahead)
-            )
+            if stream is not None:
+                self.tree.drop(stream)
+            self.streams[stream_id] = _Stream(message[2], alignment, lookahead)
             self.load.setdefault(message[2], _Load())
             logger.info("Snapshot stream %x from %s", stream_id, message[2])
             return
         if stream is None:
-            # Events from before this maintainer started: unusable until the
-            # engine restarts its stream.
-            if kind == "beat":
-                self.load.setdefault(message[2], _Load())
+            # A stream this maintainer never saw start (it restarted): unusable
+            # until the engine resends its states.
             return
         stream.last_seen = time.monotonic()
+        if kind == "beat":
+            if len(message) > 3:
+                stream.sent_seq = message[3]
+            return
         if kind != "event":
             return
         event = message[2]
         self.num_events += 1
         if not stream.synced:
             return
-        if event.seq != stream.mirror.seq + 1:
+        if event.seq != stream.seq + 1:
             self.num_gaps += 1
             stream.synced = False
+            self.tree.drop(stream)
             logger.warning(
-                "Snapshot stream %x of %s lost events (%d -> %d); ignoring it",
+                "Snapshot stream %x of %s lost events (%d -> %d); dropped its states",
                 stream_id,
                 stream.instance,
-                stream.mirror.seq,
+                stream.seq,
                 event.seq,
             )
             return
-        if isinstance(event, StoreReset):
-            stream.mirror.seq = event.seq
-            stream.mirror._reset(event.epoch)
-            return
-        stream.mirror.apply(event)
+        stream.seq = event.seq
+        self.tree.apply_event(stream, event)
 
     def expire(self) -> None:
         now = time.monotonic()
@@ -211,19 +282,18 @@ class SnapshotMaintainer:
             if now - stream.last_seen > STREAM_TIMEOUT_S:
                 logger.warning("Snapshot stream %x of %s timed out", stream_id,
                                stream.instance)
+                self.tree.drop(stream)
                 del self.streams[stream_id]
 
     # -------------------------------------------------------------- queries
     def lookup(self, tokens: bytes, limit: int) -> dict[str, tuple[int, int]]:
-        """instance -> (resumable length, matched length)."""
+        """instance -> (resumable length, matched length over all instances)."""
         start = time.perf_counter()
+        per_stream, matched = self.tree.peek(tokens, limit)
         hits: dict[str, tuple[int, int]] = {}
-        for stream in self.streams.values():
-            if not stream.synced:
-                continue
-            hit = stream.mirror.peek(tokens, limit)
-            if hit > hits.get(stream.instance, (0, 0)):
-                hits[stream.instance] = hit
+        for stream, length in per_stream.items():
+            if stream.synced and length > hits.get(stream.instance, (0, 0))[0]:
+                hits[stream.instance] = (length, matched)
         self.num_lookups += 1
         self.lookup_seconds += time.perf_counter() - start
         return hits
@@ -275,11 +345,13 @@ class SnapshotMaintainer:
                 f"{k:x}": {
                     "instance": s.instance,
                     "synced": s.synced,
-                    "seq": s.mirror.seq,
-                    "nodes": len(s.mirror.nodes),
+                    "seq": s.seq,
+                    "lag": max(0, s.sent_seq - s.seq),
+                    "nodes": len(s.nodes),
                 }
                 for k, s in self.streams.items()
             },
+            "tree_nodes": len(self.tree.nodes),
             "load": {k: vars(v) for k, v in self.load.items()},
             "events": self.num_events,
             "gaps": self.num_gaps,
