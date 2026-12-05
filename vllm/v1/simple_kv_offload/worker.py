@@ -270,10 +270,7 @@ class SimpleCPUOffloadWorker:
         fingerprint = {
             "model": model_config.model if model_config is not None else "",
             "kv_dtype": str(self.vllm_config.cache_config.cache_dtype),
-            "block_sizes": [
-                g.kv_cache_spec.block_size
-                for g in self.kv_cache_config.kv_cache_groups
-            ],
+            "block_sizes": [g.block_size for g in self.kv_cache_config.kv_cache_groups],
             "regions": [
                 [n, t.stride(0) * t.element_size()]
                 for n, t in unique_gpu_caches.items()
