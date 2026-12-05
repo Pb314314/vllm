@@ -222,6 +222,16 @@ class EngineCore:
             assert isinstance(store, SessionKVCacheManager)
             self.session_resolver = SessionResolver()
             store.connect(self.session_resolver.apply, self.session_resolver.resolve)
+            if address := os.environ.get("VLLM_SNAPSHOT_MAINTAINER"):
+                from vllm.v1.session.maintainer import EventPublisher
+
+                publisher = EventPublisher(
+                    address,
+                    os.environ.get("VLLM_SNAPSHOT_INSTANCE", ""),
+                    store.resume_alignment,
+                    store.draft_lookahead,
+                )
+                store.connect(publisher, self.session_resolver.resolve)
         self._initialize_effective_attention_block_size()
         self.use_spec_decode = vllm_config.speculative_config is not None
         self.check_for_draft_tokens = (
