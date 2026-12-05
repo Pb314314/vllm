@@ -224,9 +224,11 @@ class EngineCore:
             store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
             assert isinstance(store, SessionKVCacheManager)
             self.session_resolver = SessionResolver()
+            timing = os.environ.get("VLLM_SESSION_TIMING") == "1"
+            prof = store._step_profile
             store.connect(
-                self.session_resolver.apply,
-                self.session_resolver.resolve,
+                _timed(self.session_resolver.apply, "resolver_apply_ms", prof, timing),
+                _timed(self.session_resolver.resolve, "resolve_ms", prof, timing),
                 self.session_resolver.state_at,
             )
             if address := os.environ.get("VLLM_SNAPSHOT_MAINTAINER"):
@@ -247,7 +249,10 @@ class EngineCore:
                     load=scheduler_load(self.scheduler),
                     query_address=os.environ.get("VLLM_SNAPSHOT_MAINTAINER_QUERIES"),
                 )
-                store.connect(publisher, self.session_resolver.resolve)
+                store.connect(
+                    _timed(publisher, "publish_ms", prof, timing),
+                    _timed(self.session_resolver.resolve, "resolve_ms", prof, timing),
+                )
                 self.snapshot_publisher = publisher
                 if (input_queue := getattr(self, "input_queue", None)) is not None:
                     # A maintainer that asks for a resync gets the dump at
@@ -655,7 +660,15 @@ class EngineCore:
             )
 
         if self.session_resolver is not None:
-            request.session_binding = self.session_resolver.resolve(request)
+            if os.environ.get("VLLM_SESSION_TIMING") == "1":
+                import time as _time
+
+                t = _time.perf_counter()
+                request.session_binding = self.session_resolver.resolve(request)
+                prof = self.scheduler.kv_cache_manager._step_profile  # type: ignore[attr-defined]
+                prof["add_resolve_ms"] += 1e3 * (_time.perf_counter() - t)
+            else:
+                request.session_binding = self.session_resolver.resolve(request)
         self.scheduler.add_request(request)
         if self.session_resolver is not None:
             store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
@@ -3318,6 +3331,26 @@ def _time_scheduler(scheduler) -> None:
 
     wrap("schedule", "sched_ms")
     wrap("update_from_output", "update_ms")
+    # Engine-thread time outside the model: from the end of one
+    # update_from_output() to the next schedule() (input handling, aborts).
+    update = scheduler.update_from_output
+    schedule = scheduler.schedule
+    done_at = [None]
+
+    def update_marked(*args, **kwargs):
+        try:
+            return update(*args, **kwargs)
+        finally:
+            done_at[0] = _time.perf_counter()
+
+    def schedule_marked(*args, **kwargs):
+        if done_at[0] is not None:
+            profile["between_ms"] += 1e3 * (_time.perf_counter() - done_at[0])
+            done_at[0] = None
+        return schedule(*args, **kwargs)
+
+    scheduler.update_from_output = update_marked
+    scheduler.schedule = schedule_marked
     store = scheduler.kv_cache_manager
     for name in ("get_computed_blocks", "allocate_slots", "free", "_ensure_free_blocks", "_evict"):
         if not hasattr(store, name):
@@ -3333,3 +3366,18 @@ def _time_scheduler(scheduler) -> None:
 
         setattr(store, name, timed_store)
 
+
+def _timed(fn, key, profile, enabled):
+    """`fn`, adding its time to `profile[key]` (ms) when timing is enabled."""
+    if not enabled:
+        return fn
+    import time as _time
+
+    def timed(*args, **kwargs):
+        t = _time.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            profile[key] += 1e3 * (_time.perf_counter() - t)
+
+    return timed
