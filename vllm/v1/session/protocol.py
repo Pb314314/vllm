@@ -69,6 +69,10 @@ class NodePublished:
     # The client's session id of the publishing request, if any (a hint for
     # an external index, never trusted for content).
     session_id: str | None = None
+    # Over the wire only: `tokens` holds positions [base[1], end) and
+    # positions [0, base[1]) are those of state base[0] (already known to the
+    # receiver). Lets a long session's new state cost only its new tokens.
+    base: tuple | None = None
 
 
 @dataclass(frozen=True)

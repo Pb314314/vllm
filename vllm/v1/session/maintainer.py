@@ -25,6 +25,7 @@ Engine side: set VLLM_SNAPSHOT_MAINTAINER=tcp://host:port (the event address)
 and VLLM_SNAPSHOT_INSTANCE=<the URL a router sends this engine's requests to>.
 """
 
+import dataclasses
 import os
 import pickle
 import secrets
@@ -89,6 +90,7 @@ class EventPublisher:
         load: Callable[[], dict] | None = None,
         query_address: str | None = None,
         transport: Any = None,
+        base: Callable[[NodePublished], tuple | None] | None = None,
     ) -> None:
         """`transport` (tests): an object with send(message) and
         ask(query) -> reply, used instead of ZMQ sockets and the heartbeat
@@ -100,6 +102,8 @@ class EventPublisher:
         self.lookahead = lookahead
         self._dump = dump
         self._load = load
+        # resolver_base(): send a new state as its delta from a known one.
+        self._base = base
         self.sent_seq = 0
         self.num_resyncs = 0
         self._resync = threading.Event()
@@ -150,6 +154,12 @@ class EventPublisher:
             self._send_dump(event.seq)
             return
         self.sent_seq = event.seq
+        if self._base is not None and isinstance(event, NodePublished):
+            base = self._base(event)
+            if base is not None:
+                event = dataclasses.replace(
+                    event, tokens=event.tokens[base[1] * 4 :], base=base
+                )
         self._send(("event", self.stream, event))
 
     def resync_now(self) -> None:
@@ -270,6 +280,32 @@ def resolver_dump(resolver: SessionResolver) -> Callable[[], tuple[list, list]]:
     return dump
 
 
+def resolver_base(resolver: SessionResolver) -> Callable[[NodePublished], tuple | None]:
+    """For a state the engine's resolver has just inserted: the live state it
+    shares the longest prefix with, and that length -- so the publisher sends
+    only the new tokens. Everything the resolver holds (but ghosts) the
+    maintainer holds too, at the same event."""
+
+    def base(event: NodePublished) -> tuple | None:
+        node = resolver.nodes.get(event.node_id)
+        if node is None or node.terminal is None:
+            return None
+        best = None
+        vertex = node.terminal
+        while vertex is not None and best is None:
+            for other in reversed(vertex.owners):
+                if other == event.node_id or other in resolver.ghosts:
+                    continue
+                shared = min(resolver.nodes[other].end, vertex.depth, event.end)
+                if best is None or shared > best[1]:
+                    best = (other, shared)
+            vertex = vertex.parent
+        # Not worth it for a short shared prefix.
+        return best if best is not None and best[1] >= 256 else None
+
+    return base
+
+
 def scheduler_load(scheduler: Any) -> Callable[[], dict]:
     """Requests waiting and running, and the prompt tokens still to prefill
     (read from another thread: a racy but harmless snapshot)."""
@@ -305,6 +341,16 @@ class GlobalTree(SessionResolver):
         self.on_remove = on_remove
 
     def insert(self, stream: "_Stream", event: NodePublished) -> None:
+        if event.base is not None:
+            base_id, length = event.base
+            base_node = self.nodes.get(base_id)
+            if base_node is None or self.owner.get(base_id) is not stream or base_node.end < length:
+                # Out of step with this engine: the caller drops the stream
+                # and the engine resyncs.
+                raise ValueError(f"unknown base state {base_id} for a delta")
+            event = dataclasses.replace(
+                event, tokens=self.path_of(base_id)[: length * 4] + event.tokens, base=None
+            )
         namespace = event.namespace if event.namespace is not None else DEFAULT_NAMESPACE
         self.nodes[event.node_id] = _Node(event.end, event.commit_points, namespace)
         self.owner[event.node_id] = stream
@@ -535,8 +581,13 @@ class SnapshotMaintainer:
         stream.seq = event.seq
         if isinstance(event, RequestFinished):
             self._on_finished(stream, event)
-        else:
+            return
+        try:
             self.tree.apply_event(stream, event)
+        except ValueError as e:
+            # A delta against a state this view lacks: out of step.
+            self.num_gaps += 1
+            self.drop_stream(stream_id, str(e))
 
     def _retire(self, stream_id: int) -> None:
         stream = self.streams.pop(stream_id)

@@ -19,6 +19,7 @@ from vllm.v1.session.maintainer import (
     EventPublisher,
     SnapshotMaintainer,
     pack,
+    resolver_base,
     resolver_dump,
 )
 
@@ -63,6 +64,7 @@ class World:
             h.store.resume_alignment,
             h.store.draft_lookahead,
             dump=resolver_dump(h.resolver),
+            base=resolver_base(h.resolver),
             transport=self.link,
         )
         h.store.connect(publisher, h.resolver.resolve)

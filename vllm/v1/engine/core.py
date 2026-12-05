@@ -226,6 +226,7 @@ class EngineCore:
             if address := os.environ.get("VLLM_SNAPSHOT_MAINTAINER"):
                 from vllm.v1.session.maintainer import (
                     EventPublisher,
+                    resolver_base,
                     resolver_dump,
                     scheduler_load,
                 )
@@ -236,6 +237,7 @@ class EngineCore:
                     store.resume_alignment,
                     store.draft_lookahead,
                     dump=resolver_dump(self.session_resolver),
+                    base=resolver_base(self.session_resolver),
                     load=scheduler_load(self.scheduler),
                     query_address=os.environ.get("VLLM_SNAPSHOT_MAINTAINER_QUERIES"),
                 )

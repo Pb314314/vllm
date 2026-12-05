@@ -3,12 +3,18 @@
 """The maintainer's per-instance answer must equal what each engine's store
 then reuses."""
 
+import dataclasses
 import pickle
 import random
 
 import pytest
 
-from vllm.v1.session.maintainer import PROTOCOL_VERSION, SnapshotMaintainer, pack
+from vllm.v1.session.maintainer import (
+    PROTOCOL_VERSION,
+    SnapshotMaintainer,
+    pack,
+    resolver_base,
+)
 from vllm.v1.session.protocol import NodeId, NodePublished, StoreReset
 
 from .test_session_kv_cache import Harness
@@ -18,14 +24,23 @@ def _hello(stream, instance, alignment=1, lookahead=0, base_seq=0):
     return ("hello", stream, instance, alignment, lookahead, base_seq, PROTOCOL_VERSION)
 
 
+DELTAS: list[int] = []
+
+
 def _attach(h: Harness, maintainer: SnapshotMaintainer, instance: str) -> None:
     stream = random.getrandbits(63)
     maintainer.on_message(
         _hello(stream, instance, h.store.resume_alignment, h.store.draft_lookahead)
     )
 
+    base = resolver_base(h.resolver)
+
     def forward(event):
-        # Through pickle, as on the wire.
+        # Through pickle, as on the wire; new states as deltas, as the
+        # engine's publisher sends them.
+        if isinstance(event, NodePublished) and (b := base(event)) is not None:
+            event = dataclasses.replace(event, tokens=event.tokens[b[1] * 4 :], base=b)
+            DELTAS.append(b[1])
         maintainer.on_message(pickle.loads(pickle.dumps(("event", stream, event))))
 
     h.store.connect(forward, h.resolver.resolve)
@@ -274,3 +289,31 @@ def test_lost_router_does_not_leave_load_forever(monkeypatch):
     assert maintainer.load["a"].inflight == 0
     assert maintainer.load["a"].pending_prefill == 0
     assert not maintainer.inflight_requests
+
+
+def test_new_states_travel_as_deltas():
+    """A growing session's states are sent as deltas from its previous state;
+    the maintainer rebuilds the full path, and answers stay exact."""
+    DELTAS.clear()
+    maintainer = SnapshotMaintainer()
+    h = Harness(hybrid=True)
+    _attach(h, maintainer, "a")
+    tokens = list(range(100, 700))
+    for turn in range(5):
+        request, cached = _turn(h, tokens)
+        tokens = list(request.all_token_ids) + [turn] * 200
+        predicted = _predicted(maintainer, "a", tokens)
+        request = h.add(tokens, max_tokens=2)
+        h.step()
+        assert predicted == h.cached[request.request_id] > 0
+        h.run(request)
+    assert len(DELTAS) >= 3 and max(DELTAS) >= 1000
+
+
+def test_a_delta_against_an_unknown_state_drops_the_stream():
+    maintainer = SnapshotMaintainer()
+    maintainer.on_message(_hello(1, "a"))
+    event = NodePublished(1, NodeId(9, 9), 300, pack([1] * 44), (300,), "r", base=(NodeId(9, 1), 256))
+    maintainer.on_message(("event", 1, event))
+    assert maintainer.num_gaps == 1
+    assert maintainer.beat(1, "a", 1, None) == "resync"
