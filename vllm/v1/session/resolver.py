@@ -11,6 +11,8 @@ store it can only be more optimistic (the store rejects dead references), never
 wrong.
 """
 
+from __future__ import annotations
+
 import enum
 import hashlib
 import os
@@ -18,8 +20,8 @@ import time
 from array import array
 from collections.abc import Hashable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from vllm.v1.request import Request
 from vllm.v1.session.protocol import (
     Candidate,
     NodeExtended,
@@ -31,7 +33,11 @@ from vllm.v1.session.protocol import (
     StoreEvent,
     StoreReset,
 )
-from vllm.v1.utils import tensor_data
+
+if TYPE_CHECKING:
+    # Not at runtime: the snapshot maintainer imports this module and must
+    # start without torch.
+    from vllm.v1.request import Request
 
 MAX_CANDIDATES = 4
 # Evicted session states remembered as ghosts, oldest dropped first.
@@ -80,6 +86,8 @@ def pack_request_tokens(request: Request, start: int, end: int) -> bytes:
         keys = array("i", request.all_token_ids[start:end])
     embeds = request.prompt_embeds
     if embeds is not None:
+        from vllm.v1.utils import tensor_data
+
         is_token = request.prompt_is_token_ids
         for pos in range(start, min(end, len(embeds))):
             if is_token is None or not is_token[pos]:

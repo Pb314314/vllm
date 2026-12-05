@@ -114,3 +114,15 @@ class StoreReset:
 
 
 StoreEvent = NodePublished | NodeExtended | NodeTruncated | RequestFinished | StoreReset
+
+
+def resume_length(
+    end: int, commit_points: tuple[int, ...] | None, length: int, alignment: int
+) -> int:
+    """Longest position <= `length` a store resumes a state at: a commit
+    point, or (no commit points) any position rounded down to `alignment`.
+    The store and every index that predicts it use this one rule."""
+    if commit_points is None:
+        length = min(length, end)
+        return length - length % alignment
+    return max((c for c in commit_points if c <= length), default=0)

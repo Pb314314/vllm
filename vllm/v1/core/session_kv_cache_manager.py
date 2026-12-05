@@ -53,6 +53,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.session.protocol import (
+    resume_length,
     NodeExtended,
     NodeId,
     NodePublished,
@@ -176,13 +177,7 @@ def _namespace(request: Request) -> tuple:
     return (request.cache_salt, lora)
 
 
-def _resume_length(
-    end: int, commit_points: tuple[int, ...] | None, length: int, alignment: int
-) -> int:
-    if commit_points is None:
-        length = min(length, end)
-        return length - length % alignment
-    return max((c for c in commit_points if c <= length), default=0)
+_resume_length = resume_length
 
 
 class SessionKVCacheManager(KVCacheManager):

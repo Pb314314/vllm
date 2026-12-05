@@ -34,7 +34,6 @@ from dataclasses import dataclass, field
 import zmq
 
 from vllm.logger import init_logger
-from vllm.v1.core.session_kv_cache_manager import _resume_length
 from vllm.v1.session.protocol import (
     NodeExtended,
     NodeId,
@@ -44,6 +43,7 @@ from vllm.v1.session.protocol import (
     StoreEvent,
     StoreReset,
 )
+from vllm.v1.session.protocol import resume_length as _resume_length
 from vllm.v1.session.resolver import MAX_CANDIDATES, SessionResolver, _Node
 
 logger = init_logger(__name__)
@@ -53,6 +53,8 @@ HEARTBEAT_S = 1.0
 # Bumped when the event or query messages change; a stream that speaks
 # another version is refused rather than misread.
 PROTOCOL_VERSION = 2
+# Longest stretch of event processing before queries get a turn.
+EVENT_BATCH_S = 0.005
 # A stream whose engine sent nothing for this long is dropped with its states.
 STREAM_TIMEOUT_S = 15.0
 
@@ -408,6 +410,7 @@ class SnapshotMaintainer:
         self.sessions: dict[tuple, NodeId] = {}
         self.cursor_of: dict[NodeId, set] = {}
         self.last_hint: str | None = None
+        self.num_event_bytes = 0
         self.num_refused = 0
         self.num_dumps = 0
         self.num_resync_requests = 0
@@ -682,6 +685,7 @@ class SnapshotMaintainer:
                 for k, v in self.load.items()
             },
             "events": self.num_events,
+            "event_bytes": self.num_event_bytes,
             "gaps": self.num_gaps,
             "lookups": self.num_lookups,
             "lookup_ms_mean": 1e3 * self.lookup_seconds / max(1, self.num_lookups),
@@ -719,14 +723,19 @@ def serve(event_address: str, query_address: str, decode_weight: float) -> None:
     last_expire = time.monotonic()
     while True:
         ready = dict(poller.poll(1000))
-        # Events first: answers then reflect everything that arrived.
+        # Events first, so answers reflect what has arrived -- but in bounded
+        # batches: under a burst, queries and heartbeats must not wait behind
+        # the whole backlog (a starved heartbeat would look like a dead
+        # engine).
         if events in ready:
-            while True:
+            batch_end = time.monotonic() + EVENT_BATCH_S
+            while time.monotonic() < batch_end:
                 try:
                     raw = events.recv(zmq.NOBLOCK)
                 except zmq.Again:
                     break
                 maintainer.on_message(pickle.loads(raw))
+                maintainer.num_event_bytes += len(raw)
         if queries in ready:
             while True:
                 try:
