@@ -246,9 +246,6 @@ def copy_blocks(
     if n == 0:
         return
 
-    assert _batch_memcpy is not None, "build_params() must run before copy_blocks()"
-    fn, _ = _batch_memcpy
-
     src_ids = np.array(src_block_ids, dtype=np.uint64)
     dst_ids = np.array(dst_block_ids, dtype=np.uint64)
 
@@ -259,7 +256,24 @@ def copy_blocks(
         params.dst_bases[:, None] + dst_ids[None, :] * params.bpb[:, None]
     ).ravel()
     sz_all = np.repeat(params.bpb, n)
-    total = n * params.num_layers
+    copy_ranges(src_all, dst_all, sz_all, params)
+
+
+def copy_ranges(
+    src_all: np.ndarray,
+    dst_all: np.ndarray,
+    sz_all: np.ndarray,
+    params: BatchMemcpyParams,
+) -> None:
+    """Copy byte ranges (uint64 addresses and sizes) on `params`' stream."""
+    assert _batch_memcpy is not None, "build_params() must run before copies"
+    fn, _ = _batch_memcpy
+    src_all = np.ascontiguousarray(src_all, dtype=np.uint64)
+    dst_all = np.ascontiguousarray(dst_all, dtype=np.uint64)
+    sz_all = np.ascontiguousarray(sz_all, dtype=np.uint64)
+    total = len(sz_all)
+    if total == 0:
+        return
 
     # Chunk on ROCm: hipMemcpyBatchAsync faults above 8192 descriptors/call.
     # CUDA is uncapped (max_desc == 0) and issues a single call.
