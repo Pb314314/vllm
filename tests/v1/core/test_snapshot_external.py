@@ -131,15 +131,26 @@ def test_forged_and_stale_candidates_cost_only_hits():
     # 4. Another engine's answer (its stream): ignored.
     _, cached = engines["b"].turn(victim + [1] * 50, payload=good, cache_salt="tenant-a")
     assert cached == 0
-    # 5. Garbage: ignored.
-    for junk in ({"stream": "x"}, {"stream": a.stream, "c": [["x", 1, 2]]}):
-        request = a.add(victim + [1] * 50, payload=junk, cache_salt="tenant-a") if (
-            junk.get("stream") == "x"
-        ) else None
-        if request is not None:
-            a.h.step()
-            assert a.h.cached[request.request_id] == 0
-            a.h.run(request)
+    # 5. Garbage (with this engine's stream, so it gets past the stream
+    # check): counted as malformed, computed from scratch, never raises.
+    junks = (
+        {"stream": "x"},
+        {"stream": a.stream, "c": [["x", 1, 2]]},
+        {"stream": a.stream, "c": [[1, 2]]},
+        {"stream": a.stream, "c": 5},
+        {"stream": a.stream, "c": [], "m": "far"},
+        {"stream": a.stream, "c": [], "o": [[None, 1, 2]]},
+        {"stream": a.stream, "c": [], "s": [["a", "b", "c"]]},
+        {"stream": a.stream, "c": [[10**30, 1, 2]]},
+        [1, 2, 3],
+    )
+    malformed = a.index.num_malformed
+    for junk in junks:
+        request = a.add(victim + [1] * 50, payload=junk, cache_salt="tenant-a")
+        a.h.step()
+        assert a.h.cached[request.request_id] == 0, junk
+        a.h.run(request)
+    assert a.index.num_malformed - malformed >= len(junks) - 1
     # The real owner still resumes.
     _, cached = a.turn(victim + [1] * 50, cache_salt="tenant-a")
     assert cached > 0

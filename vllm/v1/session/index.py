@@ -256,11 +256,12 @@ class SnapshotIndex:
         candidates: list[Candidate] = []
         match_length = 0
         overshoot: tuple = ()
-        if payload is not None:
+        parsed = self._parse(payload) if payload is not None else None
+        if parsed is not None:
+            raw_candidates, raw_match, raw_overshoot, raw_states = parsed
             self.num_bindings += 1
-            for origin, local, length in payload.get("c", ())[:MAX_CANDIDATES]:
-                node_id = NodeId(int(origin), int(local))
-                length = cut(min(int(length), request.num_prompt_tokens))
+            for node_id, length in raw_candidates:
+                length = cut(min(length, request.num_prompt_tokens))
                 if length <= 0:
                     continue
                 self.num_candidates += 1
@@ -271,15 +272,15 @@ class SnapshotIndex:
             # How far the request's prefix agrees with states here, and the
             # states it stops at or inside of: both from the maintainer, and
             # only steer where new states are saved, never what is reused.
-            match_length = cut(min(int(payload.get("m", 0)), request.num_prompt_tokens))
+            match_length = cut(max(0, min(raw_match, request.num_prompt_tokens)))
             overshoot = tuple(
-                (NodeId(int(o), int(lo)), int(over))
-                for o, lo, over in payload.get("o", ())
-                if NodeId(int(o), int(lo)) in self.entries
+                (node_id, over)
+                for node_id, over in raw_overshoot
+                if node_id in self.entries
             )
             states: dict[int, list[NodeId]] = {}
-            for o, lo, end in payload.get("s", ()):
-                states.setdefault(int(end), []).append(NodeId(int(o), int(lo)))
+            for node_id, end in raw_states:
+                states.setdefault(end, []).append(node_id)
             if states:
                 self.request_states[request.request_id] = states
         if candidates:
@@ -290,6 +291,29 @@ class SnapshotIndex:
         return SessionBinding(
             epoch, 0, tuple(candidates), seq, match_length, overshoot
         )
+
+    def _parse(self, payload: dict) -> tuple | None:
+        """The payload's fields as typed values, or None (counted as malformed:
+        the request computes from scratch) if any is not well formed. Never
+        raises: the payload comes from outside the engine."""
+        try:
+            candidates = [
+                (NodeId(int(o), int(lo)), int(n))
+                for o, lo, n in list(payload.get("c", ()))[:MAX_CANDIDATES]
+            ]
+            match = int(payload.get("m", 0))
+            overshoot = [
+                (NodeId(int(o), int(lo)), int(over))
+                for o, lo, over in payload.get("o", ())
+            ]
+            states = [
+                (NodeId(int(o), int(lo)), int(end))
+                for o, lo, end in payload.get("s", ())
+            ]
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            self.num_malformed += 1
+            return None
+        return candidates, match, overshoot, states
 
     def _payload(self, request: Request, raw: Any = None) -> dict | None:
         if raw is None:
