@@ -230,7 +230,6 @@ class EngineCore:
             self.session_index = SnapshotIndex()
             store.connect(
                 _timed(self.session_index.apply, "index_apply_ms", prof, timing),
-                None,
                 self.session_index.state_at,
             )
             if address := os.environ.get("VLLM_SNAPSHOT_MAINTAINER"):
