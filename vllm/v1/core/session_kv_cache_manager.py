@@ -2362,6 +2362,28 @@ class SessionKVCacheManager(KVCacheManager):
             self._refresh_stats()
         return self._usage
 
+    def snapshot_state(self, node_id: NodeId) -> str:
+        """The lifecycle state of a snapshot, from the store's tables (see
+        docs/design/session_kv_cache.md): writing, prompt_end (a running
+        request's prompt-end state), attached (a running request resumed it),
+        reserved (a queued request will), superseded (demoted, unused since),
+        idle, offloaded (only on the host tier) or gone."""
+        if node_id not in self.nodes:
+            if self.host is not None and node_id in self.host.offloaded:
+                return "offloaded"
+            return "gone"
+        if any(n.node_id == node_id for n in self._own.values()):
+            return "writing"
+        if node_id in self._prompt_end.values():
+            return "prompt_end"
+        if any(n.node_id == node_id for n, _ in self._resumed.values()):
+            return "attached"
+        if node_id in self._waiting.values():
+            return "reserved"
+        if node_id in self._demoted:
+            return "superseded"
+        return "idle"
+
     def session_stats(self) -> dict[str, int]:
         held = {b.block_id for n in self.nodes.values() for g in n.blocks for b in g}
         return {
