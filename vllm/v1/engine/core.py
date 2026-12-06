@@ -221,40 +221,22 @@ class EngineCore:
         if os.environ.get("VLLM_SESSION_TIMING") == "1":
             _time_scheduler(self.scheduler)
         if vllm_config.cache_config.session_cache:
-            from vllm.v1.session.index import SnapshotIndex
+            from vllm.v1.session.engine import connect_engine
 
             store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
             assert isinstance(store, SessionKVCacheManager)
-            timing = os.environ.get("VLLM_SESSION_TIMING") == "1"
-            prof = store._step_profile
-            self.session_index = SnapshotIndex()
-            store.connect(
-                _timed(self.session_index.apply, "index_apply_ms", prof, timing),
-                self.session_index.state_at,
-            )
-            if address := os.environ.get("VLLM_SNAPSHOT_MAINTAINER"):
-                from vllm.v1.session.maintainer import EventPublisher, scheduler_load
-
-                publisher = EventPublisher(
-                    address,
-                    os.environ.get("VLLM_SNAPSHOT_INSTANCE", ""),
-                    store.resume_alignment,
-                    store.draft_lookahead,
-                    dump=self.session_index.dump,
-                    base=self.session_index.base,
-                    load=scheduler_load(self.scheduler),
-                    query_address=os.environ.get("VLLM_SNAPSHOT_MAINTAINER_QUERIES"),
+            # EngineCoreProc made its input queue before this.
+            input_queue = getattr(self, "input_queue", None)
+            wake = (
+                None
+                if input_queue is None
+                else lambda: input_queue.put_nowait(
+                    (EngineCoreRequestType.WAKEUP, None)
                 )
-                store.connect(_timed(publisher, "publish_ms", prof, timing))
-                self.snapshot_publisher = publisher
-                self.session_index.stream = publisher.stream
-                if (input_queue := getattr(self, "input_queue", None)) is not None:
-                    # A maintainer that asks for a resync gets the dump at
-                    # once, even from an idle engine (no store event to wait
-                    # for). EngineCoreProc made the queue before this.
-                    publisher.wake = lambda: input_queue.put_nowait(
-                        (EngineCoreRequestType.WAKEUP, None)
-                    )
+            )
+            self.session_index, self.snapshot_publisher = connect_engine(
+                store, self.scheduler, wake
+            )
         self._initialize_effective_attention_block_size()
         self.use_spec_decode = vllm_config.speculative_config is not None
         self.check_for_draft_tokens = (
@@ -3354,19 +3336,3 @@ def _time_scheduler(scheduler) -> None:
                 profile[_key] += 1e3 * (_time.perf_counter() - t)
 
         setattr(store, name, timed_store)
-
-
-def _timed(fn, key, profile, enabled):
-    """`fn`, adding its time to `profile[key]` (ms) when timing is enabled."""
-    if not enabled:
-        return fn
-    import time as _time
-
-    def timed(*args, **kwargs):
-        t = _time.perf_counter()
-        try:
-            return fn(*args, **kwargs)
-        finally:
-            profile[key] += 1e3 * (_time.perf_counter() - t)
-
-    return timed
