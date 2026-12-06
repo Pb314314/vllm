@@ -954,6 +954,15 @@ def answer(maintainer: SnapshotMaintainer, query: tuple):
         return maintainer.route(*query[1:])
     if op == "lookup":
         return maintainer.lookup(*query[1:])
+    if op == "bind":
+        # ("bind", instance, tokens, limit, namespace): one instance's
+        # candidates, no routing (the frontend of a single server).
+        _, instance, tokens, limit, namespace = query
+        if not isinstance(tokens, bytes) or len(tokens) % 4:
+            raise ValueError("tokens must be packed int32 bytes")
+        return maintainer.binding_for(
+            instance, tokens, max(0, min(int(limit), len(tokens) // 4)), tuple(namespace)
+        )
     if op == "first":
         maintainer.first_output(query[1])
         return None

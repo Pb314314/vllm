@@ -188,6 +188,24 @@ class AsyncLLM(EngineClient):
             admission_stats=self.admission_stats,
         )
 
+        # Snapshot maintainer (session cache without a resolver in the
+        # engine): started here with VLLM_SNAPSHOT_MAINTAINER=auto, before the
+        # engine processes, which inherit its addresses.
+        self._snapshot_queries = None
+        if vllm_config.cache_config.session_cache:
+            from vllm.v1.session.frontend import (
+                SnapshotQueryClient,
+                start_local_maintainer,
+            )
+
+            if client_addresses and os.environ.get("VLLM_SNAPSHOT_MAINTAINER") == "auto":
+                logger.warning(
+                    "VLLM_SNAPSHOT_MAINTAINER=auto needs a single API server; "
+                    "run a maintainer and set its address instead"
+                )
+            elif start_local_maintainer():
+                self._snapshot_queries = SnapshotQueryClient()
+
         # EngineCore (starts the engine in background process).
         # Hand the renderer to the client so it can start the frontend MM
         # warmup only after engine-core fork (the why is in
@@ -595,6 +613,9 @@ class AsyncLLM(EngineClient):
 
         # Register locally before the first await so concurrent tasks see this request.
         self.output_processor.add_request(request, prompt, parent_req, index, queue)
+
+        if self._snapshot_queries is not None:
+            await self._snapshot_queries.attach(request)
 
         # Add the EngineCoreRequest to EngineCore (separate process).
         await self.engine_core.add_request_async(request)
