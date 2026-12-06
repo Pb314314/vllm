@@ -1298,10 +1298,9 @@ def _reply_dropping_turns(h: Harness, extra: list[int], max_tokens: int) -> Requ
     )
 
 
-@NOT_REBOUND
 def test_preempted_hybrid_request_resumes_its_own_prompt_end():
     """A preempted request's prompt-end state is no longer protected, and the
-    request, re-resolved, resumes from it instead of its session's cursor."""
+    request resumes from it (its own state: no maintainer answer needed)."""
     h = Harness(hybrid=True)
     third = _reply_dropping_turns(h, list(range(300, 500)), max_tokens=50)
     for _ in range(4):

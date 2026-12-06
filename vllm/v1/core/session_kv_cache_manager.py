@@ -21,6 +21,7 @@ Invariants:
      holds one reference on each of its blocks.
 """
 
+import dataclasses
 import functools
 import math
 import os
@@ -57,6 +58,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.session.protocol import (
     resume_length,
+    Candidate,
     NodeExtended,
     NodeId,
     IMPORTED,
@@ -1075,6 +1077,32 @@ class SessionKVCacheManager(SessionEviction, SessionDiagnostics, KVCacheManager)
         self._emit(lambda seq: NodeExtended(seq, node.node_id, start, end, tokens))
         return node
 
+    def _rebind_to_own_states(self, request: Request, session: RequestSession) -> None:
+        """A preempted request will resume from states it saved itself: they
+        hold its own tokens by construction, so they need no check and no
+        matching. Put them among its candidates, longest first."""
+        binding = request.session_binding
+        if binding is None:
+            return
+        own: dict[NodeId, int] = {}
+        if session.prompt_end is not None and session.prompt_end in self.nodes:
+            own[session.prompt_end] = self.nodes[session.prompt_end].end
+        if session.resumed is not None:
+            snapshot, position = session.resumed
+            if snapshot.node_id in self.nodes and position > 0:
+                own[snapshot.node_id] = max(own.get(snapshot.node_id, 0), position)
+        own = {n: e for n, e in own.items() if 0 < e <= request.num_tokens}
+        if not own:
+            return
+        merged = [Candidate(n, e) for n, e in own.items()] + [
+            c for c in binding.candidates if c.node_id not in own
+        ]
+        merged.sort(key=lambda c: -c.length)
+        request.session_binding = dataclasses.replace(
+            binding, candidates=tuple(merged)
+        )
+        self._count("preempted_rebound_own")
+
     def free(self, request: Request) -> None:
         request_id = request.request_id
         session = self._req(request_id)
@@ -1250,6 +1278,7 @@ class SessionKVCacheManager(SessionEviction, SessionDiagnostics, KVCacheManager)
                 # Preempted in the step that scheduled it (priority policy):
                 # the chunk it just published will never be computed.
                 self._cut(own, computed)
+            self._rebind_to_own_states(request, session)
         # A preempted request's chunks (and prompt-end state) stay published
         # but unprotected, as with prefix caching; it re-attaches to them like
         # any new request.
