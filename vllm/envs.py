@@ -66,6 +66,8 @@ if TYPE_CHECKING:
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
     VLLM_XLA_USE_SPMD: bool = False
     VLLM_WORKER_MULTIPROC_METHOD: Literal["fork", "spawn"] = "fork"
+    VLLM_SESSION_STRICT: bool = False
+    VLLM_SESSION_OCCUPANCY_S: float = 0.0
     VLLM_ASSETS_CACHE: str = os.path.join(VLLM_CACHE_ROOT, "assets")
     VLLM_ASSETS_CACHE_MODEL_CLEAN: bool = False
     VLLM_IMAGE_FETCH_TIMEOUT: int = 5
@@ -951,6 +953,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Use dedicated multiprocess context for workers.
     # Both spawn and fork work
+    # Session KV cache: raise instead of logging when the store fails to save a
+    # state for any reason but memory pressure or a format limit.
+    "VLLM_SESSION_STRICT": lambda: os.getenv("VLLM_SESSION_STRICT", "0") == "1",
+    # Session KV cache: log block pool occupancy, per-step scheduling and
+    # session pressure every this many seconds (0 = off).
+    "VLLM_SESSION_OCCUPANCY_S": lambda: float(
+        os.getenv("VLLM_SESSION_OCCUPANCY_S", "0")
+    ),
     "VLLM_WORKER_MULTIPROC_METHOD": env_with_choices(
         "VLLM_WORKER_MULTIPROC_METHOD", "fork", ["spawn", "fork"]
     ),

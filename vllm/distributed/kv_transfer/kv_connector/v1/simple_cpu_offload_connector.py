@@ -37,6 +37,7 @@ from vllm.v1.simple_kv_offload.metrics import (
     SimpleCPUOffloadPromMetrics,
     SimpleCPUOffloadStats,
 )
+from vllm.v1.simple_kv_offload.session_scheduler import SessionOffloadScheduler
 from vllm.v1.simple_kv_offload.worker import (
     SimpleCPUOffloadWorker,
 )
@@ -45,7 +46,7 @@ if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.attention.backend import AttentionMetadata
     from vllm.v1.core.block_pool import BlockPool
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -54,7 +55,7 @@ logger = init_logger(__name__)
 # Default CPU capacity: 8 GB
 DEFAULT_CPU_CAPACITY_BYTES = 8 * (1024**3)
 
-VALID_KV_OFFLOAD_BACKENDS = ("cpu", "disk")
+VALID_KV_OFFLOAD_BACKENDS = ("cpu", "disk", "mooncake")
 # Keys that only apply to the disk backend, warned about under "cpu".
 _DISK_ONLY_KEYS = (
     "disk_path",
@@ -158,10 +159,27 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 )
             disk_path = None
 
-        self.scheduler_manager: SimpleCPUOffloadScheduler | None = None
+        self.scheduler_manager: (
+            SimpleCPUOffloadScheduler | SessionOffloadScheduler | None
+        ) = None
         self.worker_handler: SimpleCPUOffloadWorker | None = None
+        session_cache = vllm_config.cache_config.session_cache
+        if session_cache and (disk_mode or lazy_offload):
+            raise ValueError(
+                "--session-cache supports the CPU offload backend in eager mode only"
+            )
+        # Mooncake: session snapshots in a Mooncake store; cpu_bytes_to_use
+        # sizes the host staging, mooncake_capacity_bytes the snapshots.
+        mooncake_mode = kv_offload_backend == "mooncake"
+        if mooncake_mode and not session_cache:
+            raise ValueError('kv_offload_backend="mooncake" needs --session-cache')
+        snapshot_capacity_bytes = (
+            int(extra_config.get("mooncake_capacity_bytes", 64 * (1024**3)))
+            if mooncake_mode
+            else None
+        )
 
-        if not enable_prefix_caching:
+        if not enable_prefix_caching and not session_cache:
             logger.warning(
                 "Detected prefix caching disabled, disabling CPU offload "
                 "since it requires prefix caching."
@@ -185,7 +203,16 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 num_cpu_blocks,
             )
 
-        if role == KVConnectorRole.SCHEDULER:
+        if role == KVConnectorRole.SCHEDULER and session_cache:
+            assert kv_cache_config is not None
+            self.scheduler_manager = SessionOffloadScheduler(
+                vllm_config,
+                kv_cache_config,
+                cpu_capacity_per_rank,
+                num_cpu_blocks,
+                snapshot_capacity_bytes,
+            )
+        elif role == KVConnectorRole.SCHEDULER:
             from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 
             assert kv_cache_config is not None
@@ -215,6 +242,7 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 use_page_cache=use_page_cache,
                 num_cpu_blocks=num_cpu_blocks,
                 cpu_hugepage_size=cpu_hugepage_size,
+                mooncake_config=extra_config if mooncake_mode else None,
             )
 
     # --- Worker-side methods ---
@@ -280,6 +308,11 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         return None
 
     # --- Scheduler-side methods ---
+
+    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
+        super().bind_kv_cache_manager(kv_cache_manager)
+        if isinstance(self.scheduler_manager, SessionOffloadScheduler):
+            self.scheduler_manager.bind_kv_cache_manager(kv_cache_manager)
 
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         if self.scheduler_manager is not None:

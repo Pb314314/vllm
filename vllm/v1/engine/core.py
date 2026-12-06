@@ -76,6 +76,10 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.session_kv_cache_manager import (
+    SessionKVCacheManager,
+    validate_session_request,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     get_kv_cache_kind,
@@ -210,6 +214,29 @@ class EngineCore:
             block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
         )
+        # Session cache: the engine matches nothing. Requests arrive with the
+        # maintainer's candidates, which the index only checks.
+        self.session_index = None
+        self.snapshot_publisher = None
+        if os.environ.get("VLLM_SESSION_TIMING") == "1":
+            _time_scheduler(self.scheduler)
+        if vllm_config.cache_config.session_cache:
+            from vllm.v1.session.engine import connect_engine
+
+            store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
+            assert isinstance(store, SessionKVCacheManager)
+            # EngineCoreProc made its input queue before this.
+            input_queue = getattr(self, "input_queue", None)
+            wake = (
+                None
+                if input_queue is None
+                else lambda: input_queue.put_nowait(
+                    (EngineCoreRequestType.WAKEUP, None)
+                )
+            )
+            self.session_index, self.snapshot_publisher = connect_engine(
+                store, self.scheduler, wake
+            )
         self._initialize_effective_attention_block_size()
         self.use_spec_decode = vllm_config.speculative_config is not None
         self.check_for_draft_tokens = (
@@ -252,7 +279,18 @@ class EngineCore:
         self.request_block_hasher: Callable[[Request], list[BlockHash]] | None = None
         # Lets frontends hash prompt blocks; see EngineCoreRequest.block_hashes.
         self.prefix_hash_config: PrefixHashConfig | None = None
-        if vllm_config.cache_config.enable_prefix_caching or kv_connector is not None:
+        kv_events = vllm_config.kv_events_config
+        if (
+            vllm_config.cache_config.enable_prefix_caching
+            or kv_connector is not None
+            # The session KV cache reports KV events under prefix caching's
+            # block hashes.
+            or (
+                vllm_config.cache_config.session_cache
+                and kv_events is not None
+                and kv_events.enable_kv_cache_events
+            )
+        ):
             caching_hash_fn = get_hash_fn_by_name(
                 vllm_config.cache_config.prefix_caching_hash_algo
             )
@@ -597,7 +635,15 @@ class EngineCore:
                 "Disabling ECTransfer for this request."
             )
 
+        if self.session_index is not None:
+            store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
+            request.session_binding = self.session_index.binding(
+                request, store.epoch, store._publish_seq
+            )
         self.scheduler.add_request(request)
+        if self.session_index is not None:
+            store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
+            store.note_waiting(request)
         if request.abort_immediately:
             # Immediately abort so the connector's request_finished hook runs
             # to free any pre-admission KV-transfer resources.
@@ -911,6 +957,14 @@ class EngineCore:
 
     def shutdown(self):
         logger.debug_once("[shutdown] EngineCore: tearing down local resources")
+        index = getattr(self, "session_index", None)
+        if index is not None:
+            store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
+            logger.info(
+                "Session KV cache stats: index %s, store %s",
+                index.stats(),
+                store.session_stats(),
+            )
         self.structured_output_manager.clear_backend()
         if self.model_executor:
             self.model_executor.shutdown()
@@ -964,6 +1018,20 @@ class EngineCore:
         return self.scheduler.reset_prefix_cache(
             reset_running_requests, reset_connector
         )
+
+    def release_sessions(
+        self, session_ids: list[str], cache_salt: str | None = None
+    ) -> int:
+        """Free the session KV states of the given client session ids, which
+        the caller knows have ended, among requests sent with `cache_salt`
+        and no LoRA adapter. Blocks other states share stay with them, and a
+        state a running request still writes goes once it stops. Returns the
+        number of blocks freed now."""
+        if self.session_index is None:
+            return 0
+        store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
+        released = self.session_index.release(session_ids, (cache_salt, None))
+        return store.release(released)
 
     def reset_encoder_cache(self) -> None:
         """Reset the encoder cache to invalidate all cached encoder outputs.
@@ -1317,6 +1385,8 @@ class EngineCore:
         req = Request.from_engine_core_request(
             request, self.request_block_hasher, frontend_hashes
         )
+        if self.session_index is not None:
+            validate_session_request(req)
         if req.use_structured_output:
             # Note on thread safety: no race condition.
             # `grammar_init` is only invoked in input processing thread. For
@@ -2010,6 +2080,8 @@ class EngineCoreProc(EngineCore):
     ) -> None:
         """Dispatch request from client."""
         if request_type == EngineCoreRequestType.WAKEUP:
+            if self.snapshot_publisher is not None:
+                self.snapshot_publisher.resync_now()
             return
         elif request_type == EngineCoreRequestType.ADD:
             req, request_wave = request
@@ -3199,3 +3271,68 @@ class EngineCoreActor(EngineCoreActorMixin, EngineCoreProc):
             collect_stats,
             engine_index=dp_rank,
         )
+
+
+def _time_scheduler(scheduler) -> None:
+    """Debug knob VLLM_SESSION_TIMING=1: add the engine thread's time in
+    schedule() and update_from_output(), and the time between schedule()
+    calls, to the session store's per-step log (milliseconds per step)."""
+    import time as _time
+
+    profile = getattr(scheduler.kv_cache_manager, "_step_profile", None)
+    if profile is None:
+        return
+    last = [None]
+
+    def wrap(name, key):
+        inner = getattr(scheduler, name)
+
+        def timed(*args, **kwargs):
+            t = _time.perf_counter()
+            if key == "sched_ms":
+                if last[0] is not None:
+                    profile["cycle_ms"] += 1e3 * (t - last[0])
+                last[0] = t
+            try:
+                return inner(*args, **kwargs)
+            finally:
+                profile[key] += 1e3 * (_time.perf_counter() - t)
+
+        setattr(scheduler, name, timed)
+
+    wrap("schedule", "sched_ms")
+    wrap("update_from_output", "update_ms")
+    # Engine-thread time outside the model: from the end of one
+    # update_from_output() to the next schedule() (input handling, aborts).
+    update = scheduler.update_from_output
+    schedule = scheduler.schedule
+    done_at = [None]
+
+    def update_marked(*args, **kwargs):
+        try:
+            return update(*args, **kwargs)
+        finally:
+            done_at[0] = _time.perf_counter()
+
+    def schedule_marked(*args, **kwargs):
+        if done_at[0] is not None:
+            profile["between_ms"] += 1e3 * (_time.perf_counter() - done_at[0])
+            done_at[0] = None
+        return schedule(*args, **kwargs)
+
+    scheduler.update_from_output = update_marked
+    scheduler.schedule = schedule_marked
+    store = scheduler.kv_cache_manager
+    for name in ("get_computed_blocks", "allocate_slots", "free", "_ensure_free_blocks", "_evict"):
+        if not hasattr(store, name):
+            continue
+        inner_store = getattr(store, name)
+
+        def timed_store(*args, _inner=inner_store, _key=f"{name.strip('_')}_ms", **kwargs):
+            t = _time.perf_counter()
+            try:
+                return _inner(*args, **kwargs)
+            finally:
+                profile[_key] += 1e3 * (_time.perf_counter() - t)
+
+        setattr(store, name, timed_store)

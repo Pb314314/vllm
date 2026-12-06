@@ -36,6 +36,18 @@ class SimpleCPUOffloadMetadata(KVConnectorMetadata):
     # Whether any requests were preempted this step and need flush pending transfers.
     need_flush: bool = False
 
+    # Session cache in an external snapshot store (kv_offload_backend
+    # "mooncake"): this step's stores (snapshot id, end, [(group, index, GPU
+    # block, staging block)]) under store_event, loads (snapshot id, [(group,
+    # index, GPU block)]) under load_event, and snapshots to delete.
+    snapshot_stores: list[tuple[str, int, list[tuple[int, int, int, int]]]] = field(
+        default_factory=list
+    )
+    snapshot_loads: list[tuple[str, list[tuple[int, int, int]]]] = field(
+        default_factory=list
+    )
+    snapshot_removes: list[str] = field(default_factory=list)
+
 
 @dataclass
 class SimpleCPUOffloadWorkerMetadata(KVConnectorWorkerMetadata):
@@ -48,6 +60,9 @@ class SimpleCPUOffloadWorkerMetadata(KVConnectorWorkerMetadata):
     """
 
     completed_store_events: dict[int, int]
+    # Snapshots this worker failed to store or load, reported no later than
+    # the completion of their transfer.
+    failed_snapshots: list[str] = field(default_factory=list)
 
     def aggregate(
         self, other: "KVConnectorWorkerMetadata"
@@ -56,4 +71,7 @@ class SimpleCPUOffloadWorkerMetadata(KVConnectorWorkerMetadata):
         merged = dict(self.completed_store_events)
         for k, v in other.completed_store_events.items():
             merged[k] = merged.get(k, 0) + v
-        return SimpleCPUOffloadWorkerMetadata(completed_store_events=merged)
+        return SimpleCPUOffloadWorkerMetadata(
+            completed_store_events=merged,
+            failed_snapshots=self.failed_snapshots + other.failed_snapshots,
+        )

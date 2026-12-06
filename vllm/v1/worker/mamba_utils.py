@@ -3,6 +3,7 @@
 import dataclasses
 from typing import Any, cast
 
+import numpy as np
 import torch
 
 from vllm.logger import init_logger
@@ -1229,3 +1230,37 @@ class MambaSpecDecodeGPUContext:
             SKIP_TEMPORAL_STATE_COPY=self.replayssm is not None,
             TEMPORAL_TILES=_TEMPORAL_TILES,
         )
+
+
+def copy_accepted_mamba_states(
+    kv_cache_config: KVCacheConfig,
+    forward_context: dict[str, Any],
+    copy_funcs: MambaStateCopyFuncsByType,
+    copies: list[tuple[int, tuple[int, ...], int, int]],
+) -> None:
+    """Rebuild each `(group_id, state_block_ids, num_accepted_tokens, dst)`
+    state into block `dst`, read as the next speculative step would read it."""
+    from vllm.v1.worker.utils import copy_memory_runs
+
+    runs: list[tuple[int, int, int]] = []
+    device = None
+    for group_id, block_ids, num_accepted_tokens, dst in copies:
+        group = kv_cache_config.kv_cache_groups[group_id]
+        for layer_name in group.layer_names:
+            layer = forward_context[layer_name]
+            state_copy_funcs = _get_mamba_gpu_state_copy_funcs(
+                _get_mamba_spec_for_layer(group, layer_name), layer, copy_funcs
+            )
+            for state, copy_func in zip(layer.kv_cache, state_copy_funcs):
+                spec = copy_func(state, list(block_ids), 0, num_accepted_tokens)
+                runs.append(
+                    (
+                        spec.start_addr,
+                        state[dst].data_ptr(),
+                        spec.num_elements * state.element_size(),
+                    )
+                )
+                device = state.device
+    if runs:
+        assert device is not None
+        copy_memory_runs(np.array(runs, dtype=np.int64).T.copy(), device)

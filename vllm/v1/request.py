@@ -31,6 +31,7 @@ from vllm.v1.utils import ConstantList
 if TYPE_CHECKING:
     from vllm.lora.request import LoRARequest
     from vllm.v1.core.kv_cache_utils import BlockHash
+    from vllm.v1.session.protocol import SessionBinding
 
 
 @dataclass(slots=True)
@@ -193,6 +194,10 @@ class Request:
         self.last_sched_seq = 0
 
         self.spec_token_ids: list[int] = []
+        # The position whose recurrent state the first speculative state block
+        # holds after the last applied step (later blocks hold the next
+        # positions); None when unknown (a stale output).
+        self.spec_state_start: int | None = 0
         self.num_computed_tokens = 0
         self.cache_salt: str | None = cache_salt
 
@@ -210,6 +215,8 @@ class Request:
         # trace_headers
         self.trace_headers = trace_headers
         self.session_id = session_id
+        # Session cache: the candidates the engine checked for this request.
+        self.session_binding: SessionBinding | None = None
         self.kv_hints = kv_hints
 
         # True if this request is scheduled as a non-final prefill chunk.
@@ -219,6 +226,11 @@ class Request:
         # in the (sparse) prefix cache; 0 means none. Set at admission for
         # hybrid/Mamba models when a shared prefix is detected (Marconi-style).
         self.shared_prefix_boundary = 0
+        # Session KV cache, hybrid models: when nonzero, the prefill also
+        # saves its recurrent state at multiples of this many tokens.
+        self.checkpoint_block = 0
+        # ... and at these prompt positions (session cache KV hints).
+        self.checkpoint_positions: tuple[int, ...] = ()
         # DeepSeek-V4.1 only: SWA bounded replay. The request holds no
         # sliding-window KV below this position; 0 when nothing replays.
         self.replay_start = 0

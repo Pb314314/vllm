@@ -908,6 +908,21 @@ def resolve_kv_cache_block_sizes(
     logger.info_once("kv cache group sizes %s", tuple(group_block_sizes))
     logger.info_once("kv lcm block sizes %s", scheduler_block_size)
 
+    kv_events = vllm_config.kv_events_config
+    if (
+        cache_config.session_cache
+        and kv_events is not None
+        and kv_events.enable_kv_cache_events
+    ):
+        # The session KV cache hashes blocks only to report KV events, for
+        # the attention groups, as prefix caching reports them.
+        sizes = [
+            block_size
+            for group, block_size in zip(groups, group_block_sizes)
+            if not is_mamba_group(group)
+        ] or group_block_sizes
+        return scheduler_block_size, math.gcd(*sizes)
+
     # Block hashes are only consumed by prefix caching and KV connectors
     # (P/D, offloading); when neither is active, keep hash_block_size equal
     # to the scheduler block size.

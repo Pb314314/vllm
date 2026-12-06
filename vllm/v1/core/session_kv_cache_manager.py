@@ -1,0 +1,1556 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Physical side of session KV reuse: a set of independent committed states.
+
+A node is one state: it holds every block a request needs to resume at path
+positions up to `end`, starting from position 0. Nodes share blocks only by
+reference count, never by structure, so any node can be evicted without
+affecting another, and a node's blocks are directly the block table of a
+request resuming it. The store never matches requests or hashes blocks: the
+snapshot maintainer (outside the engine) names the candidate nodes, the
+engine's index compares their tokens with the request's, and the store only
+checks that the node still holds that position.
+
+Invariants:
+  1. Only the store publishes nodes, from the blocks of the request that
+     computed them.
+  2. A published node never changes except by truncating its tail. Only the
+     publishing request may still write its tail block, and only past `end`.
+     A request resuming inside a block gets a private copy of it.
+  3. A block returns to the pool only when its `ref_cnt` reaches 0; each node
+     holds one reference on each of its blocks.
+"""
+
+import dataclasses
+import functools
+import math
+import os
+import secrets
+import time
+from collections import Counter, OrderedDict
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import vllm.envs as envs
+from vllm.config import VllmConfig
+from vllm.distributed.kv_events import BlockRemoved
+from vllm.logger import init_logger
+from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_utils import (
+    ExternalBlockHash,
+    KVCacheBlock,
+    KVCacheBlockCopy,
+    maybe_convert_block_hash,
+    resolve_block_hashes,
+)
+from vllm.v1.core.session_diagnostics import SessionDiagnostics
+from vllm.v1.core.session_eviction import SessionEviction
+from vllm.v1.core.session_host_tier import SessionHostTier
+from vllm.v1.core.session_snapshot import NO_SESSION, RequestSession, Snapshot
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
+from vllm.v1.request import Request, RequestStatus
+from vllm.v1.session.protocol import (
+    resume_length,
+    Candidate,
+    NodeExtended,
+    NodeId,
+    IMPORTED,
+    NodePublished,
+    NodeTruncated,
+    RequestFinished,
+    StoreEvent,
+    StoreReset,
+)
+from vllm.v1.session.tokens import pack_request_tokens
+
+_COMMITTED = (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED)
+# Aborted requests (including stop strings, which the frontend aborts) still
+# computed valid KV; they publish it without advancing their session.
+_PUBLISHED = (*_COMMITTED, RequestStatus.FINISHED_ABORTED)
+# Provisional: the longest shared span a hybrid divergence must have before
+# it is saved, for models whose attention block is larger than this.
+_MAX_CHECKPOINT_GAP = 256
+
+
+logger = init_logger(__name__)
+
+# KV hint action carrying prompt positions to keep a state at (the end of a
+# chat's system message), set by the chat frontend.
+SESSION_CHECKPOINT_HINT = "session_checkpoint"
+
+
+def hinted_positions(request: Request) -> tuple[int, ...]:
+    hints = request.kv_hints
+    if hints is None:
+        return ()
+    return tuple(
+        sorted(
+            {
+                int(p)
+                for action in hints.actions
+                if action.action_type == SESSION_CHECKPOINT_HINT
+                for p in action.payload.get("positions", ())
+            }
+        )
+    )
+
+
+# Longest prompt tail (generation prompt) a prompt-end state skips.
+_MAX_PROMPT_TAIL = 64
+
+
+def validate_session_cache_config(vllm_config: VllmConfig) -> None:
+    unsupported = {
+        "encoder-decoder models": vllm_config.model_config.is_encoder_decoder,
+    }
+    found = [name for name, present in unsupported.items() if present]
+    if found:
+        raise ValueError(f"Session KV cache does not support {', '.join(found)} yet")
+
+
+def validate_session_request(request: Request) -> None:
+    if request.resumable:
+        raise ValueError("Session KV cache does not support streaming input yet")
+
+
+def _namespace(request: Request) -> tuple:
+    """Who may reuse a state (as `index.namespace_of`)."""
+    lora = request.lora_request.lora_name if request.lora_request else None
+    return (request.cache_salt, lora)
+
+
+class SessionKVCacheManager(SessionEviction, SessionDiagnostics, KVCacheManager):
+    """Session KV cache: whole snapshots instead of hashed blocks. Eviction
+    lives in `SessionEviction`, counters and inspection in
+    `SessionDiagnostics`; per-snapshot and per-request state on the records
+    in `session_snapshot`."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        if kwargs.get("enable_caching"):
+            raise ValueError("Session KV cache replaces prefix caching")
+        super().__init__(*args, **kwargs)
+        self._positional_groups: dict[int, bool] = {}
+        managers = self.coordinator.single_type_managers
+        # Groups that opt out of prefix caching (windows rebuilt by bounded
+        # replay, and ring buffers outside hybrid models) are per-request
+        # scratch that nodes never hold, as with prefix caching.
+        supported = (
+            FullAttentionManager,
+            SlidingWindowManager,
+            MambaManager,
+            CircularBufferManager,
+        )
+        if any(type(m) not in supported for m in managers):
+            raise ValueError(
+                "Session KV cache supports full, sliding-window, ring-buffer and "
+                "Mamba layers only; got "
+                f"{sorted({type(m).__name__ for m in managers})}"
+            )
+        # Mamba state and a sliding window are both state that moves on as a
+        # request computes: a node keeps it only at commit points (a copy of
+        # the Mamba state; references to the window's blocks), so these models
+        # resume at commit points, and full-attention-only models anywhere.
+        self.commit_points_only = any(
+            isinstance(m, MambaManager) or self._windowed(m) for m in managers
+        )
+        # A ring buffer (the open group of a compressed cache, e.g.
+        # GLM-5.3-Flash's indexer tail) is empty at multiples of the
+        # compression ratio, so states saved there need no ring: it stays
+        # per-request scratch, and a state costs no extra page (each ring
+        # block takes a whole page of the shared pool). Resumes then round
+        # down to the ratio (a few tokens recomputed). Saving the ring makes
+        # any position resumable (experiment knob VLLM_SESSION_SAVE_RING=1).
+        self._ring_groups = [
+            g
+            for g, m in enumerate(managers)
+            if self.commit_points_only
+            and isinstance(m, CircularBufferManager)
+            and os.environ.get("VLLM_SESSION_SAVE_RING", "0") == "1"
+        ]
+        # With speculative decoding, the state after the last verified token
+        # lives in whichever speculative block the acceptance count selects,
+        # so a hybrid request saves its state where its prefill ends instead
+        # of where it stops.
+        self.speculative_state = any(
+            isinstance(m, MambaManager) and m.num_speculative_blocks for m in managers
+        )
+        # EAGLE-style draft KV at a position also depends on the next
+        # `draft_lookahead` tokens. Resuming without them costs draft
+        # acceptance, never output correctness (the target model verifies);
+        # attention-only models give up the few tokens, as prefix caching does,
+        # while hybrid models resume exactly at their saved states.
+        self.draft_lookahead = (
+            0 if self.commit_points_only else kwargs.get("num_hash_lookahead_tokens", 0)
+        )
+        self.block_sizes = [m.block_size for m in managers]
+        self._window_groups = [g for g, m in enumerate(managers) if self._windowed(m)]
+        positional = [
+            m.block_size
+            for m in managers
+            if self._positional(m) and not self._stateful(m)
+        ] or [m.block_size for m in managers if self._positional(m)]
+        # A divergence checkpoint costs one recurrent state block. Require the
+        # shared span to cover an attention block (the same memory), capped at
+        # _MAX_CHECKPOINT_GAP so hybrid models with very large blocks still
+        # share common system prompts; shorter spans (such as a chat
+        # template's header) are recomputed.
+        self.min_checkpoint_gap = min(*positional, _MAX_CHECKPOINT_GAP)
+        # A hybrid prefill of a prefix no state holds also saves states at
+        # multiples of the attention block, as prefix caching does, so a
+        # request sharing only part of it (a system prompt) resumes at the
+        # same block-aligned position prefix caching would.
+        self.checkpoint_block = (
+            max(positional)
+            if self.commit_points_only
+            and os.environ.get("VLLM_SESSION_ALIGNED_CHECKPOINTS", "1") == "1"
+            else 0
+        )
+        # Attention-only models resume at block boundaries and recompute the
+        # rest of the block, which is cheaper than copying it. Hybrid models
+        # must resume exactly at a commit point, copying the boundary blocks.
+        self.resume_alignment = math.lcm(*positional)
+        # Compressed caches (`tokens_per_state > 1`, e.g. DeepSeek V4.1 and
+        # GLM-5.3 indexers) finish a state only at a multiple of the ratio;
+        # the open group lives in per-request scratch. A hybrid state saved
+        # elsewhere could not be resumed, so commit points are multiples of
+        # every ratio. Attention-only resumes are block aligned, which blocks
+        # (whole numbers of states) already satisfy.
+        all_ratios = [
+            spec.tokens_per_state
+            for group, m in zip(self.kv_cache_config.kv_cache_groups, managers)
+            if self._positional(m) and not self._stateful(m)
+            for spec in group.kv_cache_specs.values()
+        ]
+        ratios = [r for r in all_ratios if isinstance(r, int)]
+        if len(ratios) != len(all_ratios):
+            raise ValueError("Session KV cache needs whole-token compression ratios")
+        # A saved ring holds the open group, so states then need no alignment.
+        self.commit_alignment = 1 if self._ring_groups else math.lcm(1, *ratios)
+        assert all(
+            m.block_size % self.commit_alignment == 0
+            for m in managers
+            if self._positional(m) and not self._stateful(m)
+        )
+        # A hybrid request's own final state is unusable when it sits in a
+        # speculative block or off the commit alignment, so it also saves a
+        # state where its prefill ends (rounded down to the alignment).
+        # A speculative request's final state is rebuilt from its speculative
+        # blocks (`_final_accepted`); dim-first conv states are not.
+        self.final_speculative_state = (
+            self.speculative_state
+            and not is_conv_state_dim_first()
+            and os.environ.get("VLLM_SESSION_SPEC_FINAL_STATE", "1") == "1"
+        )
+        if self.speculative_state and not self.final_speculative_state:
+            logger.warning(
+                "Session KV cache: a hybrid request's final state cannot be "
+                "saved under speculative decoding with this configuration "
+                "(dim-first conv state layout or VLLM_SESSION_SPEC_FINAL_STATE"
+                "=0); each turn recomputes the previous reply."
+            )
+        self.save_at_prefill_end = self.commit_points_only and (
+            self.speculative_state or self.commit_alignment > 1
+        )
+        # Hybrid models otherwise save the prompt end too, until a session
+        # shows which state its next turns resume from (experiment knob).
+        self.save_prompt_end = (
+            self.commit_points_only
+            and os.environ.get("VLLM_SESSION_SAVE_PROMPT_END", "1") == "1"
+        )
+        # Experiment knob: never keep a turn's final state (reply end); keep
+        # its prompt-end state instead, as prefix caching would.
+        self._no_final = self.commit_points_only and (
+            os.environ.get("VLLM_SESSION_NO_FINAL", "0") == "1"
+        )
+        # A state a newer one superseded (the session continued past it)
+        # stays for turns that rewrite later context, but first in line for
+        # eviction: kept in recency order it would crowd out other sessions'
+        # resume states.
+
+        self.epoch = 0
+        self.seq = 0
+        self._publish_seq = 0
+        self._origin = secrets.randbits(63)
+        self._next_node_id = 1
+        # Least recently used first.
+        self.nodes: OrderedDict[NodeId, Snapshot] = OrderedDict()
+        # Debug knob: log block pool occupancy every this many seconds.
+        self._occupancy_interval = envs.VLLM_SESSION_OCCUPANCY_S
+        self._next_occupancy = 0.0
+        # Per-interval scheduling profile logged with the occupancy (same knob).
+        self._step_profile: Counter[str] = Counter()
+        self._usage = 0.0
+        self._idle_blocks = 0
+        self._stats_at = -math.inf
+        # Blocks reported in KV cache events: their hash and group.
+        self._reported: dict[int, tuple[ExternalBlockHash, int]] = {}
+        self._pressure: dict[str, float] = {}
+        self._debug_counts: dict[str, int] = {}
+        self._clock = time.monotonic
+        # Offloaded snapshots (host tier only): their records, for when they
+        # come back.
+        self.offloaded: dict[NodeId, Snapshot] = {}
+        # Block-aligned checkpoints made for new prefixes and how many were
+        # resumed from (`Snapshot.aligned`: not yet).
+        self._aligned_made = 0
+        self._aligned_used = 0
+        self._aligned_asks = 0
+        # Tests and model bring-up: any unexpected fallback is an error.
+        self._strict = envs.VLLM_SESSION_STRICT
+        self._seal_failure = ""
+        # Per queued or running request: what the store tracks for it.
+        self.requests: dict[str, RequestSession] = {}
+        # A hybrid request saves a prompt-end state and a final state: the
+        # next turn resumes from one (the final one if it kept the reply, the
+        # prompt-end one if its template dropped reasoning); the other goes.
+        # Which kind each request resumed from (`RequestSession.lineage`)
+        # tells which its session's next turns most likely take.
+        # Engine-wide: which kind turns resumed from lately (one chat template
+        # usually serves every session), for first turns with no lineage.
+        self._resumed_kinds: Counter[str] = Counter()
+        # Engine-wide: how many trailing prompt tokens later turns dropped.
+        self._prompt_tails: Counter[tuple[int, ...]] = Counter()
+        self._listeners: list[Callable[[StoreEvent], None]] = []
+        self._find_state: Callable[..., NodeId | None] | None = None
+        # The attach just handed to the scheduler, protected from eviction
+        # only while that request allocates; after that the request holds the
+        # blocks itself. Like prefix caching, a waiting request's match never
+        # keeps running requests from growing.
+        self._pending: tuple[str, Snapshot, int] | None = None
+        # Checkpoints whose recurrent state is copied with this step's
+        # batched block copies: not a copy source until the step is sent.
+        self._unsettled: set[NodeId] = set()
+        # Their recurrent state blocks before the copy, by group.
+        self._copy_sources: dict[NodeId, dict[int, list[KVCacheBlock]]] = {}
+        # Speculative final states rebuilt with this step's block copies:
+        # `(group, speculative blocks, num_accepted_tokens, destination)`.
+        self._state_copies: list[tuple[int, list[KVCacheBlock], int, KVCacheBlock]] = []
+        self._sent_state_copies: list[tuple[int, tuple[int, ...], int, int]] = []
+        # States of released sessions that a running request still writes,
+        # removed once it stops.
+        self._orphans: set[NodeId] = set()
+        # Number of nodes referencing each block.
+        self._held: Counter[int] = Counter()
+        # This step only: tokens each request had computed before the chunk
+        # scheduled this step, in case it is preempted before the step is
+        # sent.
+        self._scheduled_from: dict[str, int] = {}
+
+        self.num_attached_requests = 0
+        self.num_attached_tokens = 0
+        self.num_stale_bindings = 0
+        self.num_evicted_blocks = 0
+        # Host memory as a second tier (with a CPU offload connector).
+        self.host: SessionHostTier | None = None
+
+    # ------------------------------------------------------- request records
+    def _req(self, request_id: str) -> RequestSession:
+        """The request's record (read-only `NO_SESSION` if none)."""
+        return self.requests.get(request_id, NO_SESSION)
+
+    def _open(self, request_id: str) -> RequestSession:
+        """The request's record, created if new (for writing)."""
+        session = self.requests.get(request_id)
+        if session is None:
+            session = self.requests[request_id] = RequestSession()
+        return session
+
+    def _owned(self) -> Iterator[Snapshot]:
+        """Snapshots running requests write."""
+        return (r.own for r in self.requests.values() if r.own is not None)
+
+    def _queued_states(self) -> list[NodeId]:
+        """States queued requests are bound to, in queue order."""
+        return [r.waiting for r in self.requests.values() if r.waiting is not None]
+
+    def _prompt_end_states(self) -> set[NodeId]:
+        return {
+            r.prompt_end for r in self.requests.values() if r.prompt_end is not None
+        }
+
+    def attach_host_tier(self, host: SessionHostTier) -> None:
+        host.bind(self)
+        self.host = host
+
+    def connect(
+        self,
+        listener: Callable[[StoreEvent], None],
+        find_state: Callable[..., NodeId | None] | None = None,
+    ) -> None:
+        self._listeners.append(listener)
+        if find_state is not None:
+            # The index's state_at(): lets a request about to save a state
+            # find an identical one already saved (same namespace, path and
+            # position) and use it instead of saving a second copy.
+            self._find_state = find_state
+
+    def _duplicate_of(self, request: Request, end: int) -> "Snapshot | None":
+        if self._find_state is None or not self.commit_points_only:
+            return None
+        node_id = self._find_state(request, end)
+        node = self.nodes.get(node_id) if node_id is not None else None
+        if node is None or end not in (node.commit_points or ()):
+            return None
+        self._count("dedup_states")
+        self._touch(node.node_id)
+        return node
+
+    def _emit(self, make_event: Callable[[int], StoreEvent]) -> None:
+        self.seq += 1
+        event = make_event(self.seq)
+        if self.host is not None and (
+            isinstance(event, (NodePublished, NodeExtended))
+            or (isinstance(event, NodeTruncated) and event.end > 0)
+        ):
+            self.host.mark_dirty(event.node_id)
+        for listener in self._listeners:
+            listener(event)
+
+    # ------------------------------------------------------------------ attach
+    def prefix_cache_lookup_enabled(self, request: Request) -> bool:
+        return request.prefix_cache_hit_limit != 0
+
+    def get_num_cached_tokens(self, request: Request) -> int:
+        return 0
+
+    def get_computed_blocks(
+        self, request: Request, max_cache_hit_length: int | None = None
+    ) -> tuple[KVCacheBlocks, int, int]:
+        self._pending = None
+        if self._req(request.request_id).awaiting_reload:
+            self._open(request.request_id).awaiting_reload = False
+        binding = request.session_binding
+        if not self.prefix_cache_lookup_enabled(request) or binding is None:
+            return self.empty_kv_cache_blocks, 0, 0
+        if binding.epoch != self.epoch:
+            self.num_stale_bindings += 1
+            return self.empty_kv_cache_blocks, 0, 0
+
+        limit = request.get_max_cache_hit_length(max_cache_hit_length)
+        found = None
+        for candidate in binding.candidates:
+            node = self.nodes.get(candidate.node_id)
+            if node is None and self._awaits_reload(request, candidate, limit):
+                return self.empty_kv_cache_blocks, 0, 0
+            if node is None or (
+                node.node_id in self._unsettled
+                and node.node_id not in self._copy_sources
+            ):
+                continue
+            length = node.resume_length(
+                min(candidate.length - self.draft_lookahead, limit),
+                self.resume_alignment,
+            )
+            if length:
+                found = (node, length)
+                break
+        else:
+            if binding.candidates:
+                self.num_stale_bindings += 1
+        if found is not None and found[0].demoted:
+            # A demoted state used again: what keeping it was for.
+            found[0].demoted = False
+            self._count("superseded_reused")
+            self._count(f"superseded_reused_{found[0].kind is not None}")
+        if found is not None and found[0].kind is not None:
+            kind = found[0].kind
+            if self._req(request.request_id).lineage is None:
+                self._resumed_kinds[kind] += 1
+                if self._resumed_kinds.total() > 256:
+                    for key in self._resumed_kinds:
+                        self._resumed_kinds[key] //= 2
+            self._open(request.request_id).lineage = kind
+        checkpoint = self._checkpoint_position(
+            request, min(binding.match_length, limit), found[1] if found else 0
+        )
+        if self.commit_points_only:
+            # Positions the client marks as shared (a system message's end):
+            # keep a state there unless one already holds it.
+            resume = found[1] if found is not None else 0
+            request.checkpoint_positions = tuple(
+                p
+                for p in hinted_positions(request)
+                if resume < p < request.num_prompt_tokens
+            )
+        if found is None:
+            request.checkpoint_block = (
+                self.checkpoint_block if self._aligned_checkpoints_pay() else 0
+            )
+            return self.empty_kv_cache_blocks, 0, checkpoint
+        request.checkpoint_block = 0
+
+        node, length = found
+        self._pending = (request.request_id, node, length)
+        blocks = tuple(
+            self._table(node, length, group) for group in range(len(self.block_sizes))
+        )
+        return self.create_kv_cache_blocks(blocks), length, checkpoint
+
+    def _awaits_reload(self, request: Request, candidate: Any, limit: int) -> bool:
+        """Whether `request` waits for its candidate state to come back from
+        host memory (a copy takes milliseconds; recomputing, seconds)."""
+        host = self.host
+        if host is None or candidate.node_id not in host.offloaded:
+            return False
+        copy = host.copies[candidate.node_id]
+        length = min(candidate.length - self.draft_lookahead, limit)
+        if not resume_length(
+            copy.end, copy.commit_points, length, self.resume_alignment
+        ):
+            return False
+        if candidate.node_id not in host.reloading:
+            num_blocks = len(copy.host_blocks())
+            if not self._ensure_free_blocks(num_blocks):
+                return False
+            new = iter(self.block_pool.get_new_blocks(num_blocks))
+            null = self.block_pool.null_block
+            host.start_reload(
+                candidate.node_id,
+                tuple([null if h is None else next(new) for h in g] for g in copy.host),
+            )
+            self._count("host_reloads")
+        self._open(request.request_id).awaiting_reload = True
+        return True
+
+    def _reloaded(
+        self,
+        node_id: NodeId,
+        end: int,
+        commit_points: tuple[int, ...] | None,
+        blocks: tuple[list[KVCacheBlock], ...],
+    ) -> None:
+        """A node copied back from host memory, holding `blocks`."""
+        node = self.nodes[node_id] = Snapshot(node_id, end, blocks, commit_points)
+        parked = self.offloaded.pop(node_id, None)
+        if parked is not None:
+            node.take_metadata(parked)
+        self._held.update(b.block_id for g in blocks for b in g if not b.is_null)
+        self._touch(node_id)
+
+    def import_snapshot(
+        self,
+        node_id: NodeId,
+        end: int,
+        commit_points: tuple[int, ...] | None,
+        tokens: bytes,
+        shape: tuple[tuple[bool, ...], ...],
+        key: str,
+        namespace: tuple = (None, None),
+    ) -> bool:
+        """Know a state another instance stored in the snapshot store under
+        `key`: tokens `[0, end)` (packed), and per KV cache group which of
+        its blocks hold data. It lives in the snapshot store only, and a
+        request that resumes it copies it in like any offloaded state (a
+        failed copy drops it and the request recomputes)."""
+        host = self.host
+        if host is None or not host.keyed or node_id in self.nodes:
+            return False
+        if node_id in host.copies:
+            return False
+        if not host.import_copy(node_id, end, commit_points, shape, key):
+            return False
+        self.offloaded[node_id] = Snapshot(
+            node_id, end, (), commit_points, self._clock()
+        )
+        self._emit(
+            lambda seq: NodePublished(
+                seq, node_id, end, tokens, commit_points, IMPORTED, namespace
+            )
+        )
+        return True
+
+    def take_kv_cache_block_copies(
+        self,
+    ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:
+        # Called once at the end of every scheduling step.
+        if self._occupancy_interval and time.monotonic() >= self._next_occupancy:
+            self._next_occupancy = time.monotonic() + self._occupancy_interval
+            self._log_occupancy()
+        self._unsettled.clear()
+        self._copy_sources.clear()
+        self._scheduled_from.clear()
+        copies, retained = super().take_kv_cache_block_copies()
+        if self._occupancy_interval:
+            self._step_profile["steps"] += 1
+            self._step_profile["block_copies"] += len(copies)
+            self._step_profile["state_rebuilds"] += len(self._state_copies)
+        self._sent_state_copies = [
+            (g, tuple(b.block_id for b in slots), n, dst.block_id)
+            for g, slots, n, dst in self._state_copies
+        ]
+        for _, slots, _, dst in self._state_copies:
+            retained.extend(slots)
+            retained.append(dst)
+        self._state_copies = []
+        return copies, retained
+
+    def take_mamba_state_copies(
+        self,
+    ) -> list[tuple[int, tuple[int, ...], int, int]]:
+        copies, self._sent_state_copies = self._sent_state_copies, []
+        return copies
+
+    def _checkpoint_position(self, request: Request, shared: int, resume: int) -> int:
+        """Where a hybrid request should first stop a prefill chunk and save
+        its recurrent state: the end of the prefix it shares with other
+        requests, when that is far enough past where it resumes to be worth a
+        state, else where its prefill state must be saved. Attention-only
+        models publish every chunk and need no stop."""
+        if not self.commit_points_only:
+            return 0
+        shared -= shared % self.commit_alignment
+        if shared - resume >= self.min_checkpoint_gap or (
+            # Resumed at a block-aligned prefill checkpoint: the exact
+            # divergence (a system prompt's end) serves every later request.
+            self.checkpoint_block
+            and resume
+            and resume % self.checkpoint_block == 0
+            and shared > resume
+        ):
+            return shared
+        prefill_end = self._prefill_save_point(request)
+        return prefill_end if prefill_end > resume else 0
+
+    def _wants_prompt_end(self, request: Request) -> bool:
+        if self._no_final:
+            return True
+        lineage = self._req(request.request_id).lineage
+        if lineage is not None:
+            return lineage == "prompt_end"
+        kinds = self._resumed_kinds
+        # Unknown session: follow what turns did lately, both until known.
+        return kinds["prompt_end"] * 10 >= kinds["final"] or kinds.total() < 32
+
+    def _prefill_save_point(self, request: Request) -> int:
+        """Where a hybrid request saves its state at the end of its prefill,
+        when its final state will not be usable; 0 otherwise."""
+        if not self.save_at_prefill_end and not (
+            self.save_prompt_end and self._wants_prompt_end(request)
+        ):
+            return 0
+        # Not one token short for resent prompts: stopping the prefill there
+        # costs every request a step. Copies sent together (parallel samples)
+        # resume where they diverge, one token short, from the checkpoint the
+        # second one saves there.
+        end = request.num_prompt_tokens - self._prompt_tail(request)
+        return max(end - end % self.commit_alignment, 0)
+
+    def _prompt_tail(self, request: Request) -> int:
+        """How many trailing tokens of this prompt later turns drop: the tail
+        most later turns dropped, once it is the majority and this prompt
+        ends with it."""
+        if not self._prompt_tails:
+            return 0
+        tail, count = self._prompt_tails.most_common(1)[0]
+        if 2 * count <= self._prompt_tails.total():
+            return 0
+        prompt = request.prompt_token_ids or ()
+        return len(tail) if tuple(prompt[-len(tail) :]) == tail else 0
+
+    @staticmethod
+    def _windowed(manager: Any) -> bool:
+        """Sliding-window groups whose blocks nodes hold only for the window
+        before each commit point (scratch windows are not positional)."""
+        return isinstance(manager, SlidingWindowManager) and manager.prefix_cacheable(
+            manager.manager_config
+        )
+
+    def _is_ring(self, manager: Any) -> bool:
+        return isinstance(manager, CircularBufferManager) and bool(self._ring_groups)
+
+    def _stateful(self, manager: Any) -> bool:
+        """Groups whose content moves on as a request computes, so nodes keep
+        it only at commit points."""
+        return (
+            isinstance(manager, MambaManager)
+            or self._windowed(manager)
+            or self._is_ring(manager)
+        )
+
+    def _positional(self, manager: Any) -> bool:
+        """Whether nodes hold this group's blocks at all: not per-request
+        scratch. Mamba groups are positional for one block that holds the
+        state at a node's commit point."""
+        key = id(manager)
+        if key not in self._positional_groups:
+            self._positional_groups[key] = manager.prefix_cacheable(
+                manager.manager_config
+            ) or self._is_ring(manager)
+        return self._positional_groups[key]
+
+    @functools.cached_property
+    def _plain_kv(self) -> tuple[bool, ...]:
+        """Per group: whether nodes hold its blocks by token position (not a
+        saved state or per-request scratch)."""
+        return tuple(
+            self._positional(m) and not self._stateful(m)
+            for m in self.coordinator.single_type_managers
+        )
+
+    def _table(self, node: Snapshot, length: int, group: int) -> list[KVCacheBlock]:
+        """Block table of `group` for a request resuming `node` at `length`."""
+        manager = self.coordinator.single_type_managers[group]
+        if not self._positional(manager):
+            return []
+        if self._is_ring(manager):
+            return list(node.blocks[group][:1])
+        blocks = self._copy_sources.get(node.node_id, {}).get(group, node.blocks[group])
+        return list(blocks[: cdiv(length, self.block_sizes[group])])
+
+    # ------------------------------------------------------------- allocation
+    def allocate_slots(
+        self, request: Request, num_new_tokens: int, *args: Any, **kwargs: Any
+    ) -> KVCacheBlocks | None:
+        if self._pending is not None and self._pending[0] != request.request_id:
+            self._pending = None
+        new_blocks = super().allocate_slots(request, num_new_tokens, *args, **kwargs)
+        pending, self._pending = self._pending, None
+        if new_blocks is None:
+            return None
+        if self._occupancy_interval:
+            prefill = request.num_computed_tokens < request.num_prompt_tokens
+            self._step_profile["prefill_rows" if prefill else "decode_rows"] += 1
+            self._step_profile["prefill_tokens" if prefill else "decode_tokens"] += (
+                num_new_tokens
+            )
+            if pending is not None:
+                self._step_profile["resumes"] += 1
+        binding = request.session_binding
+        if (
+            binding is not None
+            and request.num_computed_tokens == 0
+            and request.num_preemptions == 0
+        ):
+            self._note_resume_gap(request, binding, pending)
+        session = self._open(request.request_id)
+        session.waiting = None
+        num_scheduled_end = request.num_computed_tokens + num_new_tokens
+        if pending is not None:
+            _, node, length = pending
+            num_scheduled_end += length
+            session.resumed = (node, length)
+            session.attach_point = (node, length)
+            if node.aligned:
+                self._aligned_used += 1
+                node.aligned = False
+            if node.kind is not None:
+                session.lineage = node.kind
+            self._touch(node.node_id)
+            self.num_attached_requests += 1
+            self.num_attached_tokens += length
+        self._scheduled_from[request.request_id] = num_scheduled_end - num_new_tokens
+        boundary = request.num_computed_tokens
+        if self.commit_points_only and boundary <= request.num_prompt_tokens:
+            # Hybrid prefill (up to its end): where to save states.
+            self._save_prefill_states(request, boundary, num_scheduled_end)
+        # Like prefix caching, publish each prompt chunk from the step that
+        # computes it: every attention layer writes all tokens' KV before any
+        # request in the batch reads it, and a preempted request can resume
+        # from its own chunks. Recurrent state is updated in place, so a
+        # hybrid chunk only lets other requests find where they diverge; it
+        # becomes resumable where the request saves or stops its state.
+        end = min(num_scheduled_end, request.num_prompt_tokens)
+        if end > self._published_end(request):
+            self._publish(request, end)
+        return new_blocks
+
+    def _save_prefill_states(
+        self, request: Request, boundary: int, num_scheduled_end: int
+    ) -> None:
+        prefill_end = self._prefill_save_point(request)
+        stop = None
+        if boundary:
+            session = self._req(request.request_id)
+            stop, session.stop = session.stop, None
+        if (
+            boundary
+            and (
+                boundary in (request.shared_prefix_boundary, prefill_end, stop)
+                or (
+                    request.checkpoint_block
+                    and boundary % request.checkpoint_block == 0
+                    and boundary < request.num_prompt_tokens
+                )
+                or boundary in request.checkpoint_positions
+            )
+            and not self._resumable_at(request, boundary)
+        ):
+            # The previous chunk stopped where this request diverges from
+            # others, or where its prefill state must be saved; save a copy
+            # of its state before this step advances it.
+            checkpoint = self._duplicate_of(request, boundary)
+            if checkpoint is not None:
+                sealed = True
+            else:
+                checkpoint = self._publish(request, boundary)
+                sealed = checkpoint is not None and self._seal(
+                    request, checkpoint, boundary, copy=True
+                )
+            if not sealed:
+                self._seal_fallback("checkpoint", checkpoint is None)
+            if (
+                sealed
+                and request.checkpoint_block
+                and boundary % request.checkpoint_block == 0
+                and boundary not in (prefill_end, request.shared_prefix_boundary)
+            ):
+                self._aligned_made += 1
+                checkpoint.aligned = True
+            if sealed and boundary == prefill_end:
+                self._open(request.request_id).prompt_end = checkpoint.node_id
+                prompt = request.prompt_token_ids or ()
+                checkpoint.prompt_tail = (
+                    len(prompt) - boundary,
+                    tuple(prompt[-_MAX_PROMPT_TAIL:]),
+                )
+        if num_scheduled_end == request.shared_prefix_boundary < prefill_end:
+            # The scheduler stops each prefill chunk at this boundary: once a
+            # chunk reaches the divergence, stop next where the prefill state
+            # is saved.
+            self._open(request.request_id).stop = num_scheduled_end
+            request.shared_prefix_boundary = prefill_end
+
+    def _published_end(self, request: Request) -> int:
+        """How far a node already holds this request's own path."""
+        session = self._req(request.request_id)
+        own = session.own
+        if own is not None and own.node_id in self.nodes:
+            return own.end
+        node, length = session.resumed or (None, 0)
+        return length if node is not None and node.node_id in self.nodes else 0
+
+    def _resumable_at(self, request: Request, position: int) -> bool:
+        session = self._req(request.request_id)
+        if session.own is not None:
+            return False
+        node, length = session.resumed or (None, 0)
+        return (
+            node is not None
+            and node.node_id in self.nodes
+            and length == position
+            and node.resume_length(position, self.resume_alignment) == position
+        )
+
+    def _publish(self, request: Request, end: int) -> Snapshot | None:
+        """Publish the request's KV up to `end` in its own node."""
+        session = self._req(request.request_id)
+        own = session.own
+        if own is not None and self._can_extend(request, own):
+            return self._extend(request, own, end)
+        resumed, length = session.resumed or (None, 0)
+        if resumed is not None and end <= length:
+            return resumed if end == length and resumed.node_id in self.nodes else None
+        managers = self.coordinator.single_type_managers
+        blocks = tuple(
+            []
+            if self._stateful(m) or not self._positional(m)
+            else list(m.req_to_blocks[request.request_id][: cdiv(end, m.block_size)])
+            for m in managers
+        )
+        if any(block.is_null for group in blocks for block in group):
+            return None
+        self._hold([b for group in blocks for b in group])
+        self._report_stored(request, blocks, 0, end)
+        # A hybrid node is resumable only once sealed with a recurrent state.
+        commit_points = () if self.commit_points_only else None
+        node_id = NodeId(self._origin, self._next_node_id)
+        node = Snapshot(node_id, end, blocks, commit_points, self._clock())
+        self._next_node_id += 1
+        self.nodes[node.node_id] = node
+        self._open(request.request_id).own = node
+        self._publish_seq = self.seq + 1
+        tokens = pack_request_tokens(request, 0, end)
+        self._emit(
+            lambda seq: NodePublished(
+                seq,
+                node.node_id,
+                end,
+                tokens,
+                commit_points,
+                request.request_id,
+                _namespace(request),
+                request.session_id,
+            )
+        )
+        return node
+
+    def _covers(self, node: Snapshot, length: int) -> bool:
+        """Whether a request that resumed `node` at `length` now holds every
+        position the node can be resumed at: an attention-only node resumed at
+        its last block boundary, or a hybrid one at its last commit point (a
+        hybrid request normally extends the node it resumed in place, but not
+        once it saved a copy on the way), that no request still writes or is
+        about to read. A hybrid node must be a turn's own final or prompt-end
+        state: a checkpoint where requests diverge serves every request that
+        shares the prefix."""
+        return (
+            node.node_id in self.nodes
+            and (node.commit_points is None or node.kind is not None)
+            and length == node.resume_length(node.end, self.resume_alignment)
+            and all(node is not own for own in self._owned())
+            and node.node_id not in self._queued_states()
+            and node.node_id not in self._prompt_end_states()
+            and (self._pending is None or self._pending[1] is not node)
+        )
+
+    def _seal(
+        self,
+        request: Request,
+        node: Snapshot,
+        end: int,
+        copy: bool,
+        num_accepted: int | None = None,
+    ) -> bool:
+        """Make a hybrid request's own node resumable at its end `end` by
+        giving it the recurrent state there: a copy if the request computes
+        past it, else the request's own state. With `num_accepted`, the state
+        is rebuilt from the speculative blocks of the step that accepted that
+        many drafts. A sealed node never changes."""
+        request_id = request.request_id
+        if end % self.commit_alignment:
+            # Compressed caches complete a state only at whole groups.
+            self._seal_failure = "unaligned"
+            return False
+        if node is not self._req(request_id).own or node.end != end:
+            self._seal_failure = "not_own_node"
+            return False
+        managers = self.coordinator.single_type_managers
+        recurrent = [
+            g
+            for g, m in enumerate(managers)
+            if isinstance(m, MambaManager) or self._is_ring(m)
+        ]
+        states = [
+            managers[g].req_to_blocks[request_id][
+                : 1 if self._is_ring(managers[g]) else cdiv(end, managers[g].block_size)
+            ]
+            for g in recurrent
+        ]
+        if any(block.is_null for group in states for block in group):
+            self._seal_failure = "null_state_block"
+            return False
+        windows: list[list[KVCacheBlock]] = []
+        for g in self._window_groups:
+            window = self._window(request, end, g)
+            if window is None:
+                self._seal_failure = "window_incomplete"
+                return False
+            windows.append(window)
+        if copy:
+            if not self._ensure_free_blocks(sum(map(len, states))):
+                self._seal_failure = "no_free_blocks"
+                return False
+            if num_accepted is None:
+                if not self._ring_groups:
+                    # Until the copies run, the request's own state blocks
+                    # still hold this state: resume from them meanwhile.
+                    self._copy_sources[node.node_id] = dict(zip(recurrent, states))
+                states = [
+                    [managers[g].copy_block(block) for block in group]
+                    for g, group in zip(recurrent, states)
+                ]
+            else:
+                states = []
+                for g in recurrent:
+                    manager = managers[g]
+                    if self._is_ring(manager):
+                        # Its capacity exceeds the compression ratio by the
+                        # speculative lookahead: drafts never overwrite the
+                        # open group's committed keys.
+                        states.append(
+                            [manager.copy_block(manager.req_to_blocks[request_id][0])]
+                        )
+                        continue
+                    slots = manager.req_to_blocks[request_id][
+                        : 1 + manager.num_speculative_blocks
+                    ]
+                    dst = manager.block_pool.get_new_blocks(1)[0]
+                    for block in slots:
+                        block.ref_cnt += 1
+                    self._state_copies.append((g, slots, num_accepted + 1, dst))
+                    states.append([dst])
+            self._unsettled.add(node.node_id)
+        self._hold([b for group in states for b in group])
+        for g, group in zip(recurrent, states):
+            node.blocks[g][:] = group
+        for g, window in zip(self._window_groups, windows):
+            self._hold(window)
+            node.blocks[g][:] = window
+        node.commit_points = (end,)
+        session = self._open(request_id)
+        session.own = None
+        session.resumed = (node, end)
+        self._publish_seq = self.seq + 1
+        self._emit(lambda seq: NodeExtended(seq, node.node_id, end, end, b"", (end,)))
+        return True
+
+    def _final_accepted(self, request: Request, end: int) -> int | None:
+        """Drafts accepted up to token `end` in the last step, when the
+        speculative blocks still hold the state there: nothing is in flight to
+        overwrite them."""
+        start = request.spec_state_start
+        if self.final_speculative_state and (
+            request.num_output_placeholders or request.num_in_flight_tokens
+        ):
+            # Async scheduling: the next step is in flight and overwrites the
+            # speculative blocks. When the last applied step accepted all its
+            # drafts, the in-flight step starts at the request's last token,
+            # so its first block then holds the state after it; otherwise its
+            # positions were scheduled for drafts that were rejected.
+            in_flight_start = request.num_computed_tokens - request.num_in_flight_tokens
+            if (
+                request.num_output_placeholder_steps == 1
+                and end == request.num_tokens
+                and in_flight_start == end - 1
+                and start == end
+            ):
+                return 0
+            self._fallback("spec_final_in_flight_after_rejection", expected=True)
+            return None
+        if not self.final_speculative_state:
+            self._fallback("spec_final_disabled", expected=True)
+            return None
+        if start is None or end > request.num_computed_tokens:
+            self._fallback("spec_final_position_unknown")
+            return None
+        accepted = end - start
+        managers = self.coordinator.single_type_managers
+        if accepted < 0 or any(
+            isinstance(m, MambaManager) and accepted > m.num_speculative_blocks
+            for m in managers
+        ):
+            self._fallback("spec_final_accepted_out_of_range")
+            return None
+        return accepted
+
+    def _window(
+        self, request: Request, end: int, group: int
+    ) -> list[KVCacheBlock] | None:
+        """A node's blocks of a sliding-window group for a commit point at
+        `end`: the request's blocks for the window before `end`, null before
+        it. None if the request no longer holds the window."""
+        manager = self.coordinator.single_type_managers[group]
+        size = manager.block_size
+        lower = manager.get_num_skipped_tokens(end) // size
+        held = manager.req_to_blocks[request.request_id][lower : cdiv(end, size)]
+        if len(held) < cdiv(end, size) - lower or any(b.is_null for b in held):
+            return None
+        return [self.block_pool.null_block] * lower + list(held)
+
+    def _can_extend(self, request: Request, node: Snapshot) -> bool:
+        """A request may append to its own node only while it is still the
+        node's tail writer: same position, and still writing the node's last
+        (partial) block rather than a copy made after preemption."""
+        if node.commit_points or node.node_id not in self.nodes:
+            return False
+        for manager, blocks in zip(self.coordinator.single_type_managers, node.blocks):
+            if self._stateful(manager) or not self._positional(manager):
+                continue
+            last = (node.end - 1) // manager.block_size
+            req_blocks = manager.req_to_blocks[request.request_id]
+            if node.end % manager.block_size and (
+                last >= len(req_blocks) or req_blocks[last] is not blocks[-1]
+            ):
+                return False
+        return True
+
+    def _extend(self, request: Request, node: Snapshot, end: int) -> Snapshot:
+        if end <= node.end:
+            return node
+        new_blocks = [
+            []
+            if self._stateful(manager) or not self._positional(manager)
+            else manager.req_to_blocks[request.request_id][
+                cdiv(node.end, manager.block_size) : cdiv(end, manager.block_size)
+            ]
+            for manager in self.coordinator.single_type_managers
+        ]
+        self._hold([b for group in new_blocks for b in group])
+        for blocks, added in zip(node.blocks, new_blocks):
+            blocks.extend(added)
+        self._report_stored(request, node.blocks, node.end, end)
+        start, node.end = node.end, end
+        self._publish_seq = self.seq + 1
+        tokens = pack_request_tokens(request, start, end)
+        self._emit(lambda seq: NodeExtended(seq, node.node_id, start, end, tokens))
+        return node
+
+    def _rebind_to_own_states(self, request: Request, session: RequestSession) -> None:
+        """A preempted request will resume from states it saved itself: they
+        hold its own tokens by construction, so they need no check and no
+        matching. Put them among its candidates, longest first."""
+        binding = request.session_binding
+        if binding is None:
+            return
+        own: dict[NodeId, int] = {}
+        if session.prompt_end is not None and session.prompt_end in self.nodes:
+            own[session.prompt_end] = self.nodes[session.prompt_end].end
+        if session.resumed is not None:
+            snapshot, position = session.resumed
+            if snapshot.node_id in self.nodes and position > 0:
+                own[snapshot.node_id] = max(own.get(snapshot.node_id, 0), position)
+        own = {n: e for n, e in own.items() if 0 < e <= request.num_tokens}
+        if not own:
+            return
+        merged = [Candidate(n, e) for n, e in own.items()] + [
+            c for c in binding.candidates if c.node_id not in own
+        ]
+        merged.sort(key=lambda c: -c.length)
+        request.session_binding = dataclasses.replace(
+            binding, candidates=tuple(merged)
+        )
+        self._count("preempted_rebound_own")
+
+    def free(self, request: Request) -> None:
+        request_id = request.request_id
+        session = self._req(request_id)
+        session_record = self.requests.get(request_id)
+        if session_record is not None:
+            session_record.waiting = None
+        if self._pending is not None and self._pending[0] == request_id:
+            self._pending = None
+        if request.is_finished():
+            committed = None
+            # Speculative tokens still in flight may be rejected.
+            end = min(request.num_computed_tokens, request.num_tokens)
+            # (Not with NO_FINAL: the final state is dropped below, and a
+            # duplicate is someone else's.)
+            duplicate = (
+                self._duplicate_of(request, end)
+                if request.status in _PUBLISHED and end > 0 and not self._no_final
+                else None
+            )
+            if duplicate is not None:
+                committed = duplicate
+                own = session.own
+                if (
+                    own is not None
+                    and own is not duplicate
+                    and own.node_id in self.nodes
+                    and not own.commit_points
+                ):
+                    # The request's own chunks were never sealed: unusable.
+                    self._remove(own)
+            elif request.status in _PUBLISHED and end > 0:
+                committed = self._publish(request, end)
+                if committed is None:
+                    self._fallback("final_publish_failed")
+                if committed is not None and self.commit_points_only:
+                    if not self.speculative_state:
+                        sealed = self._seal(request, committed, end, copy=False)
+                    elif (accepted := self._final_accepted(request, end)) is not None:
+                        sealed = self._seal(
+                            request, committed, end, copy=True, num_accepted=accepted
+                        )
+                    else:
+                        sealed = None
+                    if sealed is not None:
+                        self._count("final_sealed")
+                        if not sealed:
+                            self._seal_fallback("final", False)
+                    if end not in (committed.commit_points or ()):
+                        if not committed.commit_points:
+                            # Never resumable: free the reply's blocks now.
+                            self._remove(committed)
+                        committed = None
+            node_id = (
+                committed.node_id
+                if committed is not None and request.status in _COMMITTED
+                else None
+            )
+            if node_id is not None:
+                # A state is published when its prefill starts but used until
+                # its request stops; count recency from then, as prefix caching
+                # does by freeing a request's blocks to the LRU tail.
+                self._touch(node_id)
+                node = self.nodes[node_id]
+                if node.commit_points is None:
+                    # Attention-only states resume only at aligned positions:
+                    # the partial blocks past the last one are never read.
+                    aligned = node.end - node.end % self.resume_alignment
+                    if 0 < aligned < node.end:
+                        self._cut(node, aligned)
+            prompt_end = session.prompt_end
+            if session_record is not None:
+                session_record.prompt_end = None
+            wants_prompt_end = self._wants_prompt_end(request)
+            lineage = session.lineage
+            if session_record is not None:
+                session_record.lineage = None
+            if node_id is None and prompt_end is not None and prompt_end in self.nodes:
+                # No final state (it stopped off the commit alignment, e.g.
+                # GLM-5.3-Flash without a saved ring): the prompt-end state is
+                # this request's state, as when NO_FINAL drops the final one.
+                node_id = prompt_end
+                self.nodes[prompt_end].kind = "prompt_end"
+                self._touch(prompt_end)
+                self._count("prompt_end_for_final")
+            if node_id is not None and self.nodes[node_id].kind is None:
+                self.nodes[node_id].kind = "final"
+            if (
+                self._no_final
+                and node_id is not None
+                and (prompt_end is None or prompt_end not in self.nodes)
+            ):
+                if end <= request.num_prompt_tokens:
+                    # Nothing past the prompt was computed (a 1-token reply
+                    # stops before its prompt-end save): the final state is
+                    # the prompt-end state.
+                    self._count("no_final_kept_at_prompt")
+                    self.nodes[node_id].kind = "prompt_end"
+                else:
+                    self._count("no_final_dropped")
+                    self._remove(self.nodes[node_id])
+                    node_id = None
+            if (
+                node_id is not None
+                and prompt_end is not None
+                and prompt_end != node_id
+                and (lineage == "prompt_end" or self._no_final)
+                and prompt_end in self.nodes
+            ):
+                # This session's turns drop the reply: keep the prompt end only.
+                self.nodes[prompt_end].kind = "prompt_end"
+                self._remove(self.nodes[node_id])
+                node_id = prompt_end
+            elif (
+                node_id not in (None, prompt_end)
+                and prompt_end in self.nodes
+                and not wants_prompt_end
+            ):
+                # Turns keep the reply: the prompt-end state was saved only in
+                # case the final one could not be (speculative decoding).
+                self._remove(self.nodes[prompt_end])
+            elif (
+                node_id not in (None, prompt_end)
+                and prompt_end is not None
+                and prompt_end in self.nodes
+            ):
+                self.nodes[prompt_end].kind = "prompt_end"
+                self.nodes[node_id].alternate = prompt_end
+                self.nodes[prompt_end].alternate = node_id
+                if prompt_end in self.nodes:
+                    # Under pressure the final state goes first: it holds the
+                    # reply's KV, and losing it costs only recomputing the
+                    # reply; the prompt-end state holds little and is the only
+                    # one a turn that drops the reply can resume from.
+                    self._touch(prompt_end)
+            self._emit(
+                lambda seq: RequestFinished(
+                    seq, request_id, node_id, request.session_id
+                )
+            )
+            # The state the request attached to: a prompt-end or divergence
+            # copy saved meanwhile replaces it in `_resumed`.
+            resumed, length = session.attach_point or (None, 0)
+            attached = resumed.node_id if resumed is not None else None
+            if attached is not None and node_id is not None:
+                record = self._record(attached)
+                other = record.alternate if record is not None else None
+                if other is not None:
+                    self._unlink_alternate(record)
+                    unused = self.nodes.get(other)
+                    if (
+                        unused is None
+                        and self.host is not None
+                        and other in self.host.offloaded
+                        and other not in self._queued_states()
+                    ):
+                        self._drop_offloaded(other, evicted=False)
+                    if (
+                        unused is not None
+                        and all(unused is not own for own in self._owned())
+                        and other not in self._queued_states()
+                        and (self._pending is None or self._pending[1] is not unused)
+                    ):
+                        self._remove(unused)
+            if (
+                node_id is not None
+                and resumed is not None
+                and resumed is not committed
+                and self._covers(resumed, length)
+            ):
+                # The session continues from the request's own state: the
+                # one it resumed is kept for turns that rewrite later
+                # context, first in line for eviction.
+                self.nodes.move_to_end(resumed.node_id, last=False)
+                resumed.last_used = 0.0
+                resumed.demoted = True
+                self._count("superseded_demoted")
+        else:
+            own = session.own
+            computed = self._scheduled_from.get(request_id)
+            if own is not None and computed is not None and own.end > computed:
+                # Preempted in the step that scheduled it (priority policy):
+                # the chunk it just published will never be computed.
+                self._cut(own, computed)
+            self._rebind_to_own_states(request, session)
+        # A preempted request's chunks (and prompt-end state) stay published
+        # but unprotected, as with prefix caching; it re-attaches to them like
+        # any new request.
+        self.requests.pop(request_id, None)
+        super().free(request)
+        if self._orphans:
+            self._free_orphans()
+
+    # ----------------------------------------------------------------- release
+    def release(self, node_ids: list[NodeId]) -> int:
+        """Free the given states of ended sessions as far as nothing else uses
+        them, and the rest as soon as nothing does. Returns the number of
+        blocks freed now."""
+        num_free = self.block_pool.get_num_free_blocks()
+        # A hybrid session's checkpoints (divergences, system prompts) serve
+        # every session sharing that prefix: only its own turns' states go.
+        present = [
+            n
+            for n in node_ids
+            if n in self.nodes
+            and (not self.commit_points_only or self.nodes[n].kind is not None)
+        ]
+        self._orphans.update(present)
+        self._free_orphans()
+        if self.host is not None:
+            for n in node_ids:
+                record = self.offloaded.get(n)
+                if (
+                    n in self.host.offloaded
+                    and record is not None
+                    and (not self.commit_points_only or record.kind is not None)
+                ):
+                    self._drop_offloaded(n, evicted=False)
+        freed = self.block_pool.get_num_free_blocks() - num_free
+        self._debug_counts["release_calls"] = (
+            self._debug_counts.get("release_calls", 0) + 1
+        )
+        for key, n in (
+            ("released_nodes", len(present)),
+            ("released_nodes_gone", len(node_ids) - len(present)),
+            ("released_blocks_freed", freed),
+        ):
+            self._debug_counts[key] = self._debug_counts.get(key, 0) + n
+        return freed
+
+    def _free_orphans(self) -> None:
+        """Remove released states that no running request is writing; blocks
+        other states share stay with them."""
+        protected = self._protected()
+        for node_id in list(self._orphans):
+            node = self.nodes.get(node_id)
+            if node is None:
+                self._orphans.discard(node_id)
+            elif node_id not in protected:
+                self._remove(node)
+
+    # ---------------------------------------------------------------- eviction
+    def _record(self, node_id: NodeId) -> Snapshot | None:
+        """The record of a snapshot on the GPU or offloaded."""
+        return self.nodes.get(node_id) or self.offloaded.get(node_id)
+
+    def _unlink_alternate(self, record: Snapshot) -> None:
+        other = self._record(record.alternate) if record.alternate else None
+        record.alternate = None
+        if other is not None:
+            other.alternate = None
+
+    def waits_for_reload(self, request: Request) -> bool:
+        """Whether a waiting request stays queued for its state to come back
+        from host memory (started when it was last considered)."""
+        session = self.requests.get(request.request_id)
+        if session is not None and session.awaiting_reload:
+            session.awaiting_reload = False
+            return True
+        return False
+
+    def _hold(self, blocks: list[KVCacheBlock]) -> None:
+        """Take a node's reference on each of `blocks`."""
+        self.block_pool.touch(blocks)
+        self._held.update(b.block_id for b in blocks if not b.is_null)
+
+    def _release(self, blocks: list[KVCacheBlock]) -> None:
+        """Drop a node's reference on each of `blocks`, tail first."""
+        for block in blocks:
+            if not block.is_null:
+                self._held[block.block_id] -= 1
+                if not self._held[block.block_id]:
+                    del self._held[block.block_id]
+                    if self.host is not None:
+                        self.host.forget_gpu_block(block.block_id)
+                    reported = self._reported.pop(block.block_id, None)
+                    if reported is not None:
+                        self.block_pool.kv_event_queue.append(
+                            BlockRemoved(
+                                block_hashes=[reported[0]],
+                                medium=self.block_pool.medium,
+                                group_idx=reported[1],
+                            )
+                        )
+        self.block_pool.free_blocks(reversed(blocks))
+
+    def _report_stored(
+        self,
+        request: Request,
+        blocks: tuple[list[KVCacheBlock], ...] | list[list[KVCacheBlock]],
+        start: int,
+        end: int,
+    ) -> None:
+        """With KV cache events on, report the full attention blocks of
+        positions `[start, end)` that states now hold and no state held
+        before, under the same block hashes prefix caching reports, so
+        KV-aware routers work unchanged. Recurrent state is not reported, as
+        with prefix caching."""
+        if not self.block_pool.enable_kv_cache_events or not request.block_hashes:
+            return
+        pool = self.block_pool
+        for group, (group_blocks, plain) in enumerate(zip(blocks, self._plain_kv)):
+            if not plain:
+                continue
+            size = self.block_sizes[group]
+            hashes = resolve_block_hashes(
+                request.block_hashes, pool.hash_block_size, size
+            )
+            last = min(end // size, len(group_blocks), len(hashes))
+            first = start // size
+            while first < last:
+                block = group_blocks[first]
+                if block.is_null or block.block_id in self._reported:
+                    first += 1
+                    continue
+                stop = first
+                new_hashes: list[ExternalBlockHash] = []
+                extra_keys: list[tuple[Any, ...] | None] = []
+                lookahead: list[list[int]] | None = (
+                    [] if pool.num_hash_lookahead_tokens else None
+                )
+                mm_idx = 0
+                while stop < last and not (
+                    group_blocks[stop].is_null
+                    or group_blocks[stop].block_id in self._reported
+                ):
+                    external = maybe_convert_block_hash(hashes[stop])
+                    self._reported[group_blocks[stop].block_id] = (external, group)
+                    new_hashes.append(external)
+                    keys, mm_idx = pool.generate_event_extra_keys(
+                        request, stop * size, (stop + 1) * size, mm_idx
+                    )
+                    extra_keys.append(keys)
+                    if lookahead is not None:
+                        lookahead.append(
+                            pool.get_lookahead_token_ids(request, (stop + 1) * size)
+                        )
+                    stop += 1
+                pool.kv_event_queue.append(
+                    pool._build_block_stored_event(
+                        request,
+                        block_hashes=new_hashes,
+                        parent_block_hash=(
+                            maybe_convert_block_hash(hashes[first - 1])
+                            if first
+                            else None
+                        ),
+                        start_token_idx=first * size,
+                        end_token_idx=stop * size,
+                        block_size=size,
+                        kv_cache_group_id=group,
+                        extra_keys_list=extra_keys,
+                        lookahead_token_ids=lookahead,
+                    )
+                )
+                first = stop
+
+    def _aligned_checkpoints_pay(self) -> bool:
+        """Block-aligned checkpoints for new prefixes cost a prefill stop each;
+        keep making them while other requests resume from them (shared system
+        prompts), not under traffic whose prompts share nothing (random or
+        one-off prompts): after 32 made, at least 1 in 20 must be resumed. One
+        new prefix in 20 still gets them, so the rate can recover."""
+        self._aligned_asks += 1
+        return (
+            self._aligned_made < 32
+            or 20 * self._aligned_used >= self._aligned_made
+            or self._aligned_asks % 20 == 0
+        )
+
+    def defer_to_shared_state(self, request: Request, num_computed: int) -> bool:
+        """Whether a hybrid request should wait a step instead of computing a
+        prefix it shares with a request that stops and saves its state there
+        in this step, as requests arriving together with one system prompt
+        do; it then resumes from that state."""
+        binding = request.session_binding
+        if not self.commit_points_only or binding is None:
+            return False
+        shared = binding.match_length
+        if shared - num_computed < self.min_checkpoint_gap:
+            return False
+        saving = {
+            r.own.node_id: rid for rid, r in self.requests.items() if r.own is not None
+        }
+        for node_id, overshoot in binding.overshoot:
+            rid = saving.get(node_id)
+            if not overshoot and rid is not None and rid in self._scheduled_from:
+                # Its chunk this step ends where this request diverges.
+                return True
+        return False
+
+    def note_waiting(self, request: Request) -> None:
+        """A request entered the queue bound to resume from a state: keep that
+        state out of eviction while anything else can go, since the request
+        is about to read it."""
+        binding = request.session_binding
+        if binding is not None and binding.candidates:
+            self._open(request.request_id).waiting = binding.candidates[0].node_id
+        if self.save_prompt_end and binding is not None:
+            for node_id, overshoot in binding.overshoot:
+                if not overshoot:
+                    continue
+                # Prompt-end states end a little short of their prompt's end.
+                state = self._record(node_id)
+                if (
+                    state is None
+                    or state.prompt_tail is None
+                    or state.kind != "prompt_end"
+                ):
+                    continue
+                short, suffix = state.prompt_tail
+                tail = short + overshoot
+                if tail <= len(suffix):
+                    # The next turn kept all of an earlier prompt but its last
+                    # tokens: a chat template's generation prompt that history
+                    # does not repeat (an empty reasoning block). Learned by
+                    # content, so prompts that merely diverge late (parallel
+                    # samples) never agree on one.
+                    self._prompt_tails[suffix[-tail:]] += 1
+                    break
+
+    def reset_prefix_cache(self) -> bool:
+        if any(m.req_to_blocks for m in self.coordinator.single_type_managers) or (
+            self.host is not None and self.host.reloading
+        ):
+            # Like prefix caching, never reset under running requests.
+            return False
+        # The block pool reports every block cleared at once.
+        self._reported.clear()
+        for node in reversed(self.nodes.values()):
+            for group in node.blocks:
+                self._release(group)
+        self.nodes.clear()
+        if self.host is not None:
+            self.host.reset()
+        self._pending = None
+        self._unsettled.clear()
+        self._copy_sources.clear()
+        self._orphans.clear()
+        self.requests.clear()
+        self.offloaded.clear()
+        self.epoch += 1
+        # Ids of dropped states are never handed out again.
+        self._origin = secrets.randbits(63)
+        self._next_node_id = 1
+        self._emit(lambda seq: StoreReset(seq, self.epoch))
+        return super().reset_prefix_cache()

@@ -215,6 +215,11 @@ class EngineCoreClient(ABC):
     ) -> bool:
         raise NotImplementedError
 
+    def release_sessions(
+        self, session_ids: list[str], cache_salt: str | None = None
+    ) -> int:
+        raise NotImplementedError
+
     def reset_encoder_cache(self) -> None:
         raise NotImplementedError
 
@@ -323,6 +328,11 @@ class EngineCoreClient(ABC):
     async def reset_prefix_cache_async(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:
+        raise NotImplementedError
+
+    async def release_sessions_async(
+        self, session_ids: list[str], cache_salt: str | None = None
+    ) -> int:
         raise NotImplementedError
 
     async def reset_encoder_cache_async(self) -> None:
@@ -468,6 +478,11 @@ class InprocClient(EngineCoreClient):
         return self.engine_core.reset_prefix_cache(
             reset_running_requests, reset_connector
         )
+
+    def release_sessions(
+        self, session_ids: list[str], cache_salt: str | None = None
+    ) -> int:
+        return self.engine_core.release_sessions(session_ids, cache_salt)
 
     def reset_encoder_cache(self) -> None:
         self.engine_core.reset_encoder_cache()
@@ -1128,6 +1143,11 @@ class SyncMPClient(MPClient):
             "reset_prefix_cache", reset_running_requests, reset_connector
         )
 
+    def release_sessions(
+        self, session_ids: list[str], cache_salt: str | None = None
+    ) -> int:
+        return self.call_utility("release_sessions", session_ids, cache_salt)
+
     def reset_encoder_cache(self) -> None:
         self.call_utility("reset_encoder_cache")
 
@@ -1424,6 +1444,14 @@ class AsyncMPClient(MPClient):
                 "reset_prefix_cache", reset_running_requests, reset_connector
             )
         )
+
+    async def release_sessions_async(
+        self, session_ids: list[str], cache_salt: str | None = None
+    ) -> int:
+        freed = await self.call_utility_all_async(
+            "release_sessions", session_ids, cache_salt
+        )
+        return sum(freed)
 
     async def reset_encoder_cache_async(self) -> None:
         await self.call_utility_async("reset_encoder_cache")

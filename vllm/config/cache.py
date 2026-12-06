@@ -270,6 +270,13 @@ class CacheConfig:
     `ModelConfig` and that value should be manually duplicated here."""
     enable_prefix_caching: bool = True
     """Whether to enable prefix caching."""
+    session_cache: bool = False
+    """Reuse KV through saved states (snapshots) instead of prefix caching. A
+    snapshot maintainer outside the engine (started with the server unless
+    VLLM_SNAPSHOT_MAINTAINER names a shared one) matches each request's tokens
+    against saved states; the engine checks the candidates and attaches the
+    matched state's blocks. No block hashes are computed. `--session-cache`
+    turns prefix caching off; the two cannot be combined. Experimental."""
     prefix_caching_hash_algo: PrefixCachingHashAlgo = "sha256"
     """Set the hash algorithm for prefix caching:
 
@@ -431,6 +438,7 @@ class CacheConfig:
             "is_attention_free",
             "num_gpu_blocks_override",
             "enable_prefix_caching",
+            "session_cache",
             "prefix_caching_hash_algo",
             "prefix_cache_retention_interval",
             # Prefix-caching implementation detail (doesn't affect compiled graph).

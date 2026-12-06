@@ -755,6 +755,7 @@ class VllmConfig:
         if (
             self.kv_transfer_config is None
             and not self.cache_config.enable_prefix_caching
+            and not self.cache_config.session_cache
         ):
             return 0
         return self.speculative_config.speculator_config.num_hash_lookahead_tokens
@@ -1628,6 +1629,23 @@ class VllmConfig:
             self.num_hash_lookahead_tokens = self._resolve_num_hash_lookahead_tokens()
             return
 
+        if (
+            self.cache_config.session_cache
+            and self.kv_transfer_config is not None
+            and self.model_config is not None
+            and self.model_config.is_hybrid
+            # The session cache keeps its own states in host memory through
+            # the CPU offload connector.
+            and self.kv_transfer_config.kv_connector != "SimpleCPUOffloadConnector"
+            # Experiment: P/D connectors transfer a request's own blocks and
+            # recurrent state, independent of how the cache names states.
+            and os.environ.get("VLLM_SESSION_HYBRID_CONNECTOR") != "1"
+        ):
+            raise ValueError(
+                "--session-cache does not support KV connectors with hybrid "
+                "(recurrent-state) models yet; use it with attention-only models "
+                "or use prefix caching."
+            )
         self._resolve_specialized_decode_switch()
         self._resolve_mm_encoder_only()
 

@@ -51,6 +51,29 @@ def _has_multimodal_data(prompt: object) -> bool:
     )
 
 
+def session_checkpoint_hints(
+    positions: list[int] | None, prompt_end: int | None = None
+) -> KvHintsEnvelope | None:
+    """The session KV cache hint for positions a renderer marked."""
+    if not positions and prompt_end is None:
+        return None
+    from vllm.v1.core.session_kv_cache_manager import SESSION_CHECKPOINT_HINT
+    from vllm.v1.kv_hints import KvHintAction
+
+    return KvHintsEnvelope(
+        "1",
+        "",
+        [
+            KvHintAction(
+                "system",
+                SESSION_CHECKPOINT_HINT,
+                "1",
+                {"positions": positions or [], "prompt_end": prompt_end},
+            )
+        ],
+    )
+
+
 class InputProcessor:
     def __init__(
         self,
@@ -592,7 +615,11 @@ class InputProcessor:
             trace_headers=trace_headers,
             resumable=resumable,
             session_id=session_id,
-            kv_hints=kv_hints,
+            kv_hints=kv_hints
+            or session_checkpoint_hints(
+                decoder_input.get("session_checkpoints"),
+                decoder_input.get("session_prompt_end"),
+            ),
         )
 
     def _validate_prompt_len(

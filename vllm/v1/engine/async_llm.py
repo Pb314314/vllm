@@ -188,6 +188,28 @@ class AsyncLLM(EngineClient):
             admission_stats=self.admission_stats,
         )
 
+        # Snapshot maintainer: the engine matches nothing, so a session cache
+        # needs one. Unless VLLM_SNAPSHOT_MAINTAINER names a shared one (several
+        # instances), it is started here, before the engine processes, which
+        # inherit its addresses.
+        self._snapshot_queries = None
+        if vllm_config.cache_config.session_cache:
+            from vllm.v1.session.frontend import (
+                SnapshotQueryClient,
+                maintainer_mode,
+                start_local_maintainer,
+            )
+
+            if client_addresses and maintainer_mode() == "auto":
+                logger.warning(
+                    "The session cache's local snapshot maintainer needs a single "
+                    "API server; run a maintainer and set "
+                    "VLLM_SNAPSHOT_MAINTAINER to its address instead. Requests "
+                    "will not reuse session states."
+                )
+            elif start_local_maintainer():
+                self._snapshot_queries = SnapshotQueryClient()
+
         # EngineCore (starts the engine in background process).
         # Hand the renderer to the client so it can start the frontend MM
         # warmup only after engine-core fork (the why is in
@@ -595,6 +617,9 @@ class AsyncLLM(EngineClient):
 
         # Register locally before the first await so concurrent tasks see this request.
         self.output_processor.add_request(request, prompt, parent_req, index, queue)
+
+        if self._snapshot_queries is not None:
+            await self._snapshot_queries.attach(request)
 
         # Add the EngineCoreRequest to EngineCore (separate process).
         await self.engine_core.add_request_async(request)
@@ -1212,6 +1237,17 @@ class AsyncLLM(EngineClient):
         return await self.engine_core.reset_prefix_cache_async(
             reset_running_requests, reset_connector
         )
+
+    async def release_sessions(
+        self, session_ids: list[str], cache_salt: str | None = None
+    ) -> int:
+        """Free the session KV states of client sessions that have ended,
+        among requests sent with `cache_salt`.
+
+        Returns the number of KV blocks freed now; blocks other states share,
+        or that a running request still writes, go once nothing uses them.
+        """
+        return await self.engine_core.release_sessions_async(session_ids, cache_salt)
 
     async def reset_encoder_cache(self) -> None:
         await self.engine_core.reset_encoder_cache_async()

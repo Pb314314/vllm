@@ -630,6 +630,38 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         # Setting default values
         self.record_sleep_state()
 
+        self.gauge_session_cache: dict[str, dict] = {}
+        if vllm_config.cache_config.session_cache:
+            session_gauges = (
+                (
+                    "live_states",
+                    "vllm:session_live_states",
+                    (
+                        "Session KV cache: idle states used within the learned "
+                        "inactivity horizon."
+                    ),
+                ),
+                (
+                    "idle_states",
+                    "vllm:session_idle_states_perc",
+                    (
+                        "Session KV cache: share of the pool only idle session "
+                        "states hold (running requests' share is "
+                        "vllm:kv_cache_usage_perc). 1 means 100 percent."
+                    ),
+                ),
+            )
+            for key, name, documentation in session_gauges:
+                self.gauge_session_cache[key] = create_metric_per_engine(
+                    self._gauge_cls(
+                        name=name,
+                        documentation=documentation,
+                        multiprocess_mode="mostrecent",
+                        labelnames=labelnames,
+                    ),
+                    per_engine_labelvalues,
+                )
+
         gauge_kv_cache_usage = self._gauge_cls(
             name="vllm:kv_cache_usage_perc",
             documentation="KV-cache usage. 1 means 100 percent usage.",
@@ -1180,6 +1212,9 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                     scheduler_stats.num_kv_fetch_reqs_by_stage.get(stage, 0)
                 )
             self.gauge_kv_cache_usage[engine_idx].set(scheduler_stats.kv_cache_usage)
+            if scheduler_stats.session_cache_stats is not None:
+                for key, gauges in self.gauge_session_cache.items():
+                    gauges[engine_idx].set(scheduler_stats.session_cache_stats[key])
 
             self.counter_prefix_cache_queries[engine_idx].inc(
                 scheduler_stats.prefix_cache_stats.queries

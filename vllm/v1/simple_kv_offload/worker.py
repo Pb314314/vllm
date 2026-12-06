@@ -45,6 +45,7 @@ class SimpleCPUOffloadWorker:
         use_page_cache: bool = False,
         num_cpu_blocks: int | None = None,
         cpu_hugepage_size: int | None = None,
+        mooncake_config: dict | None = None,
     ):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
@@ -56,6 +57,11 @@ class SimpleCPUOffloadWorker:
         self.use_page_cache = use_page_cache
         self.disk_mode = kv_offload_backend == "disk"
         self.cpu_hugepage_size = cpu_hugepage_size
+        # Session snapshots in Mooncake (the host pool only stages stores).
+        self.mooncake_config = mooncake_config
+        self._snapshots = None
+        self._snapshot_load_ids: dict[int, list[str]] = {}
+        self._failed_snapshots: list[str] = []
 
         self.gpu_kv_caches: dict[str, torch.Tensor] | None = None
         self.cpu_kv_caches: dict[str, torch.Tensor] | None = None
@@ -183,7 +189,9 @@ class SimpleCPUOffloadWorker:
 
         self.gpu_kv_caches = unique_gpu_caches
 
-        if self.disk_mode:
+        if self.mooncake_config is not None:
+            self._init_mooncake_mode(unique_gpu_caches, total_bytes_per_block)
+        elif self.disk_mode:
             self._init_disk_mode(unique_gpu_caches, total_bytes_per_block, self.device)
         else:
             self._init_cpu_mode(unique_gpu_caches, total_bytes_per_block, self.device)
@@ -229,6 +237,78 @@ class SimpleCPUOffloadWorker:
             total_bytes_per_block,
             self.disk_buffer_slots,
             self.use_page_cache,
+        )
+
+    def _init_mooncake_mode(
+        self, unique_gpu_caches: dict[str, torch.Tensor], total_bytes_per_block: int
+    ) -> None:
+        from vllm.v1.simple_kv_offload.mooncake_backend import (
+            MooncakeSnapshotBackend,
+            connect,
+        )
+
+        config = self.mooncake_config
+        assert config is not None and self.kv_cache_config is not None
+        num_load = int(config.get("mooncake_load_staging_blocks", 4))
+        staging = torch.empty(
+            (self.num_cpu_blocks, total_bytes_per_block),
+            dtype=torch.int8,
+            pin_memory=PIN_MEMORY,
+        )
+        load_staging = torch.empty(
+            (num_load, total_bytes_per_block), dtype=torch.int8, pin_memory=PIN_MEMORY
+        )
+        parallel = self.vllm_config.parallel_config
+        try:
+            from vllm.distributed.parallel_state import get_world_group
+
+            rank = get_world_group().rank_in_group
+        except Exception:
+            rank = 0
+        dp_rank = parallel.data_parallel_rank
+        model_config = self.vllm_config.model_config
+        fingerprint = {
+            "model": model_config.model if model_config is not None else "",
+            "kv_dtype": str(self.vllm_config.cache_config.cache_dtype),
+            "block_sizes": [g.block_size for g in self.kv_cache_config.kv_cache_groups],
+            "regions": [
+                [n, t.stride(0) * t.element_size()]
+                for n, t in unique_gpu_caches.items()
+            ],
+            "tp": [rank, parallel.tensor_parallel_size],
+            "pp": parallel.pipeline_parallel_size,
+            "dp": [dp_rank, parallel.data_parallel_size],
+        }
+        try:
+            store = connect(config)
+        except Exception as e:
+            # The engine serves without the tier: every copy fails.
+            logger.error("Mooncake unavailable, session snapshots off: %s", e)
+            store = None
+        prefix = str(config.get("mooncake_prefix", "snap"))
+        self._snapshots = MooncakeSnapshotBackend(
+            store,
+            unique_gpu_caches,
+            staging,
+            load_staging,
+            f"{prefix}/{dp_rank}.{rank}",
+            fingerprint,
+            self.load_stream,
+            self.store_stream,
+            verify=bool(config.get("mooncake_verify", True)),
+            load_timeout_s=float(config.get("mooncake_load_timeout_s", 30.0)),
+        )
+        logger.info(
+            "SimpleCPUOffloadWorker [MOONCAKE]: %d tensors, %d staging blocks "
+            "(%.2f GB), %d load staging blocks, %.1f MB per block, keys %s/%d.%d",
+            len(unique_gpu_caches),
+            self.num_cpu_blocks,
+            staging.numel() / (1 << 30),
+            num_load,
+            total_bytes_per_block / (1 << 20),
+            prefix,
+            dp_rank,
+            rank,
         )
 
     def _init_cpu_mode(
@@ -305,6 +385,8 @@ class SimpleCPUOffloadWorker:
         """
         if self._backend is not None:
             self._backend.shutdown()
+        if self._snapshots is not None:
+            self._snapshots.shutdown()
         self._flush_and_sync_all()
         for tensor in reversed(self._pinned_host_ranges):
             try:
@@ -315,6 +397,13 @@ class SimpleCPUOffloadWorker:
 
     def bind_connector_metadata(self, metadata: SimpleCPUOffloadMetadata) -> None:
         self._connector_metadata = metadata
+        if self._snapshots is not None:
+            self._snapshots.remove_snapshots(metadata.snapshot_removes)
+            if metadata.snapshot_loads:
+                self._snapshot_load_ids[metadata.load_event] = list(
+                    metadata.load_event_to_reqs.get(metadata.load_event, ())
+                )
+            return
         if metadata.load_event >= 0:
             self._pending_load_event_indices.add(metadata.load_event)
         if metadata.store_event >= 0:
@@ -329,6 +418,12 @@ class SimpleCPUOffloadWorker:
         # op overhead (~5ms) stays hidden behind GPU compute. Stores are
         # issued in wait_for_save().
         metadata = self._connector_metadata
+        if self._snapshots is not None:
+            if metadata is not None and metadata.snapshot_loads:
+                self._snapshots.load_snapshots(
+                    metadata.load_event, metadata.snapshot_loads
+                )
+            return
         if metadata is not None and metadata.load_cpu_blocks:
             backend = self._backend
             assert backend is not None
@@ -349,6 +444,18 @@ class SimpleCPUOffloadWorker:
         #45704 for the bug and #39306 for the srcAccessOrder rationale.
         """
         metadata = self._connector_metadata
+        if self._snapshots is not None:
+            if metadata is not None and metadata.snapshot_stores:
+                wait_event = None
+                if torch.cuda.is_available() and self._snapshots.cuda:
+                    if self._store_compute_done is None:
+                        self._store_compute_done = torch.Event()
+                    self._store_compute_done.record(torch.cuda.current_stream())
+                    wait_event = self._store_compute_done
+                self._snapshots.store_snapshots(
+                    metadata.store_event, metadata.snapshot_stores, wait_event
+                )
+            return
         if metadata is not None and metadata.store_gpu_blocks:
             backend = self._backend
             assert backend is not None
@@ -380,6 +487,15 @@ class SimpleCPUOffloadWorker:
         metadata = self._connector_metadata
         finished_recving: set[str] = set()
 
+        if self._snapshots is not None:
+            stores, loads, failed = self._snapshots.poll()
+            for j in stores:
+                self._completed_store_events[j] = 1
+            for j in loads:
+                finished_recving.update(self._snapshot_load_ids.pop(j, ()))
+            self._failed_snapshots.extend(failed)
+            return None, finished_recving or None
+
         if self._pending_load_event_indices:
             load_wm = self._poll_stream_events(is_store=False)
             for j in [j for j in self._pending_load_event_indices if j <= load_wm]:
@@ -400,12 +516,14 @@ class SimpleCPUOffloadWorker:
 
     def build_connector_worker_meta(self) -> SimpleCPUOffloadWorkerMetadata | None:
         """Return completed store events since the last call."""
-        if not self._completed_store_events:
+        if not self._completed_store_events and not self._failed_snapshots:
             return None
         meta = SimpleCPUOffloadWorkerMetadata(
             completed_store_events=self._completed_store_events,
+            failed_snapshots=self._failed_snapshots,
         )
         self._completed_store_events = {}
+        self._failed_snapshots = []
         return meta
 
     def handle_preemptions(
@@ -415,6 +533,9 @@ class SimpleCPUOffloadWorker:
         if not kv_connector_metadata.need_flush:
             return
         self._flush_and_sync_all()
+        if self._snapshots is not None and self.store_stream is not None:
+            # Stores staged from blocks a preempted request may reuse.
+            self.store_stream.synchronize()
 
     def _flush_and_sync_all(self) -> None:
         """Synchronize all in-flight transfer events."""

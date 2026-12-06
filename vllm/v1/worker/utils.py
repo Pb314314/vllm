@@ -1020,6 +1020,22 @@ def _copy_runs_kernel(runs_ptr, num_runs, WORD: tl.constexpr, BLOCK: tl.constexp
     tl.store(dst + offsets, tl.load(src + offsets, mask=mask), mask=mask)
 
 
+def copy_memory_runs(runs: np.ndarray, device: torch.device) -> None:
+    """Copy the `[3, num_runs]` source addresses, destination addresses and
+    sizes in bytes of `runs` concurrently in one kernel."""
+    # Copy in the widest word that divides every address and size.
+    bits = int(np.bitwise_or.reduce(runs, axis=None))
+    word_bytes = min(8, bits & -bits)
+    runs[2] //= word_bytes
+    block = 4096
+    _copy_runs_kernel[(runs.shape[1], triton.cdiv(int(runs[2].max()), block))](
+        async_tensor_h2d(runs, device=device),
+        runs.shape[1],
+        WORD={8: tl.int64, 4: tl.int32, 2: tl.int16, 1: tl.int8}[word_bytes],
+        BLOCK=block,
+    )
+
+
 def copy_kv_cache_blocks_inplace(
     kv_caches: Iterable[torch.Tensor],
     num_blocks: int,
@@ -1082,19 +1098,12 @@ def copy_kv_cache_blocks_inplace(
     # safe because copy-on-write destinations are freshly allocated blocks.
     if device.type == "cuda":
         assert not np.intersect1d(*block_ids).size, "Chained block copies"
-        runs = np.concatenate(
-            [_block_copy_runs(blocks, block_ids) for blocks in block_views], axis=1
-        )
-        # Copy in the widest word that divides every address and size.
-        bits = int(np.bitwise_or.reduce(runs, axis=None))
-        word_bytes = min(8, bits & -bits)
-        runs[2] //= word_bytes
-        block = 4096
-        _copy_runs_kernel[(runs.shape[1], triton.cdiv(int(runs[2].max()), block))](
-            async_tensor_h2d(runs, device=device),
-            runs.shape[1],
-            WORD={8: tl.int64, 4: tl.int32, 2: tl.int16, 1: tl.int8}[word_bytes],
-            BLOCK=block,
+        copy_memory_runs(
+            np.concatenate(
+                [_block_copy_runs(blocks, block_ids) for blocks in block_views],
+                axis=1,
+            ),
+            device,
         )
         return
 
