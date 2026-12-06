@@ -12,7 +12,7 @@ from __future__ import annotations
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.session.protocol import NodeId, resume_length
 
-__all__ = ["NodeId", "Snapshot"]
+__all__ = ["NO_SESSION", "NodeId", "RequestSession", "Snapshot"]
 
 
 class Snapshot:
@@ -84,3 +84,48 @@ class Snapshot:
             f"Snapshot({self.node_id.origin:x}:{self.node_id.local}, end={self.end}, "
             f"kind={self.kind}, demoted={self.demoted})"
         )
+
+
+class RequestSession:
+    """What the store tracks for one request, from when it is queued until
+    `free` (preemption or finish) drops the record."""
+
+    __slots__ = (
+        "waiting",
+        "awaiting_reload",
+        "attach_point",
+        "resumed",
+        "own",
+        "prompt_end",
+        "lineage",
+        "stop",
+    )
+
+    def __init__(self) -> None:
+        # Queued: the state it is bound to resume from (kept from eviction
+        # while anything else can go).
+        self.waiting: NodeId | None = None
+        # Queued while its state comes back from host memory.
+        self.awaiting_reload = False
+        # The snapshot and position it attached to when scheduled.
+        self.attach_point: tuple[Snapshot, int] | None = None
+        # The snapshot and position it resumes at: the attach point, then the
+        # states it seals on the way.
+        self.resumed: tuple[Snapshot, int] | None = None
+        # The snapshot it publishes and extends as it computes.
+        self.own: Snapshot | None = None
+        # Hybrid: its prompt-end state, which its session's next turn may
+        # resume from.
+        self.prompt_end: NodeId | None = None
+        # Which kind of state it resumed from (`Snapshot.kind`).
+        self.lineage: str | None = None
+        # A divergence point its prefill stopped at before moving on.
+        self.stop: int | None = None
+
+    def __repr__(self) -> str:
+        fields = (f"{k}={getattr(self, k)!r}" for k in self.__slots__)
+        return f"RequestSession({', '.join(fields)})"
+
+
+# Read-only stand-in for a request the store tracks nothing for.
+NO_SESSION = RequestSession()

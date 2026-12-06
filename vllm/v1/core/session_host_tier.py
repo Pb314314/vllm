@@ -285,7 +285,7 @@ class SessionHostTier:
     def _prepare_stores(self) -> None:
         store = self.store
         assert store is not None
-        writing = {node.node_id for node in store._own.values()}
+        writing = {node.node_id for node in store._owned()}
         gpu, host = self._new_stores
         for node_id in list(self._dirty):
             node = store.nodes.get(node_id)

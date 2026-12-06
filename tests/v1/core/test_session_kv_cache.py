@@ -1110,8 +1110,8 @@ def test_recency_counts_from_when_a_request_stops():
     h.step()
     short = h.add(list(range(500, 564)), max_tokens=2)
     h.step()
-    long_state = h.store._own[long.request_id].node_id
-    short_state = h.store._own[short.request_id].node_id
+    long_state = h.store.requests[long.request_id].own.node_id
+    short_state = h.store.requests[short.request_id].own.node_id
     h.run(short)
     h.run(long)
     assert list(h.store.nodes) == [short_state, long_state]
@@ -1197,7 +1197,7 @@ def test_running_request_keeps_its_prompt_end_state():
     running = h.add(list(range(40)), max_tokens=20)
     for _ in range(3):
         h.step()
-    (state,) = h.store._prompt_end.values()
+    (state,) = h.store._prompt_end_states()
     assert state in h.store._protected()
     h.run(running)
 
@@ -1245,7 +1245,7 @@ def test_preempted_hybrid_request_resumes_its_own_prompt_end():
     third = _reply_dropping_turns(h, list(range(300, 500)), max_tokens=50)
     for _ in range(4):
         h.step()
-    state = h.store._prompt_end[third.request_id]
+    state = h.store.requests[third.request_id].prompt_end
     _preempt(h, third)
     assert state not in h.store._protected()
     del h.cached[third.request_id]
@@ -1273,7 +1273,7 @@ def test_reclaimable_count_leaves_out_states_eviction_keeps():
     running = h.add(list(range(40)), max_tokens=40)
     for _ in range(3):
         h.step()
-    state = h.store._prompt_end[running.request_id]
+    state = h.store.requests[running.request_id].prompt_end
     kept = {
         b.block_id
         for group in h.store.nodes[state].blocks
@@ -1360,7 +1360,7 @@ def test_release_of_a_running_session_waits_for_its_request():
     free = h.store.block_pool.get_num_free_blocks()
     running = h.add(list(range(500, 560)), max_tokens=20, session_id="s")
     h.step()
-    own = h.store._own[running.request_id].node_id
+    own = h.store.requests[running.request_id].own.node_id
     _release(h, "s")
     assert own in h.store.nodes
     h.run(running)
