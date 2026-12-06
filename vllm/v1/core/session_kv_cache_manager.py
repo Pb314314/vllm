@@ -26,7 +26,7 @@ import os
 import secrets
 import time
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from typing import Any
 
@@ -44,6 +44,8 @@ from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
     resolve_block_hashes,
 )
+from vllm.v1.core.session_diagnostics import SessionDiagnostics
+from vllm.v1.core.session_eviction import SessionEviction
 from vllm.v1.core.session_host_tier import SessionHostTier
 from vllm.v1.core.session_snapshot import NO_SESSION, RequestSession, Snapshot
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -99,10 +101,6 @@ def hinted_positions(request: Request) -> tuple[int, ...]:
     )
 
 
-# Seconds between recomputing usage and session pressure, which scan every
-# held block.
-_STATS_INTERVAL_S = 5.0
-
 # Longest prompt tail (generation prompt) a prompt-end state skips.
 _MAX_PROMPT_TAIL = 64
 
@@ -127,7 +125,12 @@ def _namespace(request: Request) -> tuple:
     return (request.cache_salt, lora)
 
 
-class SessionKVCacheManager(KVCacheManager):
+class SessionKVCacheManager(SessionEviction, SessionDiagnostics, KVCacheManager):
+    """Session KV cache: whole snapshots instead of hashed blocks. Eviction
+    lives in `SessionEviction`, counters and inspection in
+    `SessionDiagnostics`; per-snapshot and per-request state on the records
+    in `session_snapshot`."""
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         if kwargs.get("enable_caching"):
             raise ValueError("Session KV cache replaces prefix caching")
@@ -775,36 +778,6 @@ class SessionKVCacheManager(KVCacheManager):
             self._publish(request, end)
         return new_blocks
 
-    def _note_resume_gap(
-        self,
-        request: Request,
-        binding: SessionBinding,
-        pending: tuple[str, Snapshot, int] | None,
-    ) -> None:
-        """Diagnostics: tokens a new request matches past where it resumes
-        (recomputed although cached content matched), by size and by the kind
-        of state it resumed from."""
-        matched = min(binding.match_length, request.num_prompt_tokens - 1)
-        resumed = pending[2] if pending is not None else 0
-        gap = max(0, matched - resumed)
-        kind = (
-            (pending[1].kind or "other")
-            if pending is not None
-            else "none"
-        )
-        bucket = next(
-            (f"<{b}" for b in (1, 256, 1024, 4096, 16384) if gap < b), ">=16384"
-        )
-        counts = self._debug_counts
-        for key, n in (
-            (f"gap_{bucket}", 1),
-            ("gap_tokens", gap),
-            ("matched_tokens", matched),
-            (f"resumed_{kind}", 1),
-            (f"gap_tokens_{kind}", gap),
-        ):
-            counts[key] = counts.get(key, 0) + n
-
     def _save_prefill_states(
         self, request: Request, boundary: int, num_scheduled_end: int
     ) -> None:
@@ -1368,12 +1341,6 @@ class SessionKVCacheManager(KVCacheManager):
         if other is not None:
             other.alternate = None
 
-    def _touch(self, node_id: NodeId) -> None:
-        self.nodes.move_to_end(node_id)
-        self.nodes[node_id].last_used = self._clock()
-        if self.host is not None:
-            self.host.touch(node_id)
-
     def waits_for_reload(self, request: Request) -> bool:
         """Whether a waiting request stays queued for its state to come back
         from host memory (started when it was last considered)."""
@@ -1382,45 +1349,6 @@ class SessionKVCacheManager(KVCacheManager):
             session.awaiting_reload = False
             return True
         return False
-
-    def _ensure_free_blocks(self, num_blocks: int) -> bool:
-        """Evict idle states only if that makes room for `num_blocks`."""
-        deficit = num_blocks - self.block_pool.get_num_free_blocks()
-        if deficit <= 0:
-            return True
-        if self._num_reclaimable_blocks(deficit) < deficit and not (
-            self._cut_pending_tail()
-            and self._num_reclaimable_blocks(
-                deficit := num_blocks - self.block_pool.get_num_free_blocks()
-            )
-            >= deficit
-        ):
-            return deficit <= 0
-        while (
-            deficit := num_blocks - self.block_pool.get_num_free_blocks()
-        ) > 0 and self._evict(deficit):
-            pass
-        return deficit <= 0
-
-    def _cut_pending_tail(self) -> bool:
-        """Last resort when nothing else frees enough: the state the request
-        being allocated resumes from is kept for it, but only up to where it
-        resumes -- past that, its blocks are of no use to this request, and
-        keeping them could leave it waiting forever (state + request larger
-        than the pool)."""
-        if self._pending is None:
-            return False
-        _, node, length = self._pending
-        if (
-            node.commit_points is not None
-            or node.node_id not in self.nodes
-            or any(node is own for own in self._owned())
-            or node.end <= length
-        ):
-            return False
-        self._count("pending_tail_cut")
-        self._cut(node, length)
-        return True
 
     def _hold(self, blocks: list[KVCacheBlock]) -> None:
         """Take a node's reference on each of `blocks`."""
@@ -1531,51 +1459,6 @@ class SessionKVCacheManager(KVCacheManager):
             or self._aligned_asks % 20 == 0
         )
 
-    def _protected(self) -> set[NodeId]:
-        """Nodes eviction must keep: the attach being allocated, whose blocks
-        the request does not hold yet, and the nodes running requests write."""
-        protected = {node.node_id for node in self._owned()}
-        # A running request's prompt-end state: its session's next turn may
-        # resume only from there.
-        protected.update(self._prompt_end_states())
-        if self._pending is not None:
-            protected.add(self._pending[1].node_id)
-        return protected
-
-    def _num_reclaimable_blocks(self, limit: int) -> int:
-        """Count blocks repeated eviction can free, stopping at `limit`: every
-        block only idle nodes reference, outside the nodes eviction keeps.
-        Least recently used nodes first, which eviction takes first and which
-        are mostly idle, so the count usually stops after a few nodes."""
-        protected = self._protected()
-        # Running requests hold their own nodes' blocks (ref_cnt > held), so
-        # only the other protected nodes need listing: prompt-end copies and
-        # the attach being allocated.
-        own = {node.node_id for node in self._owned()}
-        attaching = {
-            b.block_id
-            for node_id in protected - own
-            if node_id in self.nodes
-            for group in self.nodes[node_id].blocks
-            for b in group
-        }
-        blocks = self.block_pool.blocks
-        counted: set[int] = set()
-        for node in self.nodes.values():
-            if node.node_id in protected:
-                continue
-            for group in node.blocks:
-                for b in group:
-                    if (
-                        not b.is_null
-                        and b.block_id not in attaching
-                        and self._held[b.block_id] == blocks[b.block_id].ref_cnt
-                    ):
-                        counted.add(b.block_id)
-            if len(counted) >= limit:
-                break
-        return len(counted)
-
     def defer_to_shared_state(self, request: Request, num_computed: int) -> bool:
         """Whether a hybrid request should wait a step instead of computing a
         prefix it shares with a request that stops and saves its state there
@@ -1627,138 +1510,6 @@ class SessionKVCacheManager(KVCacheManager):
                     self._prompt_tails[suffix[-tail:]] += 1
                     break
 
-    def _evict(self, num_blocks: int) -> bool:
-        """Free blocks of the least recently used idle node: its exclusive tail,
-        like prefix caching's block LRU, in attention-only models with one KV
-        cache group; the whole node otherwise. States queued requests will
-        resume from go last, those queued latest first."""
-        protected = self._protected()
-        waiting = self._queued_states()
-        if waiting:
-            if self._evict_from(self.nodes.values(), protected | set(waiting), num_blocks):
-                return True
-            queued = dict.fromkeys(reversed(waiting))
-            return self._evict_from(
-                (self.nodes[n] for n in queued if n in self.nodes),
-                protected,
-                num_blocks,
-            )
-        return self._evict_from(self.nodes.values(), protected, num_blocks)
-
-    def _evict_from(
-        self, nodes: Iterable[Snapshot], protected: set[NodeId], num_blocks: int
-    ) -> bool:
-        for node in nodes:
-            if node.node_id in protected:
-                continue
-            self._count(f"evict_{node.kind or 'other'}")
-            if (
-                self.host is not None
-                and node.node_id not in self._orphans
-                and self.host.has_copy(node.node_id, node.blocks)
-            ):
-                self._offload(node)
-            elif self._trims_whole_nodes() or not self._trim(node, num_blocks):
-                # The least recently used idle state goes, as prefix caching
-                # evicts by age alone: if it has no exclusive tail left, its
-                # blocks are shared, and dropping it leaves them to the states
-                # sharing them, whose tails become trimmable in turn.
-                self._remove(node, evicted=True)
-            return True
-        return False
-
-    def _trims_whole_nodes(self) -> bool:
-        # A hybrid state resumes only at its commit points; anything else can
-        # give up its tail like prefix caching, in every group at once.
-        return self.commit_points_only
-
-    def _trim(self, node: Snapshot, num_blocks: int) -> int:
-        """Free up to about `num_blocks` of `node`'s exclusive tail, cutting
-        every positional group back to the same resume position."""
-        managers = self.coordinator.single_type_managers
-        groups = [
-            (manager.block_size, blocks)
-            for manager, blocks in zip(managers, node.blocks)
-            if self._positional(manager) and not self._stateful(manager)
-        ]
-        alignment = self.resume_alignment
-        end = node.end
-        freed = 0
-        while freed < num_blocks and end > 0:
-            lower = (end - 1) // alignment * alignment
-            tail = [
-                block
-                for size, blocks in groups
-                for block in blocks[cdiv(lower, size) : cdiv(end, size)]
-                if not block.is_null
-            ]
-            if any(block.ref_cnt != 1 for block in tail):
-                break
-            freed += len(tail)
-            end = lower
-        if end == node.end:
-            return 0
-        if end == 0:
-            self._remove(node)
-            return freed
-        self._cut(node, end)
-        self.num_evicted_blocks += freed
-        return freed
-
-    def _cut(self, node: Snapshot, end: int) -> None:
-        """Shrink `node` to `[0, end)`."""
-        if end <= 0:
-            self._remove(node)
-            return
-        end = min(node.end, end)
-        for manager, blocks in zip(self.coordinator.single_type_managers, node.blocks):
-            if self._stateful(manager) or not self._positional(manager):
-                continue
-            keep = cdiv(end, manager.block_size)
-            self._release(blocks[keep:])
-            del blocks[keep:]
-        node.end = end
-        commit_points = node.commit_points
-        self._emit(lambda seq: NodeTruncated(seq, node.node_id, end, commit_points))
-
-    def _offload(self, node: Snapshot) -> None:
-        """Free `node`'s GPU blocks, keeping it in host memory."""
-        assert self.host is not None
-        del self.nodes[node.node_id]
-        node.aligned = False
-        self.offloaded[node.node_id] = node
-        self.num_evicted_blocks += sum(
-            b.ref_cnt == 1 for group in node.blocks for b in group if not b.is_null
-        )
-        for group in node.blocks:
-            self._release(group)
-        self.host.offload(node.node_id)
-
-    def _drop_offloaded(self, node_id: NodeId, evicted: bool) -> None:
-        """Forget a node that lives in host memory only."""
-        assert self.host is not None
-        self.host.drop(node_id)
-        record = self.offloaded.pop(node_id, None)
-        if record is not None:
-            self._unlink_alternate(record)
-        self._emit(lambda seq: NodeTruncated(seq, node_id, 0, None, evicted))
-
-    def _remove(self, node: Snapshot, evicted: bool = False) -> None:
-        if node.demoted:
-            self._count("superseded_removed_unused")
-        del self.nodes[node.node_id]
-        if self.host is not None:
-            self.host.drop(node.node_id)
-        self._unlink_alternate(node)
-        self._orphans.discard(node.node_id)
-        freed = sum(
-            b.ref_cnt == 1 for group in node.blocks for b in group if not b.is_null
-        )
-        self.num_evicted_blocks += freed
-        for group in node.blocks:
-            self._release(group)
-        self._emit(lambda seq: NodeTruncated(seq, node.node_id, 0, None, evicted))
-
     def reset_prefix_cache(self) -> bool:
         if any(m.req_to_blocks for m in self.coordinator.single_type_managers) or (
             self.host is not None and self.host.reloading
@@ -1785,174 +1536,3 @@ class SessionKVCacheManager(KVCacheManager):
         self._next_node_id = 1
         self._emit(lambda seq: StoreReset(seq, self.epoch))
         return super().reset_prefix_cache()
-
-    def _count(self, key: str) -> None:
-        self._debug_counts[key] = self._debug_counts.get(key, 0) + 1
-
-    def _seal_fallback(self, kind: str, not_published: bool) -> None:
-        reason = "not_published" if not_published else self._seal_failure
-        # Memory pressure and whole-group alignment are capacity and format
-        # limits, not lost states.
-        self._fallback(
-            f"{kind}_{reason}", expected=reason in ("no_free_blocks", "unaligned")
-        )
-
-    def _fallback(self, reason: str, expected: bool = False) -> None:
-        """A state the store meant to save could not be saved: a request will
-        recompute more than it should. Counted in the session stats, logged
-        once per reason, and an error under VLLM_SESSION_STRICT=1 unless it is
-        a known limitation (`expected`)."""
-        key = f"fallback_{reason}"
-        self._count(key)
-        if self._debug_counts[key] == 1:
-            (logger.info if expected else logger.warning)(
-                "Session KV cache could not save a state (%s); requests recompute "
-                "instead. Counted in the session stats.",
-                reason,
-            )
-        if self._strict and not expected:
-            raise RuntimeError(f"Session KV cache fallback: {reason}")
-
-    def _log_occupancy(self) -> None:
-        """Where the block pool goes (debug knob VLLM_SESSION_OCCUPANCY_S)."""
-        self._refresh_stats()
-        logger.info(
-            "Session KV occupancy: free %d, idle states only %d, running %d, "
-            "requests %d, nodes %d, %s",
-            self.block_pool.get_num_free_blocks(),
-            self._idle_blocks,
-            self.block_pool.num_gpu_blocks
-            - 1
-            - self.block_pool.get_num_free_blocks()
-            - self._idle_blocks,
-            len(next(iter(self.coordinator.single_type_managers)).req_to_blocks),
-            len(self.nodes),
-            self._debug_counts
-            | (
-                {f"host_{k}": v for k, v in self.host.stats.items()}
-                | {"host_nodes": len(self.host.offloaded)}
-                if self.host is not None
-                else {}
-            ),
-        )
-        logger.info(
-            "Session KV pressure: %s",
-            {k: round(v, 3) for k, v in self._pressure.items()},
-        )
-        logger.info("Session KV idle composition: %s", self._idle_composition())
-        steps = self._step_profile.pop("steps", 0)
-        if steps:
-            logger.info(
-                "Session KV steps: %d; per step %s",
-                steps,
-                {k: round(v / steps, 2) for k, v in sorted(self._step_profile.items())},
-            )
-        self._step_profile.clear()
-
-    def _idle_composition(self) -> dict[str, int]:
-        """Diagnostics: blocks only idle states hold, recurrent-state pages vs
-        attention blocks, and idle nodes by kind."""
-        managers = self.coordinator.single_type_managers
-        blocks = self.block_pool.blocks
-        seen: set[int] = set()
-        out: Counter[str] = Counter()
-        running = {node.node_id for node in self._owned()}
-        for node in self.nodes.values():
-            kind = node.kind or "other"
-            if node.node_id not in running:
-                out[f"nodes_{kind}"] += 1
-            for manager, group in zip(managers, node.blocks):
-                state = self._stateful(manager) or self._is_ring(manager)
-                for b in group:
-                    if (
-                        b.is_null
-                        or b.block_id in seen
-                        or self._held[b.block_id] != blocks[b.block_id].ref_cnt
-                    ):
-                        continue
-                    seen.add(b.block_id)
-                    out["idle_state_pages" if state else "idle_attn_blocks"] += 1
-                    out[f"idle_blocks_{kind}"] += 1
-        return dict(out)
-
-    def _refresh_stats(self) -> None:
-        """One pass over the held blocks and the recently used nodes, for
-        usage and session pressure."""
-        self._stats_at = time.monotonic()
-        blocks = self.block_pool.blocks
-        self._idle_blocks = sum(
-            held == blocks[block_id].ref_cnt for block_id, held in self._held.items()
-        )
-        live_states = len(self.nodes)
-        total = self.block_pool.num_gpu_blocks - 1
-        used = total - self.block_pool.get_num_free_blocks() - self._idle_blocks
-        self._usage = max(0.0, used / total) if total > 0 else 0.0
-        outcomes = self._resume_outcomes
-        self._pressure = {
-            "live_states": live_states,
-            "idle_states": self._idle_blocks / total if total > 0 else 0.0,
-            "lost_state_rate": (
-                outcomes[True] / outcomes.total() if outcomes.total() else 0.0
-            ),
-        }
-
-    def session_pressure(self) -> dict[str, float]:
-        """What an agentic or RL client can steer concurrency by: idle states
-        used within the learned inactivity horizon (all of them until one is
-        learned), the share of the pool idle states hold (running requests'
-        share is the KV cache usage), and the share of recent session turns
-        that came back to an evicted state (refreshed every few seconds)."""
-        if time.monotonic() - self._stats_at >= _STATS_INTERVAL_S:
-            self._refresh_stats()
-        return self._pressure
-
-    @property
-    def usage(self) -> float:
-        """Share of the pool running requests hold. Blocks only idle states
-        hold count as free, as prefix caching counts its cached blocks: they
-        go to whatever needs them (refreshed every few seconds: counting
-        scans every held block)."""
-        if time.monotonic() - self._stats_at >= _STATS_INTERVAL_S:
-            self._refresh_stats()
-        return self._usage
-
-    def snapshot_state(self, node_id: NodeId) -> str:
-        """The lifecycle state of a snapshot, from the store's tables (see
-        docs/design/session_kv_cache.md): writing, prompt_end (a running
-        request's prompt-end state), attached (a running request resumed it),
-        reserved (a queued request will), superseded (demoted, unused since),
-        idle, offloaded (only on the host tier) or gone."""
-        if node_id not in self.nodes:
-            if self.host is not None and node_id in self.host.offloaded:
-                return "offloaded"
-            return "gone"
-        requests = self.requests.values()
-        if any(r.own is not None and r.own.node_id == node_id for r in requests):
-            return "writing"
-        if any(r.prompt_end == node_id for r in requests):
-            return "prompt_end"
-        if any(r.resumed and r.resumed[0].node_id == node_id for r in requests):
-            return "attached"
-        if any(r.waiting == node_id for r in requests):
-            return "reserved"
-        if self.nodes[node_id].demoted:
-            return "superseded"
-        return "idle"
-
-    def session_stats(self) -> dict[str, int]:
-        held = {b.block_id for n in self.nodes.values() for g in n.blocks for b in g}
-        return {
-            "nodes": len(self.nodes),
-            "node_blocks": len(held),
-            "attached_requests": self.num_attached_requests,
-            "attached_tokens": self.num_attached_tokens,
-            "stale_bindings": self.num_stale_bindings,
-            "evicted_blocks": self.num_evicted_blocks,
-            **(
-                {f"host_{k}": v for k, v in self.host.stats.items()}
-                | {"host_nodes": len(self.host.offloaded)}
-                if self.host is not None
-                else {}
-            ),
-            **self._debug_counts,
-        }
