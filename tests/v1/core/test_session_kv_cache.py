@@ -1497,6 +1497,31 @@ def test_hybrid_ring_is_scratch_by_default():
     check_invariants(h)
 
 
+@pytest.mark.parametrize("save_ring", ["0", "1"])
+def test_hybrid_prompt_end_state_is_the_turns_state_without_a_final_one(
+    monkeypatch, save_ring
+):
+    """Without a saved ring a turn usually stops off the compression ratio,
+    so it keeps no final state. Its prompt-end state then stands for the
+    turn, as with a ring: tagged, and the state it resumed demoted (else old
+    states keep their recency and crowd out other sessions' states)."""
+    monkeypatch.setenv("VLLM_SESSION_NO_FINAL", "1")
+    monkeypatch.setenv("VLLM_SESSION_SAVE_RING", save_ring)
+    h = Harness(hybrid=True, compress_ratio=4, ring=True, num_blocks=4000)
+    tokens = list(range(1000, 1279))
+    for turn in range(4):
+        request = h.add(tokens, max_tokens=5)
+        h.step()
+        if turn:
+            assert h.cached[request.request_id] >= previous - 3
+        h.run(request)
+        previous = len(tokens)
+        tokens = history(request) + list(range(2000 + 100 * turn, 2000 + 100 * turn + 37))
+    stats = h.store.session_stats()
+    assert stats["resumed_prompt_end"] == 3 and stats["superseded_demoted"] == 3
+    check_invariants(h)
+
+
 def test_hybrid_spec_decode_resume_one_token_before_prefill_end():
     """A resumed hybrid request whose only new token is padded for spec
     decode still stops where its prefill state is saved."""

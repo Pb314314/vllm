@@ -1184,6 +1184,14 @@ class SessionKVCacheManager(SessionEviction, SessionDiagnostics, KVCacheManager)
             lineage = session.lineage
             if session_record is not None:
                 session_record.lineage = None
+            if node_id is None and prompt_end is not None and prompt_end in self.nodes:
+                # No final state (it stopped off the commit alignment, e.g.
+                # GLM-5.3-Flash without a saved ring): the prompt-end state is
+                # this request's state, as when NO_FINAL drops the final one.
+                node_id = prompt_end
+                self.nodes[prompt_end].kind = "prompt_end"
+                self._touch(prompt_end)
+                self._count("prompt_end_for_final")
             if node_id is not None and self.nodes[node_id].kind is None:
                 self.nodes[node_id].kind = "final"
             if (
