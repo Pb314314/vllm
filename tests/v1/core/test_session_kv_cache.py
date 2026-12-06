@@ -1459,11 +1459,11 @@ def test_sliding_window_conversations_share_a_system_prompt():
     h.run(third)
 
 
-def test_hybrid_ring_state_needs_no_compression_alignment():
-    """When the open group of a compressed cache lives in a ring buffer
-    (GLM-5.3-Flash), the ring is saved with the recurrent state, so a request
-    stopping mid-group is resumable right where it stopped, with no extra
-    prefill chunk stop at an aligned position."""
+def test_hybrid_ring_state_needs_no_compression_alignment(monkeypatch):
+    """Saving the ring of a compressed cache's open group (GLM-5.3-Flash's
+    indexer tail) with each state makes a request stopping mid-group
+    resumable right where it stopped."""
+    monkeypatch.setenv("VLLM_SESSION_SAVE_RING", "1")
     h = Harness(hybrid=True, compress_ratio=4, ring=True)
     assert h.store.commit_alignment == 1
     first = h.add(list(range(41)), max_tokens=3)
@@ -1473,6 +1473,28 @@ def test_hybrid_ring_state_needs_no_compression_alignment():
     h.step()
     assert h.cached[second.request_id] == first.num_computed_tokens
     h.run(second)
+
+
+def test_hybrid_ring_is_scratch_by_default():
+    """By default states sit at multiples of the compression ratio, where the
+    ring is empty: no state holds a ring block (each takes a whole page of
+    the pool), and a resume recomputes fewer tokens than the ratio."""
+    h = Harness(hybrid=True, compress_ratio=4, ring=True)
+    assert h.store.commit_alignment == 4
+    first = h.add(list(range(41)), max_tokens=3)
+    h.run(first)
+    second = h.add(history(first) + list(range(300, 310)))
+    h.step()
+    cached = h.cached[second.request_id]
+    assert cached == first.num_computed_tokens // 4 * 4 > 0
+    h.run(second)
+    managers = h.store.coordinator.single_type_managers
+    ring = [g for g, m in enumerate(managers) if type(m).__name__ == "CircularBufferManager"]
+    assert ring
+    for node in h.store.nodes.values():
+        for g in ring:
+            assert not node.blocks[g], node
+    check_invariants(h)
 
 
 def test_hybrid_spec_decode_resume_one_token_before_prefill_end():

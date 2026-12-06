@@ -160,14 +160,19 @@ class SessionKVCacheManager(SessionEviction, SessionDiagnostics, KVCacheManager)
         self.commit_points_only = any(
             isinstance(m, MambaManager) or self._windowed(m) for m in managers
         )
-        # In such models a ring buffer (the open group of a compressed cache,
-        # e.g. GLM-5.3-Flash's indexer tail) is state too: saved at commit
-        # points like Mamba state. Attention-only models resume at block
-        # boundaries, where the ring is empty, so it stays per-request scratch.
+        # A ring buffer (the open group of a compressed cache, e.g.
+        # GLM-5.3-Flash's indexer tail) is empty at multiples of the
+        # compression ratio, so states saved there need no ring: it stays
+        # per-request scratch, and a state costs no extra page (each ring
+        # block takes a whole page of the shared pool). Resumes then round
+        # down to the ratio (a few tokens recomputed). Saving the ring makes
+        # any position resumable (experiment knob VLLM_SESSION_SAVE_RING=1).
         self._ring_groups = [
             g
             for g, m in enumerate(managers)
-            if self.commit_points_only and isinstance(m, CircularBufferManager)
+            if self.commit_points_only
+            and isinstance(m, CircularBufferManager)
+            and os.environ.get("VLLM_SESSION_SAVE_RING", "0") == "1"
         ]
         # With speculative decoding, the state after the last verified token
         # lives in whichever speculative block the acceptance count selects,
