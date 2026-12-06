@@ -23,6 +23,8 @@ ALLOWED = {
     # Cut: the writer was aborted or preempted before sealing.
     ("writing", "gone"),
     ("prompt_end", "idle"), ("prompt_end", "superseded"), ("idle", "prompt_end"),
+    # Its request finished and another attached within the same step.
+    ("prompt_end", "attached"), ("prompt_end", "reserved"),
     # Used: queued requests reserve, running ones attach.
     ("idle", "reserved"), ("idle", "attached"), ("reserved", "attached"),
     ("reserved", "idle"), ("superseded", "reserved"), ("superseded", "attached"),

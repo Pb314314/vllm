@@ -1220,7 +1220,7 @@ class Scheduler(SchedulerInterface):
                         continue
                     if (
                         self.cache_config.session_cache
-                        and self.kv_cache_manager.wait_for_live_sessions(request)  # type: ignore[attr-defined]
+                        and self.kv_cache_manager.waits_for_reload(request)  # type: ignore[attr-defined]
                     ):
                         skip_request(request_queue)
                         continue

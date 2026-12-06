@@ -25,7 +25,7 @@ import math
 import os
 import secrets
 import time
-from collections import Counter, OrderedDict, deque
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from typing import Any
@@ -82,19 +82,6 @@ logger = init_logger(__name__)
 SESSION_CHECKPOINT_HINT = "session_checkpoint"
 
 
-def hinted_prompt_end(request: Request) -> int | None:
-    """Where the renderer marked the prompt's last message end."""
-    hints = request.kv_hints
-    if hints is None:
-        return None
-    for action in hints.actions:
-        if action.action_type == SESSION_CHECKPOINT_HINT:
-            end = action.payload.get("prompt_end")
-            if end is not None:
-                return int(end)
-    return None
-
-
 def hinted_positions(request: Request) -> tuple[int, ...]:
     hints = request.kv_hints
     if hints is None:
@@ -110,23 +97,6 @@ def hinted_positions(request: Request) -> tuple[int, ...]:
         )
     )
 
-
-# Admission under memory pressure, chosen on GB200 (GLM-5.3, DeepSeek-V4.1,
-# MiMo-V2.6; same-node mirrored runs). Both apply only while sessions keep
-# coming back to states eviction removed, or once the client releases the
-# sessions it ends; traffic that does not thrash is admitted as with prefix
-# caching.
-# - A request that starts a new session waits (later turns of live sessions
-#   go ahead) unless free blocks and blocks only inactive sessions' states
-#   hold cover its prompt and leave this share of the pool to live sessions
-#   and running requests: +17-20% on GLM-5.3 RL, +19-25% on GLM-5.3 agents at
-#   N=256, at the cost of new sessions' first turns queueing.
-_LIVE_BUDGET = 0.9
-# - While other requests run, a request that starts may not evict idle states
-#   below this share of the pool; it waits for the running requests (+21% over
-#   prefix caching on GLM-5.3 + MTP5, where running requests' speculative state
-#   alone overflows the pool).
-_STATE_RESERVE = 0.7
 
 # Seconds between recomputing usage and session pressure, which scan every
 # held block.
@@ -214,14 +184,10 @@ class SessionKVCacheManager(KVCacheManager):
         # e.g. GLM-5.3-Flash's indexer tail) is state too: saved at commit
         # points like Mamba state. Attention-only models resume at block
         # boundaries, where the ring is empty, so it stays per-request scratch.
-        # (With VLLM_SESSION_APC_POINTS=1 states sit on block boundaries like
-        # attention-only resumes, so the ring stays per-request scratch.)
         self._ring_groups = [
             g
             for g, m in enumerate(managers)
-            if self.commit_points_only
-            and isinstance(m, CircularBufferManager)
-            and os.environ.get("VLLM_SESSION_APC_POINTS", "0") != "1"
+            if self.commit_points_only and isinstance(m, CircularBufferManager)
         ]
         # With speculative decoding, the state after the last verified token
         # lives in whichever speculative block the acceptance count selects,
@@ -313,89 +279,15 @@ class SessionKVCacheManager(KVCacheManager):
             self.commit_points_only
             and os.environ.get("VLLM_SESSION_SAVE_PROMPT_END", "1") == "1"
         )
-        # Experiment knob: keep both of every turn's states (prompt end and
-        # final) until the session's next turn picks one, instead of
-        # predicting which one it will need.
-        self._keep_both = os.environ.get("VLLM_SESSION_KEEP_BOTH", "0") == "1"
         # Experiment knob: never keep a turn's final state (reply end); keep
         # its prompt-end state instead, as prefix caching would.
         self._no_final = self.commit_points_only and (
             os.environ.get("VLLM_SESSION_NO_FINAL", "0") == "1"
         )
-        # Experiment knob: evict a hybrid checkpoint whose attention blocks
-        # other states still hold (a fork point on a live session's prefix,
-        # freeing only its recurrent state) only once nothing else is left.
-        # Experiment knob: keep the state a session continued from, as the
-        # first to evict, for later turns that diverge before the new one.
-        # ("lru": kept in plain recency order, like any other state.)
-        # A state a later turn continued past stays cached, aging out by LRU
-        # like any other (forks and rewrites still resume from it).
-        # Default: a state a newer one superseded stays, first in line for
-        # eviction (kept at the tail it would crowd out other sessions' resume
-        # states). "lru" keeps it in LRU order; "0" drops it at once.
-        self._keep_superseded = os.environ.get("VLLM_SESSION_KEEP_SUPERSEDED", "1")
-        # Superseded states demoted to the LRU head and not used since.
-        self._demoted: set[NodeId] = set()
-        self._superseded_lru = self._keep_superseded == "lru"
-        self._keep_superseded = self._keep_superseded in ("1", "lru")
-        # Experiment knob: save a state every this many prompt tokens in every
-        # hybrid prefill (rounded to the checkpoint block), like prefix
-        # caching's states at block boundaries; 0 keeps the adaptive default.
-        every = int(os.environ.get("VLLM_SESSION_CHECKPOINT_EVERY", "0"))
-        self._checkpoint_every = (
-            max(self.checkpoint_block, every - every % max(1, self.checkpoint_block))
-            if every and self.checkpoint_block
-            else 0
-        )
-        # Experiment knob: VLLM_SESSION_EVICTION=gdsf ranks a hybrid model's
-        # idle states by the recompute their loss costs per block they free
-        # (Greedy-Dual-Size-Frequency) instead of by recency alone.
-        self._gdsf = (
-            self.commit_points_only
-            and os.environ.get("VLLM_SESSION_EVICTION", "lru") == "gdsf"
-        )
-        self._gd_clock = 0.0
-        self._gd_base: dict[NodeId, float] = {}
-        self._gd_uses: Counter[NodeId] = Counter()
-        # Experiment knob: states saved where the renderer marks a system
-        # prompt's end are refreshed whenever their client session is used,
-        # so a session that later rewrites its history after the system prompt
-        # still finds them; every other state ages by its own last use.
-        self._anchor_hints = os.environ.get("VLLM_SESSION_ANCHOR_HINTS", "0") == "1"
-        self._anchors: dict[Any, set[NodeId]] = {}
-        # Experiment knob: VLLM_SESSION_PROMPT_END=structural saves a chat
-        # turn's prompt-end state where its last message ends (renderer hint)
-        # instead of before the trailing tokens later turns were seen dropping.
-        self._structural_prompt_end = (
-            os.environ.get("VLLM_SESSION_PROMPT_END", "learned") == "structural"
-        )
-        # Experiment knob: VLLM_SESSION_EVICT_LEAVES=1 evicts a hybrid model's
-        # idle states least recently used first among the deepest states of
-        # their paths only, so a path loses its tail first, as prefix caching
-        # frees a request's blocks tail first.
-        self._evict_leaves = self.commit_points_only and (
-            os.environ.get("VLLM_SESSION_EVICT_LEAVES", "0") == "1"
-        )
-        # Experiment knob: VLLM_SESSION_APC_POINTS=1 saves hybrid states only
-        # where prefix caching keeps them by default: the last block boundary
-        # before a prompt's end, the block boundary at or below where a prompt
-        # diverges from stored ones, and a request's final state (prefix
-        # caching keeps the last block boundary its decode crossed); no
-        # adaptive block-aligned checkpoints.
-        self._apc_points = self.commit_points_only and (
-            os.environ.get("VLLM_SESSION_APC_POINTS", "0") == "1"
-        )
-        self._apc_block = self.checkpoint_block or self.commit_alignment
-        # Experiment knob: VLLM_SESSION_EXACT_GATE=x saves prompt-end states at
-        # the block boundary below (as prefix caching does) instead of exactly
-        # while above a share x of the last 128 session turns came back to an
-        # evicted state, and exactly again once that share is below x / 4.
-        self._exact_gate = float(os.environ.get("VLLM_SESSION_EXACT_GATE", "0"))
-        self._recent_lost: deque[bool] = deque(maxlen=128)
-        self._exact_off = False
-        self._keep_prefix_states = (
-            os.environ.get("VLLM_SESSION_KEEP_PREFIX_STATES", "0") == "1"
-        )
+        # A state a newer one superseded (the session continued past it)
+        # stays for turns that rewrite later context, but first in line for
+        # eviction: kept in recency order it would crowd out other sessions'
+        # resume states.
 
         self.epoch = 0
         self.seq = 0
@@ -404,9 +296,6 @@ class SessionKVCacheManager(KVCacheManager):
         self._next_node_id = 1
         # Least recently used first.
         self.nodes: OrderedDict[NodeId, _Node] = OrderedDict()
-        # Queued requests and the state each is bound to resume from.
-        # Experiment knob (not a supported setting): VLLM_SESSION_PROTECT_WAITING=0
-        # restores plain LRU.
         # Debug knob: log block pool occupancy every this many seconds.
         self._occupancy_interval = envs.VLLM_SESSION_OCCUPANCY_S
         self._next_occupancy = 0.0
@@ -422,35 +311,22 @@ class SessionKVCacheManager(KVCacheManager):
         self._clock = time.monotonic
         # When each node was last used (LRU order of `nodes` is the same).
         self._touched: dict[NodeId, float] = {}
-        # Idle gaps after which sessions came back, newest last; a session
-        # idle for twice their 95th percentile is taken as inactive.
-        self._return_gaps: deque[float] = deque(maxlen=512)
-        self._horizon: float | None = None
-        self._new_sessions_wait = False
-        # Whether the client releases sessions it ends.
-        self._releases_seen = False
-        # Experiment knob: 0 admits as with prefix caching under any pressure.
-        self._admission_control = (
-            os.environ.get("VLLM_SESSION_ADMISSION_CONTROL", "1") == "1"
-        )
         # Block-aligned checkpoints made for new prefixes, how many were resumed
         # from, and those not yet resumed from.
         self._aligned_made = 0
         self._aligned_used = 0
         self._aligned_nodes: set[NodeId] = set()
         self._aligned_asks = 0
-        # Admitted later turns of sessions: whether eviction had removed their
-        # session's latest state (True, `SessionBinding.lost_state`) or not,
+        # Diagnostics: later turns of sessions, by whether eviction had
+        # removed their session's latest state (`SessionBinding.lost_state`),
         # halved past 1024 to follow the workload.
         self._resume_outcomes: Counter[bool] = Counter()
-        self._reserving = False
-        self._admitting = False
+        # Superseded states demoted to the LRU head and not used since.
+        self._demoted: set[NodeId] = set()
         # Tests and model bring-up: any unexpected fallback is an error.
         self._strict = envs.VLLM_SESSION_STRICT
         self._seal_failure = ""
-        self.protect_waiting = (
-            os.environ.get("VLLM_SESSION_PROTECT_WAITING", "1") == "1"
-        )
+        # Queued requests and the state each is bound to resume from.
         self._waiting: dict[str, NodeId] = {}
         # A hybrid request's prompt-end state and its final state: the next
         # turn resumes from one (the final one if it kept the reply, the
@@ -473,9 +349,6 @@ class SessionKVCacheManager(KVCacheManager):
         self._stops: dict[str, int] = {}
         self._listeners: list[Callable[[StoreEvent], None]] = []
         self._find_state: Callable[..., NodeId | None] | None = None
-        # Save a state only once per instance: a request reaching a position
-        # where an identical state is already saved uses that one.
-        self._dedup = os.environ.get("VLLM_SESSION_DEDUP", "1") == "1"
         self._rebind: Callable[[Request], SessionBinding] | None = None
         # The attach just handed to the scheduler, protected from eviction
         # only while that request allocates; after that the request holds the
@@ -535,7 +408,7 @@ class SessionKVCacheManager(KVCacheManager):
             self._find_state = find_state
 
     def _duplicate_of(self, request: Request, end: int) -> "_Node | None":
-        if not self._dedup or self._find_state is None or not self.commit_points_only:
+        if self._find_state is None or not self.commit_points_only:
             return None
         node_id = self._find_state(request, end)
         node = self.nodes.get(node_id) if node_id is not None else None
@@ -628,11 +501,11 @@ class SessionKVCacheManager(KVCacheManager):
                 if resume < p < request.num_prompt_tokens
             )
         if found is None:
-            request.checkpoint_block = self._checkpoint_every or (
+            request.checkpoint_block = (
                 self.checkpoint_block if self._aligned_checkpoints_pay() else 0
             )
             return self.empty_kv_cache_blocks, 0, checkpoint
-        request.checkpoint_block = self._checkpoint_every
+        request.checkpoint_block = 0
 
         node, length = found
         self._pending = (request.request_id, node, length)
@@ -716,7 +589,6 @@ class SessionKVCacheManager(KVCacheManager):
         if self._occupancy_interval and time.monotonic() >= self._next_occupancy:
             self._next_occupancy = time.monotonic() + self._occupancy_interval
             self._log_occupancy()
-        self._new_sessions_wait = False
         self._unsettled.clear()
         self._copy_sources.clear()
         self._scheduled_from.clear()
@@ -750,12 +622,6 @@ class SessionKVCacheManager(KVCacheManager):
         if not self.commit_points_only:
             return 0
         shared -= shared % self.commit_alignment
-        if self._apc_points:
-            shared -= shared % self._apc_block
-            if shared > resume and shared >= self._apc_block:
-                return shared
-            prefill_end = self._prefill_save_point(request)
-            return prefill_end if prefill_end > resume else 0
         if shared - resume >= self.min_checkpoint_gap or (
             # Resumed at a block-aligned prefill checkpoint: the exact
             # divergence (a system prompt's end) serves every later request.
@@ -769,7 +635,7 @@ class SessionKVCacheManager(KVCacheManager):
         return prefill_end if prefill_end > resume else 0
 
     def _wants_prompt_end(self, request: Request) -> bool:
-        if self._keep_both or self._no_final:
+        if self._no_final:
             return True
         lineage = self._lineage.get(request.request_id)
         if lineage is not None:
@@ -789,32 +655,8 @@ class SessionKVCacheManager(KVCacheManager):
         # costs every request a step. Copies sent together (parallel samples)
         # resume where they diverge, one token short, from the checkpoint the
         # second one saves there.
-        if self._apc_points or self._exact_gated():
-            end = request.num_prompt_tokens - 1
-            end -= end % self._apc_block
-            return max(end - end % self.commit_alignment, 0)
-        if self._structural_prompt_end:
-            # A chat prompt ends with the opener the template appends for the
-            # reply, which later turns render differently: its state is kept
-            # where the last message ends. Token prompts keep their end.
-            end = hinted_prompt_end(request)
-            if end is None or not 0 < end <= request.num_prompt_tokens:
-                end = request.num_prompt_tokens
-            return max(end - end % self.commit_alignment, 0)
         end = request.num_prompt_tokens - self._prompt_tail(request)
         return max(end - end % self.commit_alignment, 0)
-
-    def _exact_gated(self) -> bool:
-        if not self._exact_gate or len(self._recent_lost) < 32:
-            return self._exact_off
-        rate = sum(self._recent_lost) / len(self._recent_lost)
-        off = rate > (self._exact_gate / 4 if self._exact_off else self._exact_gate)
-        if off != self._exact_off:
-            self._count("exact_off" if off else "exact_on")
-            self._exact_off = off
-        if off:
-            self._count("exact_gated_saves")
-        return off
 
     def _prompt_tail(self, request: Request) -> int:
         """How many trailing tokens of this prompt later turns drop: the tail
@@ -884,17 +726,7 @@ class SessionKVCacheManager(KVCacheManager):
     ) -> KVCacheBlocks | None:
         if self._pending is not None and self._pending[0] != request.request_id:
             self._pending = None
-        managers = self.coordinator.single_type_managers
-        running = managers[0].req_to_blocks
-        self._admitting = request.num_computed_tokens == 0 and (
-            len(running) > (request.request_id in running)
-        )
-        try:
-            new_blocks = super().allocate_slots(
-                request, num_new_tokens, *args, **kwargs
-            )
-        finally:
-            self._admitting = False
+        new_blocks = super().allocate_slots(request, num_new_tokens, *args, **kwargs)
         pending, self._pending = self._pending, None
         if new_blocks is None:
             return None
@@ -920,7 +752,6 @@ class SessionKVCacheManager(KVCacheManager):
             and request.num_preemptions == 0
         ):
             self._resume_outcomes[lost] += 1
-            self._recent_lost.append(lost)
             if self._resume_outcomes.total() > 1024:
                 for key in self._resume_outcomes:
                     self._resume_outcomes[key] //= 2
@@ -937,15 +768,7 @@ class SessionKVCacheManager(KVCacheManager):
             kind = self._kind.get(node.node_id)
             if kind is not None:
                 self._lineage[request.request_id] = kind
-            if lost is False and node.node_id in self._touched:
-                self._note_return(self._clock() - self._touched[node.node_id])
             self._touch(node.node_id)
-            if self._anchor_hints:
-                if length in hinted_positions(request):
-                    self._anchors.setdefault(self._anchor_key(request), set()).add(
-                        node.node_id
-                    )
-                self._touch_anchors(request)
             self.num_attached_requests += 1
             self.num_attached_tokens += length
         self._scheduled_from[request.request_id] = num_scheduled_end - num_new_tokens
@@ -1025,11 +848,6 @@ class SessionKVCacheManager(KVCacheManager):
                 )
             if not sealed:
                 self._seal_fallback("checkpoint", checkpoint is None)
-            if sealed and self._anchor_hints and boundary in hinted_positions(request):
-                self._anchors.setdefault(self._anchor_key(request), set()).add(
-                    checkpoint.node_id
-                )
-                self._count("anchors_saved")
             if (
                 sealed
                 and request.checkpoint_block
@@ -1363,16 +1181,6 @@ class SessionKVCacheManager(KVCacheManager):
                             # Never resumable: free the reply's blocks now.
                             self._remove(committed)
                         committed = None
-                    elif (
-                        self._apc_points
-                        and committed.commit_points == (end,)
-                        and end // self._apc_block
-                        <= (request.num_prompt_tokens - 1) // self._apc_block
-                    ):
-                        # Prefix caching keeps a final state only where the
-                        # decode crossed a block boundary.
-                        self._remove(committed)
-                        committed = None
             node_id = (
                 committed.node_id
                 if committed is not None and request.status in _COMMITTED
@@ -1416,7 +1224,6 @@ class SessionKVCacheManager(KVCacheManager):
                 and prompt_end != node_id
                 and (lineage == "prompt_end" or self._no_final)
                 and prompt_end in self.nodes
-                and not self._keep_both
             ):
                 # This session's turns drop the reply: keep the prompt end only.
                 self._kind[prompt_end] = "prompt_end"
@@ -1478,19 +1285,13 @@ class SessionKVCacheManager(KVCacheManager):
                 and resumed is not committed
                 and self._covers(resumed, length)
             ):
-                # The session continues from the request's own state.
-                if self._keep_superseded and (self._gdsf or self._superseded_lru):
-                    # Kept for turns that rewrite earlier context; eviction
-                    # weighs it like any other state.
-                    pass
-                elif self._keep_superseded:
-                    # Kept for turns that rewrite earlier context, first to go.
-                    self.nodes.move_to_end(resumed.node_id, last=False)
-                    self._touched[resumed.node_id] = 0.0
-                    self._demoted.add(resumed.node_id)
-                    self._count("superseded_demoted")
-                else:
-                    self._remove(resumed)
+                # The session continues from the request's own state: the
+                # one it resumed is kept for turns that rewrite later
+                # context, first in line for eviction.
+                self.nodes.move_to_end(resumed.node_id, last=False)
+                self._touched[resumed.node_id] = 0.0
+                self._demoted.add(resumed.node_id)
+                self._count("superseded_demoted")
         else:
             own = self._own.get(request_id)
             computed = self._scheduled_from.get(request_id)
@@ -1517,7 +1318,6 @@ class SessionKVCacheManager(KVCacheManager):
         """Free the given states of ended sessions as far as nothing else uses
         them, and the rest as soon as nothing does. Returns the number of
         blocks freed now."""
-        self._releases_seen = True
         num_free = self.block_pool.get_num_free_blocks()
         # A hybrid session's checkpoints (divergences, system prompts) serve
         # every session sharing that prefix: only its own turns' states go.
@@ -1558,120 +1358,18 @@ class SessionKVCacheManager(KVCacheManager):
                 self._remove(node)
 
     # ---------------------------------------------------------------- eviction
-    def _thrashing(self) -> bool:
-        """Whether sessions come back to evicted states often enough that new
-        admissions should wait instead of evicting more: on above 5% of the
-        recent session turns, off again below 1% (the reserve itself lowers
-        the rate, so it stays on while sessions still lose states)."""
-        lost, total = self._resume_outcomes[True], self._resume_outcomes.total()
-        if total >= 32:
-            reserving = lost > (0.01 if self._reserving else 0.05) * total
-            if reserving != self._reserving:
-                self._count("reserve_on" if reserving else "reserve_off")
-            self._reserving = reserving
-        return self._reserving
-
-    def _anchor_key(self, request: Request) -> Any:
-        return (request.cache_salt, request.session_id or request.request_id)
-
-    def _touch_anchors(self, request: Request) -> None:
-        anchors = self._anchors.get(self._anchor_key(request))
-        if not anchors:
-            return
-        for node_id in list(anchors):
-            if node_id in self.nodes:
-                self._touch(node_id)
-                self._count("anchor_touches")
-            else:
-                anchors.discard(node_id)
-
     def _touch(self, node_id: NodeId) -> None:
         self.nodes.move_to_end(node_id)
         self._touched[node_id] = self._clock()
-        if self._gdsf:
-            self._gd_base[node_id] = self._gd_clock
-            self._gd_uses[node_id] += 1
         if self.host is not None:
             self.host.touch(node_id)
 
-    def _note_return(self, gap: float) -> None:
-        self._return_gaps.append(gap)
-        if len(self._return_gaps) >= 32 and len(self._return_gaps) % 16 == 0:
-            gaps = sorted(self._return_gaps)
-            self._horizon = 2 * gaps[int(0.95 * (len(gaps) - 1))]
-
-    def wait_for_live_sessions(self, request: Request) -> bool:
-        """Whether a waiting request that starts a new session should stay
-        queued (later turns of live sessions behind it still go): it would
-        take blocks live sessions' states hold, or the headroom running
-        requests grow into."""
+    def waits_for_reload(self, request: Request) -> bool:
+        """Whether a waiting request stays queued for its state to come back
+        from host memory (started when it was last considered)."""
         if request.request_id in self._awaiting_reload:
             self._awaiting_reload.discard(request.request_id)
             return True
-        binding = request.session_binding
-        if (
-            not self._admission_control
-            or request.num_computed_tokens
-            or request.num_preemptions
-            or (binding is not None and binding.lost_state is not None)
-            or not next(iter(self.coordinator.single_type_managers)).req_to_blocks
-            # A client that releases sessions it ends (RL rollouts) tells which
-            # idle states are live, so hold new sessions back from the start.
-            # Without releases, finished sessions look live until they age
-            # out; only sessions coming back to evicted states show that live
-            # states are what the pool lacks.
-            or (not self._releases_seen and not self._thrashing())
-        ):
-            return False
-        # Within a step nothing frees up: once one new session waits, the
-        # rest do too, without rescanning the states.
-        if not self._new_sessions_wait and self._room_for_new_session(
-            self._prompt_blocks(request)
-        ):
-            return False
-        self._new_sessions_wait = True
-        self._count("admission_waits_for_live_sessions")
-        return True
-
-    def _prompt_blocks(self, request: Request) -> int:
-        return sum(
-            cdiv(request.num_prompt_tokens, size)
-            for size, m in zip(self.block_sizes, self.coordinator.single_type_managers)
-            if self._positional(m) and not self._stateful(m)
-        )
-
-    def _room_for_new_session(self, num_blocks: int) -> bool:
-        """Whether a request starting a new session fits in free blocks and
-        blocks only inactive sessions' states hold, leaving `_LIVE_BUDGET` of
-        the pool to live sessions and running requests. Until sessions are
-        seen coming back, every idle state counts as inactive."""
-        if self._horizon is None:
-            return True
-        pool = self.block_pool.num_gpu_blocks
-        headroom = (1 - _LIVE_BUDGET) * pool
-        free = self.block_pool.get_num_free_blocks()
-        need = num_blocks + headroom - free
-        if need <= 0:
-            return True
-        stale = self._clock() - self._horizon
-        protected = self._protected()
-        blocks = self.block_pool.blocks
-        seen: set[int] = set()
-        for node in self.nodes.values():
-            if self._touched.get(node.node_id, 0.0) > stale:
-                break
-            if node.node_id in protected:
-                continue
-            for group in node.blocks:
-                for b in group:
-                    if (
-                        not b.is_null
-                        and b.block_id not in seen
-                        and self._held[b.block_id] == blocks[b.block_id].ref_cnt
-                    ):
-                        seen.add(b.block_id)
-            if len(seen) >= need:
-                return True
         return False
 
     def _ensure_free_blocks(self, num_blocks: int) -> bool:
@@ -1679,16 +1377,6 @@ class SessionKVCacheManager(KVCacheManager):
         deficit = num_blocks - self.block_pool.get_num_free_blocks()
         if deficit <= 0:
             return True
-        if (
-            self._admitting
-            and self._admission_control
-            and self._thrashing()
-            and len(self._held) - deficit
-            < _STATE_RESERVE * self.block_pool.num_gpu_blocks
-        ):
-            self._count("admission_waits_for_reserve")
-            return False
-
         if self._num_reclaimable_blocks(deficit) < deficit and not (
             self._cut_pending_tail()
             and self._num_reclaimable_blocks(
@@ -1826,8 +1514,6 @@ class SessionKVCacheManager(KVCacheManager):
         one-off prompts): after 32 made, at least 1 in 20 must be resumed. One
         new prefix in 20 still gets them, so the rate can recover."""
         self._aligned_asks += 1
-        if self._apc_points:
-            return False
         return (
             self._aligned_made < 32
             or 20 * self._aligned_used >= self._aligned_made
@@ -1903,7 +1589,7 @@ class SessionKVCacheManager(KVCacheManager):
         state out of eviction while anything else can go, since the request
         is about to read it."""
         binding = request.session_binding
-        if self.protect_waiting and binding is not None and binding.candidates:
+        if binding is not None and binding.candidates:
             self._waiting[request.request_id] = binding.candidates[0].node_id
         if self.save_prompt_end and binding is not None:
             for node_id, overshoot in binding.overshoot:
@@ -1943,106 +1629,10 @@ class SessionKVCacheManager(KVCacheManager):
             )
         return self._evict_from(self.nodes.values(), protected, num_blocks)
 
-    def _gd_victim(
-        self, nodes: Iterable[_Node], protected: set[NodeId]
-    ) -> _Node | None:
-        """The idle state whose loss costs the least recompute per block it
-        frees, weighted by how often and how recently it was used: priority
-        `clock at last use + uses * cost / size`, the lowest goes, and the
-        clock moves to its priority (Greedy-Dual-Size-Frequency). Cost is the
-        positions a request resuming it would recompute from the next state
-        below it on its path; size, the blocks only it holds."""
-        candidates = [n for n in nodes if n.node_id not in protected]
-        if not candidates:
-            return None
-        managers = self.coordinator.single_type_managers
-        group = next(
-            g
-            for g, m in enumerate(managers)
-            if self._positional(m) and not self._stateful(m)
-        )
-        size_of = managers[group].block_size
-        # Resume positions of all states by the last whole block before them.
-        below: dict[int, list[tuple[int, NodeId]]] = {}
-        resume: dict[NodeId, int] = {}
-        for node in self.nodes.values():
-            r = node.resume_length(node.end, self.resume_alignment)
-            resume[node.node_id] = r
-            blocks = node.blocks[group]
-            if r >= size_of and r // size_of <= len(blocks):
-                below.setdefault(blocks[r // size_of - 1].block_id, []).append(
-                    (r, node.node_id)
-                )
-        pool = self.block_pool.blocks
-        best, best_priority = None, math.inf
-        for node in candidates:
-            r = resume[node.node_id]
-            blocks = node.blocks[group]
-            fallback = 0
-            for i in range(min(r // size_of, len(blocks)) - 1, -1, -1):
-                found = [
-                    p
-                    for p, other in below.get(blocks[i].block_id, ())
-                    if other != node.node_id and p <= r
-                ]
-                if found:
-                    fallback = max(found)
-                    break
-            size = sum(
-                1
-                for g in node.blocks
-                for b in g
-                if not b.is_null and pool[b.block_id].ref_cnt == 1
-            )
-            priority = self._gd_base.get(node.node_id, self._gd_clock) + (
-                max(1, self._gd_uses[node.node_id]) * (r - fallback) / max(1, size)
-            )
-            if priority < best_priority:
-                best, best_priority = node, priority
-        if best is not None:
-            self._gd_clock = max(self._gd_clock, best_priority)
-        return best
-
-    def _deeper_holders(self) -> dict[int, int]:
-        """For each block a node ends its whole blocks with, the end of the
-        deepest node holding it."""
-        managers = self.coordinator.single_type_managers
-        group = next(
-            g
-            for g, m in enumerate(managers)
-            if self._positional(m) and not self._stateful(m)
-        )
-        deepest: dict[int, int] = {}
-        for node in self.nodes.values():
-            for block in node.blocks[group]:
-                if not block.is_null and deepest.get(block.block_id, -1) < node.end:
-                    deepest[block.block_id] = node.end
-        self._leaf_group = group
-        return deepest
-
-    def _is_leaf(self, node: _Node, deepest: dict[int, int]) -> bool:
-        size = self.coordinator.single_type_managers[self._leaf_group].block_size
-        full = node.end // size
-        blocks = node.blocks[self._leaf_group]
-        if full == 0 or full > len(blocks):
-            return True
-        return deepest.get(blocks[full - 1].block_id, -1) <= node.end
-
     def _evict_from(
         self, nodes: Iterable[_Node], protected: set[NodeId], num_blocks: int
     ) -> bool:
-        if self._evict_leaves:
-            nodes = list(nodes)
-            deepest = self._deeper_holders()
-            leaves = [n for n in nodes if self._is_leaf(n, deepest)]
-            # Deeper states that eviction must keep (running, queued) keep
-            # their paths too; without any leaf, fall back to plain LRU.
-            nodes = leaves or nodes
-            self._count("evict_leaf")
-        if self._gdsf:
-            nodes = [n] if (n := self._gd_victim(nodes, protected)) else []
-        deferred: list[_Node] = []
-        for node in self._prefix_states_last(nodes, protected, deferred):
+        for node in nodes:
             if node.node_id in protected:
                 continue
             self._count(f"evict_{self._kind.get(node.node_id, 'other')}")
@@ -2060,34 +1650,6 @@ class SessionKVCacheManager(KVCacheManager):
                 self._remove(node, evicted=True)
             return True
         return False
-
-    def _prefix_states_last(
-        self, nodes: Iterable[_Node], protected: set[NodeId], deferred: list[_Node]
-    ) -> Iterable[_Node]:
-        """`nodes` in order, hybrid checkpoints on other states' prefixes
-        after the rest when keeping those."""
-        if not (self._keep_prefix_states and self.commit_points_only):
-            yield from nodes
-            return
-        for node in nodes:
-            if node.node_id not in protected and self._on_held_prefix(node):
-                deferred.append(node)
-            else:
-                yield node
-        yield from list(deferred)
-
-    def _on_held_prefix(self, node: _Node) -> bool:
-        """Whether `node` is a checkpoint whose last attention block another
-        state also holds: removing it frees only its recurrent state."""
-        if node.node_id in self._kind:
-            return False
-        for manager, blocks in zip(self.coordinator.single_type_managers, node.blocks):
-            if self._stateful(manager) or not self._positional(manager):
-                continue
-            last = next((b for b in reversed(blocks) if not b.is_null), None)
-            if last is not None and self._held[last.block_id] < 2:
-                return False
-        return True
 
     def _trims_whole_nodes(self) -> bool:
         # A hybrid state resumes only at its commit points; anything else can
@@ -2172,8 +1734,6 @@ class SessionKVCacheManager(KVCacheManager):
             self._demoted.discard(node.node_id)
             self._count("superseded_removed_unused")
         del self.nodes[node.node_id]
-        self._gd_base.pop(node.node_id, None)
-        self._gd_uses.pop(node.node_id, None)
         if self.host is not None:
             self.host.drop(node.node_id)
         self._touched.pop(node.node_id, None)
@@ -2323,12 +1883,7 @@ class SessionKVCacheManager(KVCacheManager):
         self._idle_blocks = sum(
             held == blocks[block_id].ref_cnt for block_id, held in self._held.items()
         )
-        stale = -math.inf if self._horizon is None else self._clock() - self._horizon
-        live_states = 0
-        for node in reversed(self.nodes.values()):
-            if self._touched.get(node.node_id, 0.0) <= stale:
-                break
-            live_states += 1
+        live_states = len(self.nodes)
         total = self.block_pool.num_gpu_blocks - 1
         used = total - self.block_pool.get_num_free_blocks() - self._idle_blocks
         self._usage = max(0.0, used / total) if total > 0 else 0.0
@@ -2339,7 +1894,6 @@ class SessionKVCacheManager(KVCacheManager):
             "lost_state_rate": (
                 outcomes[True] / outcomes.total() if outcomes.total() else 0.0
             ),
-            "inactive_after_s": self._horizon or 0.0,
         }
 
     def session_pressure(self) -> dict[str, float]:

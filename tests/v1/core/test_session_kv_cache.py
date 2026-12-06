@@ -462,33 +462,28 @@ def test_evicted_candidate_falls_back_to_surviving_shorter_state():
     h.run(late)
 
 
-def test_attention_state_covered_by_its_continuation_is_dropped(monkeypatch):
+def test_attention_state_covered_by_its_continuation_is_demoted():
     """Attention-only: a continuation that resumed an earlier state at its
-    last block boundary holds every position that state can be resumed at,
-    so once it finishes the earlier state is dropped; a request matching only
-    the earlier prefix resumes from the continuation's state."""
-    # The old default: a state its own continuation covers is dropped.
-    monkeypatch.setenv("VLLM_SESSION_KEEP_SUPERSEDED", "0")
+    last block boundary supersedes it; the earlier state stays, first in line
+    for eviction, and a request matching only the earlier prefix resumes."""
     h = Harness()
     root = h.add(list(range(48)))
     h.run(root)
     root_id = h.session(root).cursor
     later = h.add(history(root) + list(range(500, 532)))
     h.run(later)
-    assert root_id not in h.store.nodes
-    assert root_id not in h.resolver.nodes
+    assert root_id in h.store._demoted
+    assert next(iter(h.store.nodes)) == root_id
     branch = h.add(history(root) + [9])
     h.step()
     assert h.cached[branch.request_id] == len(history(root)) // BLOCK * BLOCK
     h.run(branch)
 
 
-def test_intermediate_hybrid_state_is_evicted_without_its_descendant(monkeypatch):
+def test_intermediate_hybrid_state_is_evicted_without_its_descendant():
     """A state holds every block it needs, so evicting an earlier state of a
     conversation frees its saved recurrent state while the later state still
     resumes the whole conversation."""
-    # The old default: a state its own continuation covers is dropped.
-    monkeypatch.setenv("VLLM_SESSION_KEEP_SUPERSEDED", "0")
     h = Harness(hybrid=True)
     first = h.add(list(range(40)), max_tokens=3)
     h.run(first)
@@ -498,7 +493,9 @@ def test_intermediate_hybrid_state_is_evicted_without_its_descendant(monkeypatch
     later = h.store.nodes[h.session(second).cursor]
     assert later.end > earlier.end
     (state,) = earlier.blocks[1]
-    # The next turn continued from it, so it is already gone.
+    # The next turn continued from it: superseded, so evicted first.
+    assert next(iter(h.store.nodes)) == earlier.node_id
+    assert h.store._evict(1)
     assert earlier.node_id not in h.store.nodes
     assert state.ref_cnt == 0
     third = h.add(history(second) + [7, 8])
@@ -733,11 +730,9 @@ def test_waiting_request_match_does_not_preempt_running_requests():
     assert running.num_preemptions == 0
 
 
-def test_continued_attention_state_is_dropped_without_eviction(monkeypatch):
-    """A continuation that covers the earlier state replaces it once it
-    finishes, freeing nothing through eviction."""
-    # The old default: a state its own continuation covers is dropped.
-    monkeypatch.setenv("VLLM_SESSION_KEEP_SUPERSEDED", "0")
+def test_continued_attention_state_is_demoted_without_eviction():
+    """A continuation that covers the earlier state supersedes it once it
+    finishes: kept (demoted), nothing evicted."""
     h = Harness()
     first = h.add(list(range(40)))
     h.run(first)
@@ -745,7 +740,7 @@ def test_continued_attention_state_is_dropped_without_eviction(monkeypatch):
     assert earlier.end % BLOCK == 0
     second = h.add(history(first) + list(range(300, 340)))
     h.run(second)
-    assert earlier.node_id not in h.store.nodes
+    assert earlier.node_id in h.store._demoted
     assert h.store.num_evicted_blocks == 0
     third = h.add(history(second) + [1])
     h.step()
@@ -1596,12 +1591,10 @@ def test_hybrid_spec_session_keeping_replies_drops_its_prompt_end_states():
     assert len(second.prompt_token_ids) not in ends
 
 
-def test_hybrid_spec_session_supersedes_its_previous_states(monkeypatch):
+def test_hybrid_spec_session_supersedes_its_previous_states():
     """A speculative hybrid request saves a prompt-end copy while it runs; at
-    finish the state it attached to (the previous turn's) still goes, so a
-    session keeps its latest states only instead of one per turn."""
-    # The old default: a state its own continuation covers is dropped.
-    monkeypatch.setenv("VLLM_SESSION_KEEP_SUPERSEDED", "0")
+    finish the state it attached to (the previous turn's) is superseded:
+    demoted, so a session's older turns are the first to go."""
     h = Harness(hybrid=True, num_speculative_blocks=2)
     request = h.add(list(range(40)), max_tokens=5)
     h.run(request)
@@ -1614,8 +1607,9 @@ def test_hybrid_spec_session_supersedes_its_previous_states(monkeypatch):
         h.run(request)
         assert h.cached[request.request_id] == finals[-1]
         finals.append(request.num_computed_tokens)
-    ends = {node.end for node in h.store.nodes.values()}
-    assert not ends & set(finals[:-1])
+    for node in h.store.nodes.values():
+        if node.end in finals[:-1]:
+            assert node.node_id in h.store._demoted, node.end
 
 
 def test_hybrid_spec_with_ring_resumes_where_it_stopped():
@@ -1684,24 +1678,6 @@ def test_hybrid_hinted_system_prompt_end_resumes_from_the_second_request():
     h.run(second)
 
 
-def test_state_reserve_does_not_throttle_single_turn_traffic():
-    """The admission reserve for idle states applies only once sessions are
-    seen resuming: single-turn traffic, whose states are never reused, keeps
-    its full concurrency."""
-    h = Harness(num_blocks=64)
-    requests = [
-        h.add([10000 * (i + 1) + t for t in range(100)], max_tokens=4)
-        for i in range(24)
-    ]
-    steps = 0
-    while not all(r.is_finished() for r in requests):
-        h.step()
-        steps += 1
-        assert steps < 200
-    assert not h.store._thrashing()
-    assert "admission_waits_for_reserve" not in h.store._debug_counts
-
-
 def test_hybrid_aligned_checkpoints_stop_when_nobody_resumes_them():
     """Block-aligned checkpoints cost a prefill stop; when prompts share
     nothing, the store stops making them (no extra step per request)."""
@@ -1741,26 +1717,6 @@ def _two_turn_sessions(
     h.run(*second, max_steps=2000)
 
 
-@pytest.mark.parametrize("ids", [True, False])
-def test_state_reserve_engages_only_when_sessions_return_to_evicted_states(
-    monkeypatch, ids
-):
-    """The reserve delays admissions, so it applies only while sessions come
-    back to states eviction removed; with room for every session it stays
-    off. (Hybrid states are evicted whole; attention-only ones are trimmed.)"""
-    roomy = Harness(num_blocks=8000, hybrid=True)
-    _two_turn_sessions(roomy, 48, 512, ids)
-    assert roomy.store._resume_outcomes[True] == 0
-    assert not roomy.store._thrashing()
-
-    tight = Harness(num_blocks=320, hybrid=True)
-    _two_turn_sessions(tight, 48, 512, ids)
-    assert (
-        tight.store._resume_outcomes[True] > 0.05 * tight.store._resume_outcomes.total()
-    )
-    assert tight.store._thrashing()
-
-
 def test_ghost_paths_do_not_count_as_shared_prefix():
     """A ghost keeps an evicted session's path only to recognize it: a
     request returning to it shares nothing with existing states, so the store
@@ -1776,60 +1732,6 @@ def test_ghost_paths_do_not_count_as_shared_prefix():
     binding = request.session_binding
     assert binding.lost_state
     assert binding.match_length == 0 and not binding.candidates
-
-
-def test_inactive_horizon_is_learned_from_session_return_gaps():
-    """Sessions that came back after about one second of idling make states
-    idle for over twice that inactive."""
-    h = Harness(num_blocks=8000, hybrid=True)
-    now = [0.0]
-    h.store._clock = lambda: now[0]
-    first = [
-        h.add(
-            [30000 + 1000 * i + t for t in range(64)], max_tokens=2, session_id=f"s{i}"
-        )
-        for i in range(48)
-    ]
-    h.run(*first, max_steps=500)
-    now[0] += 1.0
-    second = [
-        h.add(list(r.all_token_ids) + [7], max_tokens=2, session_id=f"s{i}")
-        for i, r in enumerate(first)
-    ]
-    h.run(*second, max_steps=500)
-    assert h.store._horizon == pytest.approx(2.0, abs=0.1)
-
-
-def test_new_session_waits_instead_of_evicting_live_sessions(monkeypatch):
-    """Under memory pressure a request that starts a new session evicts only
-    inactive sessions' states and otherwise waits; a later turn of a live
-    session still runs."""
-    h = Harness(num_blocks=200, hybrid=True)
-    store = h.store
-    # The client releases the sessions it ends, so the others are live.
-    store._releases_seen = True
-    now = [0.0]
-    store._clock = lambda: now[0]
-    live = [
-        h.add(
-            [30000 + 1000 * i + t for t in range(160)], max_tokens=2, session_id=f"s{i}"
-        )
-        for i in range(12)
-    ]
-    h.run(*live, max_steps=500)
-    store._horizon = 10.0
-    long = h.add([90000 + t for t in range(16)], max_tokens=200)
-    h.step()
-    newcomer = h.add([70000 + t for t in range(400)], max_tokens=2, session_id="new")
-    for _ in range(5):
-        h.step()
-    assert newcomer.num_computed_tokens == 0
-    assert store._debug_counts.get("admission_waits_for_live_sessions")
-    returning = h.add(list(live[0].all_token_ids) + [7], max_tokens=2, session_id="s0")
-    h.run(returning, max_steps=50)
-    now[0] += 20.0
-    h.run(newcomer, max_steps=100)
-    assert long.num_computed_tokens > 0
 
 
 def test_multimodal_position_keys_collide_independently():
@@ -1871,24 +1773,17 @@ def test_usage_counts_idle_states_as_free():
 
 
 def test_session_pressure_reports_live_states_and_idle_share():
-    """Idle states used within the inactivity horizon count as live; older
-    ones do not. Idle states' share of the pool counts them all."""
+    """Every saved state counts as live; idle states' share of the pool
+    counts the blocks only they hold."""
     h = Harness(num_blocks=400, hybrid=True)
-    now = [0.0]
-    h.store._clock = lambda: now[0]
     first = h.add([30000 + t for t in range(160)], max_tokens=2, session_id="a")
     h.run(first)
-    now[0] = 100.0
     second = h.add([40000 + t for t in range(160)], max_tokens=2, session_id="b")
     h.run(second)
-    h.store._horizon = 10.0
     h.store._refresh_stats()
     pressure = dict(h.store._pressure)
-    assert 0 < pressure["live_states"] < len(h.store.nodes)
+    assert pressure["live_states"] == len(h.store.nodes) > 0
     assert pressure["idle_states"] > 0
-    h.store._horizon = 1000.0
-    h.store._refresh_stats()
-    assert h.store._pressure["live_states"] == len(h.store.nodes)
 
 
 def test_kv_cache_events_report_prefix_caching_block_hashes():
@@ -1944,53 +1839,6 @@ def test_kv_cache_events_report_prefix_caching_block_hashes():
     ]
     assert set(stored) <= set(removed)
     assert len(removed) == len(set(removed))
-
-
-def test_new_sessions_wait_only_while_sessions_lose_states(
-    monkeypatch,
-):
-    """In "both" mode a new session waits for live sessions only once
-    sessions are seen coming back to evicted states."""
-    h = Harness(num_blocks=200, hybrid=True)
-    store = h.store
-    live = [
-        h.add(
-            [30000 + 1000 * i + t for t in range(160)], max_tokens=2, session_id=f"s{i}"
-        )
-        for i in range(12)
-    ]
-    h.run(*live, max_steps=500)
-    store._horizon = 1e9
-    h.add([90000 + t for t in range(16)], max_tokens=200)
-    h.step()
-    newcomer = h.add([70000 + t for t in range(400)], max_tokens=2, session_id="new")
-    assert not store.wait_for_live_sessions(newcomer)
-    store._resume_outcomes.update({True: 20, False: 20})
-    assert store.wait_for_live_sessions(newcomer)
-
-
-def test_new_sessions_wait_from_the_start_once_clients_release(
-    monkeypatch,
-):
-    """A client that releases ended sessions makes every other idle state
-    live: in "both" mode new sessions then wait for them without waiting for
-    evidence of lost states."""
-    h = Harness(num_blocks=200, hybrid=True)
-    store = h.store
-    live = [
-        h.add(
-            [30000 + 1000 * i + t for t in range(160)], max_tokens=2, session_id=f"s{i}"
-        )
-        for i in range(12)
-    ]
-    h.run(*live, max_steps=500)
-    store._horizon = 1e9
-    h.add([90000 + t for t in range(16)], max_tokens=200)
-    h.step()
-    newcomer = h.add([70000 + t for t in range(400)], max_tokens=2, session_id="new")
-    assert not store.wait_for_live_sessions(newcomer)
-    store.release(h.resolver.release(["s0"]))
-    assert store.wait_for_live_sessions(newcomer)
 
 
 @pytest.mark.parametrize("hybrid", [False, True])
