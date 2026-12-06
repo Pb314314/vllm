@@ -49,7 +49,8 @@ from vllm.v1.session.protocol import (
     StoreReset,
 )
 from vllm.v1.session.protocol import resume_length as _resume_length
-from vllm.v1.session.resolver import MAX_CANDIDATES, SessionResolver, _Node
+from vllm.v1.session.tokens import MAX_CANDIDATES
+from vllm.v1.session.tree import RadixTree, _Node
 
 logger = init_logger(__name__)
 
@@ -77,7 +78,7 @@ class EventPublisher:
     sent and the engine's load). If not (the maintainer restarted, or lost
     events of this stream), the next store event, on the engine thread,
     starts a new stream and sends a dump of every state the engine's
-    resolver holds, then the events continue on the new stream.
+    index holds, then the events continue on the new stream.
     """
 
     def __init__(
@@ -102,7 +103,7 @@ class EventPublisher:
         self.lookahead = lookahead
         self._dump = dump
         self._load = load
-        # resolver_base(): send a new state as its delta from a known one.
+        # SnapshotIndex.base(): send a new state as its delta from a known one.
         self._base = base
         self.sent_seq = 0
         self.num_resyncs = 0
@@ -150,7 +151,7 @@ class EventPublisher:
 
     def __call__(self, event: StoreEvent) -> None:
         if self._resync.is_set() and self._dump is not None:
-            # The resolver has already applied `event`: the dump includes it.
+            # The index has already applied `event`: the dump includes it.
             self._send_dump(event.seq)
             return
         self.sent_seq = event.seq
@@ -254,58 +255,6 @@ def _next_port(address: str) -> str:
     return f"{host}:{int(port) + 1}"
 
 
-def resolver_dump(resolver: SessionResolver) -> Callable[[], tuple[list, list]]:
-    """Every state the engine's resolver can offer (not ghosts: they hold no
-    KV), with its tokens; and each client session's latest state."""
-
-    def dump() -> tuple[list, list]:
-        states = [
-            (
-                node_id,
-                node.end,
-                resolver._node_path(node),
-                node.commit_points,
-                node.namespace,
-            )
-            for node_id, node in resolver.nodes.items()
-            if node_id not in resolver.ghosts and node.end > 0
-        ]
-        sessions = [
-            (session.namespace, session.client_id, session.cursor)
-            for session in resolver.sessions.values()
-            if session.client_id is not None and session.cursor is not None
-        ]
-        return states, sessions
-
-    return dump
-
-
-def resolver_base(resolver: SessionResolver) -> Callable[[NodePublished], tuple | None]:
-    """For a state the engine's resolver has just inserted: the live state it
-    shares the longest prefix with, and that length -- so the publisher sends
-    only the new tokens. Everything the resolver holds (but ghosts) the
-    maintainer holds too, at the same event."""
-
-    def base(event: NodePublished) -> tuple | None:
-        node = resolver.nodes.get(event.node_id)
-        if node is None or node.terminal is None:
-            return None
-        best = None
-        vertex = node.terminal
-        while vertex is not None and best is None:
-            for other in reversed(vertex.owners):
-                if other == event.node_id or other in resolver.ghosts:
-                    continue
-                shared = min(resolver.nodes[other].end, vertex.depth, event.end)
-                if best is None or shared > best[1]:
-                    best = (other, shared)
-            vertex = vertex.parent
-        # Not worth it for a short shared prefix.
-        return best if best is not None and best[1] >= 256 else None
-
-    return base
-
-
 def scheduler_load(scheduler: Any) -> Callable[[], dict]:
     """Requests waiting and running, and the prompt tokens still to prefill
     (read from another thread: a racy but harmless snapshot)."""
@@ -340,7 +289,7 @@ def scheduler_load(scheduler: Any) -> Callable[[], dict]:
 
 
 # --------------------------------------------------------------- the tree
-class GlobalTree(SessionResolver):
+class GlobalTree(RadixTree):
     """One radix tree over the states of every store. A state (node) belongs
     to exactly one store: its NodeId's origin is drawn per store, so ids never
     collide. Shared prefixes are stored once; a vertex lists every state whose
@@ -470,7 +419,7 @@ class GlobalTree(SessionResolver):
         self, tokens: bytes, limit: int, namespace: Hashable = DEFAULT_NAMESPACE
     ) -> tuple[dict["_Stream", int], int]:
         """Per store: the length its store would resume (its candidates in
-        the order its own resolver ranks them, each rounded the way that store
+        the order binding_for() ranks them, each rounded the way that store
         rounds); and the matched length over all stores."""
         # A namespace has its own root: states of another namespace are never
         # on the path, whatever the tokens.
@@ -514,11 +463,11 @@ class GlobalTree(SessionResolver):
     def binding_for(
         self, tokens: bytes, limit: int, namespace: Hashable, stream: "_Stream"
     ) -> dict:
-        """What one store needs to continue this request without a resolver
-        of its own (VLLM_SESSION_EXTERNAL): its candidates, longest first, as
-        its resolver would rank them; how far the request agrees with its
-        states; the states the match stops at or inside of; and its states on
-        the request's path by end position (to save a state once)."""
+        """What one store needs to continue this request (the engine matches
+        nothing itself): its candidates, longest first; how far the request
+        agrees with its states; the states the match stops at or inside of;
+        and its states on the request's path by end position (to save a
+        state once)."""
         path, matched = self._match(namespace, tokens, limit)
         offered: dict[NodeId, int] = {}
         states: list[list[int]] = []
