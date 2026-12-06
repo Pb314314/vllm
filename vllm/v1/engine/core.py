@@ -1016,6 +1016,14 @@ class EngineCore:
 
     def shutdown(self):
         logger.debug_once("[shutdown] EngineCore: tearing down local resources")
+        index = getattr(self, "session_index", None)
+        if index is not None:
+            store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
+            logger.info(
+                "Session KV cache stats: index %s, store %s",
+                index.stats(),
+                store.session_stats(),
+            )
         resolver = getattr(self, "session_resolver", None)
         if resolver is not None:
             store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]

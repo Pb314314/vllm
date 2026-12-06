@@ -330,7 +330,12 @@ class SessionKVCacheManager(KVCacheManager):
         # ("lru": kept in plain recency order, like any other state.)
         # A state a later turn continued past stays cached, aging out by LRU
         # like any other (forks and rewrites still resume from it).
-        self._keep_superseded = os.environ.get("VLLM_SESSION_KEEP_SUPERSEDED", "lru")
+        # Default: a state a newer one superseded stays, first in line for
+        # eviction (kept at the tail it would crowd out other sessions' resume
+        # states). "lru" keeps it in LRU order; "0" drops it at once.
+        self._keep_superseded = os.environ.get("VLLM_SESSION_KEEP_SUPERSEDED", "1")
+        # Superseded states demoted to the LRU head and not used since.
+        self._demoted: set[NodeId] = set()
         self._superseded_lru = self._keep_superseded == "lru"
         self._keep_superseded = self._keep_superseded in ("1", "lru")
         # Experiment knob: save a state every this many prompt tokens in every
@@ -597,6 +602,11 @@ class SessionKVCacheManager(KVCacheManager):
         else:
             if binding.candidates:
                 self.num_stale_bindings += 1
+        if found is not None and found[0].node_id in self._demoted:
+            # A demoted state used again: what keeping it was for.
+            self._demoted.discard(found[0].node_id)
+            self._count("superseded_reused")
+            self._count(f"superseded_reused_{found[0].node_id in self._kind}")
         if found is not None and found[0].node_id in self._kind:
             kind = self._kind[found[0].node_id]
             if request.request_id not in self._lineage:
@@ -1477,6 +1487,8 @@ class SessionKVCacheManager(KVCacheManager):
                     # Kept for turns that rewrite earlier context, first to go.
                     self.nodes.move_to_end(resumed.node_id, last=False)
                     self._touched[resumed.node_id] = 0.0
+                    self._demoted.add(resumed.node_id)
+                    self._count("superseded_demoted")
                 else:
                     self._remove(resumed)
         else:
@@ -2156,6 +2168,9 @@ class SessionKVCacheManager(KVCacheManager):
         self._emit(lambda seq: NodeTruncated(seq, node_id, 0, None, evicted))
 
     def _remove(self, node: _Node, evicted: bool = False) -> None:
+        if node.node_id in self._demoted:
+            self._demoted.discard(node.node_id)
+            self._count("superseded_removed_unused")
         del self.nodes[node.node_id]
         self._gd_base.pop(node.node_id, None)
         self._gd_uses.pop(node.node_id, None)

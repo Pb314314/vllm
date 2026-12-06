@@ -2073,3 +2073,26 @@ def test_identical_states_are_saved_once(monkeypatch, no_final):
         h.step()
         assert h.cached[r.request_id] >= 688
         h.run(r)
+
+
+def test_superseded_state_is_kept_demoted_and_reusable():
+    """A state the next turn superseded stays (first in line for eviction):
+    a turn that rewrites the later context still resumes from it."""
+    h = Harness(hybrid=True)
+    first = h.add(list(range(1000, 1700)), max_tokens=2)
+    h.step()
+    h.run(first)
+    second = h.add(history(first) + [5] * 300, max_tokens=2)
+    h.step()
+    assert h.cached[second.request_id] > 0
+    h.run(second)
+    assert h.store._debug_counts.get("superseded_demoted", 0) >= 1
+    # Demoted: at the head of the LRU order.
+    assert next(iter(h.store.nodes)) in h.store._demoted
+    # Rewrite: back to the first turn's history, another continuation.
+    third = h.add(history(first) + [9] * 300, max_tokens=2)
+    h.step()
+    assert h.cached[third.request_id] >= len(history(first)) - 64
+    h.run(third)
+    assert h.store._debug_counts.get("superseded_reused", 0) == 1
+    check_invariants(h)
