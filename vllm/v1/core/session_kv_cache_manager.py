@@ -45,6 +45,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_block_hashes,
 )
 from vllm.v1.core.session_host_tier import SessionHostTier
+from vllm.v1.core.session_snapshot import Snapshot
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
@@ -120,35 +121,10 @@ def validate_session_request(request: Request) -> None:
         raise ValueError("Session KV cache does not support streaming input yet")
 
 
-class _Node:
-    __slots__ = ("node_id", "end", "blocks", "commit_points")
-
-    def __init__(
-        self,
-        node_id: NodeId,
-        end: int,
-        blocks: tuple[list[KVCacheBlock], ...],
-        commit_points: tuple[int, ...] | None,
-    ) -> None:
-        self.node_id = node_id
-        self.end = end
-        # Per KV cache group: the block table for positions `[0, end)`, the
-        # saved state (Mamba, ring buffers), or nothing (per-request scratch).
-        self.blocks = blocks
-        self.commit_points = commit_points
-
-    def resume_length(self, length: int, alignment: int) -> int:
-        """Longest position <= `length` a request can resume this node at."""
-        return _resume_length(self.end, self.commit_points, length, alignment)
-
-
 def _namespace(request: Request) -> tuple:
     """Same as SessionResolver.namespace: who may reuse a state."""
     lora = request.lora_request.lora_name if request.lora_request else None
     return (request.cache_salt, lora)
-
-
-_resume_length = resume_length
 
 
 class SessionKVCacheManager(KVCacheManager):
@@ -295,7 +271,7 @@ class SessionKVCacheManager(KVCacheManager):
         self._origin = secrets.randbits(63)
         self._next_node_id = 1
         # Least recently used first.
-        self.nodes: OrderedDict[NodeId, _Node] = OrderedDict()
+        self.nodes: OrderedDict[NodeId, Snapshot] = OrderedDict()
         # Debug knob: log block pool occupancy every this many seconds.
         self._occupancy_interval = envs.VLLM_SESSION_OCCUPANCY_S
         self._next_occupancy = 0.0
@@ -309,20 +285,18 @@ class SessionKVCacheManager(KVCacheManager):
         self._pressure: dict[str, float] = {}
         self._debug_counts: dict[str, int] = {}
         self._clock = time.monotonic
-        # When each node was last used (LRU order of `nodes` is the same).
-        self._touched: dict[NodeId, float] = {}
-        # Block-aligned checkpoints made for new prefixes, how many were resumed
-        # from, and those not yet resumed from.
+        # Offloaded snapshots (host tier only): their records, for when they
+        # come back.
+        self.offloaded: dict[NodeId, Snapshot] = {}
+        # Block-aligned checkpoints made for new prefixes and how many were
+        # resumed from (`Snapshot.aligned`: not yet).
         self._aligned_made = 0
         self._aligned_used = 0
-        self._aligned_nodes: set[NodeId] = set()
         self._aligned_asks = 0
         # Diagnostics: later turns of sessions, by whether eviction had
         # removed their session's latest state (`SessionBinding.lost_state`),
         # halved past 1024 to follow the workload.
         self._resume_outcomes: Counter[bool] = Counter()
-        # Superseded states demoted to the LRU head and not used since.
-        self._demoted: set[NodeId] = set()
         # Tests and model bring-up: any unexpected fallback is an error.
         self._strict = envs.VLLM_SESSION_STRICT
         self._seal_failure = ""
@@ -332,19 +306,14 @@ class SessionKVCacheManager(KVCacheManager):
         # turn resumes from one (the final one if it kept the reply, the
         # prompt-end one if its template dropped reasoning); the other goes.
         self._prompt_end: dict[str, NodeId] = {}
-        self._alternate: dict[NodeId, NodeId] = {}
-        # The state each running request resumed from when it was scheduled.
-        # Which of a pair each state is, and which kind each running request
-        # resumed from: its session's next turns most likely do the same.
-        self._kind: dict[NodeId, str] = {}
+        # Which kind of state (`Snapshot.kind`) each running request resumed
+        # from: its session's next turns most likely do the same.
         self._lineage: dict[str, str] = {}
         # Engine-wide: which kind turns resumed from lately (one chat template
         # usually serves every session), for first turns with no lineage.
         self._resumed_kinds: Counter[str] = Counter()
         # Engine-wide: how many trailing prompt tokens later turns dropped.
         self._prompt_tails: Counter[tuple[int, ...]] = Counter()
-        # The prompt tokens each prompt-end state ends short of.
-        self._prompt_tail_tokens: dict[NodeId, tuple[int, tuple[int, ...]]] = {}
         # Divergence points a request's prefill stopped at before moving on.
         self._stops: dict[str, int] = {}
         self._listeners: list[Callable[[StoreEvent], None]] = []
@@ -354,14 +323,14 @@ class SessionKVCacheManager(KVCacheManager):
         # only while that request allocates; after that the request holds the
         # blocks itself. Like prefix caching, a waiting request's match never
         # keeps running requests from growing.
-        self._pending: tuple[str, _Node, int] | None = None
+        self._pending: tuple[str, Snapshot, int] | None = None
         # The node and position each running request attached to when it was
         # scheduled.
-        self._attach_point: dict[str, tuple[_Node, int]] = {}
+        self._attach_point: dict[str, tuple[Snapshot, int]] = {}
         # The node and position each running request resumed at.
-        self._resumed: dict[str, tuple[_Node, int]] = {}
+        self._resumed: dict[str, tuple[Snapshot, int]] = {}
         # The node each running request publishes and extends as it computes.
-        self._own: dict[str, _Node] = {}
+        self._own: dict[str, Snapshot] = {}
         # Checkpoints whose recurrent state is copied with this step's
         # batched block copies: not a copy source until the step is sent.
         self._unsettled: set[NodeId] = set()
@@ -407,7 +376,7 @@ class SessionKVCacheManager(KVCacheManager):
             # position) and use it instead of saving a second copy.
             self._find_state = find_state
 
-    def _duplicate_of(self, request: Request, end: int) -> "_Node | None":
+    def _duplicate_of(self, request: Request, end: int) -> "Snapshot | None":
         if self._find_state is None or not self.commit_points_only:
             return None
         node_id = self._find_state(request, end)
@@ -475,13 +444,13 @@ class SessionKVCacheManager(KVCacheManager):
         else:
             if binding.candidates:
                 self.num_stale_bindings += 1
-        if found is not None and found[0].node_id in self._demoted:
+        if found is not None and found[0].demoted:
             # A demoted state used again: what keeping it was for.
-            self._demoted.discard(found[0].node_id)
+            found[0].demoted = False
             self._count("superseded_reused")
-            self._count(f"superseded_reused_{found[0].node_id in self._kind}")
-        if found is not None and found[0].node_id in self._kind:
-            kind = self._kind[found[0].node_id]
+            self._count(f"superseded_reused_{found[0].kind is not None}")
+        if found is not None and found[0].kind is not None:
+            kind = found[0].kind
             if request.request_id not in self._lineage:
                 self._resumed_kinds[kind] += 1
                 if self._resumed_kinds.total() > 256:
@@ -522,7 +491,7 @@ class SessionKVCacheManager(KVCacheManager):
             return False
         copy = host.copies[candidate.node_id]
         length = min(candidate.length - self.draft_lookahead, limit)
-        if not _resume_length(
+        if not resume_length(
             copy.end, copy.commit_points, length, self.resume_alignment
         ):
             return False
@@ -548,7 +517,10 @@ class SessionKVCacheManager(KVCacheManager):
         blocks: tuple[list[KVCacheBlock], ...],
     ) -> None:
         """A node copied back from host memory, holding `blocks`."""
-        self.nodes[node_id] = _Node(node_id, end, blocks, commit_points)
+        node = self.nodes[node_id] = Snapshot(node_id, end, blocks, commit_points)
+        parked = self.offloaded.pop(node_id, None)
+        if parked is not None:
+            node.take_metadata(parked)
         self._held.update(b.block_id for g in blocks for b in g if not b.is_null)
         self._touch(node_id)
 
@@ -574,7 +546,9 @@ class SessionKVCacheManager(KVCacheManager):
             return False
         if not host.import_copy(node_id, end, commit_points, shape, key):
             return False
-        self._touched[node_id] = self._clock()
+        self.offloaded[node_id] = Snapshot(
+            node_id, end, (), commit_points, self._clock()
+        )
         self._emit(
             lambda seq: NodePublished(
                 seq, node_id, end, tokens, commit_points, IMPORTED, namespace
@@ -710,7 +684,7 @@ class SessionKVCacheManager(KVCacheManager):
             for m in self.coordinator.single_type_managers
         )
 
-    def _table(self, node: _Node, length: int, group: int) -> list[KVCacheBlock]:
+    def _table(self, node: Snapshot, length: int, group: int) -> list[KVCacheBlock]:
         """Block table of `group` for a request resuming `node` at `length`."""
         manager = self.coordinator.single_type_managers[group]
         if not self._positional(manager):
@@ -762,12 +736,11 @@ class SessionKVCacheManager(KVCacheManager):
             num_scheduled_end += length
             self._resumed[request.request_id] = (node, length)
             self._attach_point[request.request_id] = (node, length)
-            if node.node_id in self._aligned_nodes:
+            if node.aligned:
                 self._aligned_used += 1
-                self._aligned_nodes.discard(node.node_id)
-            kind = self._kind.get(node.node_id)
-            if kind is not None:
-                self._lineage[request.request_id] = kind
+                node.aligned = False
+            if node.kind is not None:
+                self._lineage[request.request_id] = node.kind
             self._touch(node.node_id)
             self.num_attached_requests += 1
             self.num_attached_tokens += length
@@ -791,7 +764,7 @@ class SessionKVCacheManager(KVCacheManager):
         self,
         request: Request,
         binding: SessionBinding,
-        pending: tuple[str, _Node, int] | None,
+        pending: tuple[str, Snapshot, int] | None,
     ) -> None:
         """Diagnostics: tokens a new request matches past where it resumes
         (recomputed although cached content matched), by size and by the kind
@@ -800,7 +773,7 @@ class SessionKVCacheManager(KVCacheManager):
         resumed = pending[2] if pending is not None else 0
         gap = max(0, matched - resumed)
         kind = (
-            self._kind.get(pending[1].node_id, "other")
+            (pending[1].kind or "other")
             if pending is not None
             else "none"
         )
@@ -855,11 +828,11 @@ class SessionKVCacheManager(KVCacheManager):
                 and boundary not in (prefill_end, request.shared_prefix_boundary)
             ):
                 self._aligned_made += 1
-                self._aligned_nodes.add(checkpoint.node_id)
+                checkpoint.aligned = True
             if sealed and boundary == prefill_end:
                 self._prompt_end[request.request_id] = checkpoint.node_id
                 prompt = request.prompt_token_ids or ()
-                self._prompt_tail_tokens[checkpoint.node_id] = (
+                checkpoint.prompt_tail = (
                     len(prompt) - boundary,
                     tuple(prompt[-_MAX_PROMPT_TAIL:]),
                 )
@@ -889,7 +862,7 @@ class SessionKVCacheManager(KVCacheManager):
             and node.resume_length(position, self.resume_alignment) == position
         )
 
-    def _publish(self, request: Request, end: int) -> _Node | None:
+    def _publish(self, request: Request, end: int) -> Snapshot | None:
         """Publish the request's KV up to `end` in its own node."""
         own = self._own.get(request.request_id)
         if own is not None and self._can_extend(request, own):
@@ -911,10 +884,9 @@ class SessionKVCacheManager(KVCacheManager):
         # A hybrid node is resumable only once sealed with a recurrent state.
         commit_points = () if self.commit_points_only else None
         node_id = NodeId(self._origin, self._next_node_id)
-        node = _Node(node_id, end, blocks, commit_points)
+        node = Snapshot(node_id, end, blocks, commit_points, self._clock())
         self._next_node_id += 1
         self.nodes[node.node_id] = node
-        self._touched[node.node_id] = self._clock()
         self._own[request.request_id] = node
         self._publish_seq = self.seq + 1
         tokens = pack_request_tokens(request, 0, end)
@@ -932,7 +904,7 @@ class SessionKVCacheManager(KVCacheManager):
         )
         return node
 
-    def _covers(self, node: _Node, length: int) -> bool:
+    def _covers(self, node: Snapshot, length: int) -> bool:
         """Whether a request that resumed `node` at `length` now holds every
         position the node can be resumed at: an attention-only node resumed at
         its last block boundary, or a hybrid one at its last commit point (a
@@ -943,7 +915,7 @@ class SessionKVCacheManager(KVCacheManager):
         shares the prefix."""
         return (
             node.node_id in self.nodes
-            and (node.commit_points is None or node.node_id in self._kind)
+            and (node.commit_points is None or node.kind is not None)
             and length == node.resume_length(node.end, self.resume_alignment)
             and node not in self._own.values()
             and node.node_id not in self._waiting.values()
@@ -954,7 +926,7 @@ class SessionKVCacheManager(KVCacheManager):
     def _seal(
         self,
         request: Request,
-        node: _Node,
+        node: Snapshot,
         end: int,
         copy: bool,
         num_accepted: int | None = None,
@@ -1094,7 +1066,7 @@ class SessionKVCacheManager(KVCacheManager):
             return None
         return [self.block_pool.null_block] * lower + list(held)
 
-    def _can_extend(self, request: Request, node: _Node) -> bool:
+    def _can_extend(self, request: Request, node: Snapshot) -> bool:
         """A request may append to its own node only while it is still the
         node's tail writer: same position, and still writing the node's last
         (partial) block rather than a copy made after preemption."""
@@ -1111,7 +1083,7 @@ class SessionKVCacheManager(KVCacheManager):
                 return False
         return True
 
-    def _extend(self, request: Request, node: _Node, end: int) -> _Node:
+    def _extend(self, request: Request, node: Snapshot, end: int) -> Snapshot:
         if end <= node.end:
             return node
         new_blocks = [
@@ -1201,8 +1173,8 @@ class SessionKVCacheManager(KVCacheManager):
             prompt_end = self._prompt_end.pop(request_id, None)
             wants_prompt_end = self._wants_prompt_end(request)
             lineage = self._lineage.pop(request_id, None)
-            if node_id is not None:
-                self._kind.setdefault(node_id, "final")
+            if node_id is not None and self.nodes[node_id].kind is None:
+                self.nodes[node_id].kind = "final"
             if (
                 self._no_final
                 and node_id is not None
@@ -1213,7 +1185,7 @@ class SessionKVCacheManager(KVCacheManager):
                     # stops before its prompt-end save): the final state is
                     # the prompt-end state.
                     self._count("no_final_kept_at_prompt")
-                    self._kind[node_id] = "prompt_end"
+                    self.nodes[node_id].kind = "prompt_end"
                 else:
                     self._count("no_final_dropped")
                     self._remove(self.nodes[node_id])
@@ -1226,7 +1198,7 @@ class SessionKVCacheManager(KVCacheManager):
                 and prompt_end in self.nodes
             ):
                 # This session's turns drop the reply: keep the prompt end only.
-                self._kind[prompt_end] = "prompt_end"
+                self.nodes[prompt_end].kind = "prompt_end"
                 self._remove(self.nodes[node_id])
                 node_id = prompt_end
             elif (
@@ -1242,9 +1214,9 @@ class SessionKVCacheManager(KVCacheManager):
                 and prompt_end is not None
                 and prompt_end in self.nodes
             ):
-                self._kind[prompt_end] = "prompt_end"
-                self._alternate[node_id] = prompt_end
-                self._alternate[prompt_end] = node_id
+                self.nodes[prompt_end].kind = "prompt_end"
+                self.nodes[node_id].alternate = prompt_end
+                self.nodes[prompt_end].alternate = node_id
                 if prompt_end in self.nodes:
                     # Under pressure the final state goes first: it holds the
                     # reply's KV, and losing it costs only recomputing the
@@ -1261,9 +1233,10 @@ class SessionKVCacheManager(KVCacheManager):
             resumed, length = self._attach_point.get(request_id, (None, 0))
             attached = resumed.node_id if resumed is not None else None
             if attached is not None and node_id is not None:
-                other = self._alternate.pop(attached, None)
+                record = self._record(attached)
+                other = record.alternate if record is not None else None
                 if other is not None:
-                    self._alternate.pop(other, None)
+                    self._unlink_alternate(record)
                     unused = self.nodes.get(other)
                     if (
                         unused is None
@@ -1289,8 +1262,8 @@ class SessionKVCacheManager(KVCacheManager):
                 # one it resumed is kept for turns that rewrite later
                 # context, first in line for eviction.
                 self.nodes.move_to_end(resumed.node_id, last=False)
-                self._touched[resumed.node_id] = 0.0
-                self._demoted.add(resumed.node_id)
+                resumed.last_used = 0.0
+                resumed.demoted = True
                 self._count("superseded_demoted")
         else:
             own = self._own.get(request_id)
@@ -1324,14 +1297,18 @@ class SessionKVCacheManager(KVCacheManager):
         present = [
             n
             for n in node_ids
-            if n in self.nodes and (not self.commit_points_only or n in self._kind)
+            if n in self.nodes
+            and (not self.commit_points_only or self.nodes[n].kind is not None)
         ]
         self._orphans.update(present)
         self._free_orphans()
         if self.host is not None:
             for n in node_ids:
-                if n in self.host.offloaded and (
-                    not self.commit_points_only or n in self._kind
+                record = self.offloaded.get(n)
+                if (
+                    n in self.host.offloaded
+                    and record is not None
+                    and (not self.commit_points_only or record.kind is not None)
                 ):
                     self._drop_offloaded(n, evicted=False)
         freed = self.block_pool.get_num_free_blocks() - num_free
@@ -1358,9 +1335,19 @@ class SessionKVCacheManager(KVCacheManager):
                 self._remove(node)
 
     # ---------------------------------------------------------------- eviction
+    def _record(self, node_id: NodeId) -> Snapshot | None:
+        """The record of a snapshot on the GPU or offloaded."""
+        return self.nodes.get(node_id) or self.offloaded.get(node_id)
+
+    def _unlink_alternate(self, record: Snapshot) -> None:
+        other = self._record(record.alternate) if record.alternate else None
+        record.alternate = None
+        if other is not None:
+            other.alternate = None
+
     def _touch(self, node_id: NodeId) -> None:
         self.nodes.move_to_end(node_id)
-        self._touched[node_id] = self._clock()
+        self.nodes[node_id].last_used = self._clock()
         if self.host is not None:
             self.host.touch(node_id)
 
@@ -1596,10 +1583,14 @@ class SessionKVCacheManager(KVCacheManager):
                 if not overshoot:
                     continue
                 # Prompt-end states end a little short of their prompt's end.
-                record = self._prompt_tail_tokens.get(node_id)
-                if record is None or self._kind.get(node_id) != "prompt_end":
+                state = self._record(node_id)
+                if (
+                    state is None
+                    or state.prompt_tail is None
+                    or state.kind != "prompt_end"
+                ):
                     continue
-                short, suffix = record
+                short, suffix = state.prompt_tail
                 tail = short + overshoot
                 if tail <= len(suffix):
                     # The next turn kept all of an earlier prompt but its last
@@ -1630,12 +1621,12 @@ class SessionKVCacheManager(KVCacheManager):
         return self._evict_from(self.nodes.values(), protected, num_blocks)
 
     def _evict_from(
-        self, nodes: Iterable[_Node], protected: set[NodeId], num_blocks: int
+        self, nodes: Iterable[Snapshot], protected: set[NodeId], num_blocks: int
     ) -> bool:
         for node in nodes:
             if node.node_id in protected:
                 continue
-            self._count(f"evict_{self._kind.get(node.node_id, 'other')}")
+            self._count(f"evict_{node.kind or 'other'}")
             if (
                 self.host is not None
                 and node.node_id not in self._orphans
@@ -1656,7 +1647,7 @@ class SessionKVCacheManager(KVCacheManager):
         # give up its tail like prefix caching, in every group at once.
         return self.commit_points_only
 
-    def _trim(self, node: _Node, num_blocks: int) -> int:
+    def _trim(self, node: Snapshot, num_blocks: int) -> int:
         """Free up to about `num_blocks` of `node`'s exclusive tail, cutting
         every positional group back to the same resume position."""
         managers = self.coordinator.single_type_managers
@@ -1689,7 +1680,7 @@ class SessionKVCacheManager(KVCacheManager):
         self.num_evicted_blocks += freed
         return freed
 
-    def _cut(self, node: _Node, end: int) -> None:
+    def _cut(self, node: Snapshot, end: int) -> None:
         """Shrink `node` to `[0, end)`."""
         if end <= 0:
             self._remove(node)
@@ -1705,11 +1696,12 @@ class SessionKVCacheManager(KVCacheManager):
         commit_points = node.commit_points
         self._emit(lambda seq: NodeTruncated(seq, node.node_id, end, commit_points))
 
-    def _offload(self, node: _Node) -> None:
+    def _offload(self, node: Snapshot) -> None:
         """Free `node`'s GPU blocks, keeping it in host memory."""
         assert self.host is not None
         del self.nodes[node.node_id]
-        self._aligned_nodes.discard(node.node_id)
+        node.aligned = False
+        self.offloaded[node.node_id] = node
         self.num_evicted_blocks += sum(
             b.ref_cnt == 1 for group in node.blocks for b in group if not b.is_null
         )
@@ -1721,28 +1713,18 @@ class SessionKVCacheManager(KVCacheManager):
         """Forget a node that lives in host memory only."""
         assert self.host is not None
         self.host.drop(node_id)
-        self._touched.pop(node_id, None)
-        self._kind.pop(node_id, None)
-        self._prompt_tail_tokens.pop(node_id, None)
-        other = self._alternate.pop(node_id, None)
-        if other is not None:
-            self._alternate.pop(other, None)
+        record = self.offloaded.pop(node_id, None)
+        if record is not None:
+            self._unlink_alternate(record)
         self._emit(lambda seq: NodeTruncated(seq, node_id, 0, None, evicted))
 
-    def _remove(self, node: _Node, evicted: bool = False) -> None:
-        if node.node_id in self._demoted:
-            self._demoted.discard(node.node_id)
+    def _remove(self, node: Snapshot, evicted: bool = False) -> None:
+        if node.demoted:
             self._count("superseded_removed_unused")
         del self.nodes[node.node_id]
         if self.host is not None:
             self.host.drop(node.node_id)
-        self._touched.pop(node.node_id, None)
-        self._kind.pop(node.node_id, None)
-        self._aligned_nodes.discard(node.node_id)
-        self._prompt_tail_tokens.pop(node.node_id, None)
-        other = self._alternate.pop(node.node_id, None)
-        if other is not None:
-            self._alternate.pop(other, None)
+        self._unlink_alternate(node)
         self._orphans.discard(node.node_id)
         freed = sum(
             b.ref_cnt == 1 for group in node.blocks for b in group if not b.is_null
@@ -1776,8 +1758,7 @@ class SessionKVCacheManager(KVCacheManager):
         self._own.clear()
         self._waiting.clear()
         self._prompt_end.clear()
-        self._alternate.clear()
-        self._kind.clear()
+        self.offloaded.clear()
         self._lineage.clear()
         self.epoch += 1
         # Ids of dropped states are never handed out again.
@@ -1858,7 +1839,7 @@ class SessionKVCacheManager(KVCacheManager):
         out: Counter[str] = Counter()
         running = {node.node_id for node in self._own.values()}
         for node in self.nodes.values():
-            kind = self._kind.get(node.node_id, "other")
+            kind = node.kind or "other"
             if node.node_id not in running:
                 out[f"nodes_{kind}"] += 1
             for manager, group in zip(managers, node.blocks):
@@ -1934,7 +1915,7 @@ class SessionKVCacheManager(KVCacheManager):
             return "attached"
         if node_id in self._waiting.values():
             return "reserved"
-        if node_id in self._demoted:
+        if self.nodes[node_id].demoted:
             return "superseded"
         return "idle"
 

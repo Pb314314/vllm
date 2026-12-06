@@ -472,7 +472,7 @@ def test_attention_state_covered_by_its_continuation_is_demoted():
     root_id = h.session(root).cursor
     later = h.add(history(root) + list(range(500, 532)))
     h.run(later)
-    assert root_id in h.store._demoted
+    assert h.store.nodes[root_id].demoted
     assert next(iter(h.store.nodes)) == root_id
     branch = h.add(history(root) + [9])
     h.step()
@@ -740,7 +740,7 @@ def test_continued_attention_state_is_demoted_without_eviction():
     assert earlier.end % BLOCK == 0
     second = h.add(history(first) + list(range(300, 340)))
     h.run(second)
-    assert earlier.node_id in h.store._demoted
+    assert h.store.nodes[earlier.node_id].demoted
     assert h.store.num_evicted_blocks == 0
     third = h.add(history(second) + [1])
     h.step()
@@ -1609,7 +1609,7 @@ def test_hybrid_spec_session_supersedes_its_previous_states():
         finals.append(request.num_computed_tokens)
     for node in h.store.nodes.values():
         if node.end in finals[:-1]:
-            assert node.node_id in h.store._demoted, node.end
+            assert node.demoted, node.end
 
 
 def test_hybrid_spec_with_ring_resumes_where_it_stopped():
@@ -1936,7 +1936,7 @@ def test_superseded_state_is_kept_demoted_and_reusable():
     h.run(second)
     assert h.store._debug_counts.get("superseded_demoted", 0) >= 1
     # Demoted: at the head of the LRU order.
-    assert next(iter(h.store.nodes)) in h.store._demoted
+    assert next(iter(h.store.nodes.values())).demoted
     # Rewrite: back to the first turn's history, another continuation.
     third = h.add(history(first) + [9] * 300, max_tokens=2)
     h.step()
