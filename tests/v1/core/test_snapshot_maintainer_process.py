@@ -17,7 +17,7 @@ import uuid
 
 import zmq
 
-from vllm.v1.session.maintainer import EventPublisher, pack, resolver_base, resolver_dump
+from vllm.v1.session.maintainer import EventPublisher, pack
 
 from .test_session_kv_cache import Harness
 
@@ -88,10 +88,9 @@ def test_maintainer_killed_and_restarted():
         h = Harness(hybrid=True)
         publisher = EventPublisher(
             f"tcp://127.0.0.1:{port}", name, h.store.resume_alignment,
-            h.store.draft_lookahead, dump=resolver_dump(h.resolver),
-            base=resolver_base(h.resolver),
+            h.store.draft_lookahead, dump=h.index.dump, base=h.index.base,
         )
-        h.store.connect(publisher, h.resolver.resolve)
+        h.store.connect(publisher)
         engines[name] = h
         publishers[name] = publisher
         # Like the engine loop: the heartbeat thread wakes it, and it sends

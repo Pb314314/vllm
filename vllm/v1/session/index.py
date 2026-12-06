@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The engine's record of its own snapshots, with no matching.
 
-With an external snapshot maintainer (VLLM_SESSION_EXTERNAL=1) the engine
-holds no resolver: which snapshot a request continues from is decided
-outside, and arrives with the request as a short list of candidates
+The engine holds no resolver: which snapshot a request continues from is
+decided outside, by the snapshot maintainer (one process for any number of
+engines), and arrives with the request as a short list of candidates
 (snapshot id, length), longest first. The engine only checks them:
 
 - the snapshot still exists here (the store);
@@ -16,9 +16,9 @@ A candidate that fails any check is dropped; with none left the request
 computes from scratch. A wrong, stale or forged candidate list can only cost
 hits, never reuse KV of other content.
 
-The index also gives the publisher what the resolver used to: each new
-state's base (to send only new tokens) and a full dump (resync after the
-maintainer restarts)."""
+The index also gives the publisher each new state's base (to send only new
+tokens) and a full dump (resync after the maintainer restarts), and the
+states each client session id published (to release a session that ended)."""
 
 from __future__ import annotations
 
@@ -36,7 +36,11 @@ from vllm.v1.session.protocol import (
     StoreEvent,
     StoreReset,
 )
-from vllm.v1.session.resolver import MAX_CANDIDATES, pack_request_tokens
+from vllm.v1.session.tokens import (
+    MAX_CANDIDATES,
+    cut_to_item_start,
+    pack_request_tokens,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.request import Request
@@ -112,6 +116,10 @@ class SnapshotIndex:
         self.request_last: dict[str, NodeId] = {}
         # State -> the states that continue it (their parent).
         self.children: dict[NodeId, set[NodeId]] = {}
+        # (namespace, client session id) -> the states its requests published,
+        # and back: what a caller that knows a session ended may release.
+        self.client_nodes: dict[tuple, set[NodeId]] = {}
+        self.node_client: dict[NodeId, tuple] = {}
         self.stream: int | None = None
         self.num_bindings = 0
         self.num_candidates = 0
@@ -140,6 +148,10 @@ class SnapshotIndex:
                 self.children.setdefault(parent[0], set()).add(event.node_id)
             if event.request_id:
                 self.request_last[event.request_id] = event.node_id
+            if event.session_id is not None:
+                key = (namespace, event.session_id)
+                self.client_nodes.setdefault(key, set()).add(event.node_id)
+                self.node_client[event.node_id] = key
         elif isinstance(event, NodeExtended):
             entry = self.entries.get(event.node_id)
             if entry is not None:
@@ -151,6 +163,7 @@ class SnapshotIndex:
                     entry.commit_points = event.commit_points
         elif isinstance(event, NodeTruncated):
             if event.end == 0:
+                self._forget_client(event.node_id)
                 gone = self.entries.pop(event.node_id, None)
                 self.children.pop(event.node_id, None)
                 if gone is not None and gone.parent is not None:
@@ -171,6 +184,26 @@ class SnapshotIndex:
             self.request_states.clear()
             self.request_last.clear()
             self.children.clear()
+            self.client_nodes.clear()
+            self.node_client.clear()
+
+    def _forget_client(self, node_id: NodeId) -> None:
+        key = self.node_client.pop(node_id, None)
+        if key is not None:
+            published = self.client_nodes[key]
+            published.discard(node_id)
+            if not published:
+                del self.client_nodes[key]
+
+    def release(self, client_ids: list[str], namespace: tuple) -> list[NodeId]:
+        """The states the named client sessions published, within the
+        caller's namespace (cache salt, LoRA), for the store to free."""
+        released: set[NodeId] = set()
+        for client_id in client_ids:
+            released |= self.client_nodes.pop((namespace, client_id), set())
+        for node_id in released:
+            self.node_client.pop(node_id, None)
+        return list(released)
 
     def _parent(self, event: NodePublished) -> tuple[NodeId, int] | None:
         """The state a new one continues -- the request's previous state, or
@@ -205,11 +238,21 @@ class SnapshotIndex:
             return False
         return entry.prefix_equals(pack_request_tokens(request, 0, length), length)
 
-    def binding(self, request: Request, epoch: int, seq: int) -> SessionBinding:
-        """The request's binding from the maintainer's answer, every candidate
-        checked; an empty one (compute from scratch, still save states) when
-        there is no answer or it is for another engine."""
-        payload = self._payload(request)
+    def binding(
+        self, request: Request, epoch: int, seq: int, payload: Any = None
+    ) -> SessionBinding:
+        """The request's binding from the maintainer's answer (`payload`, else
+        the request's extra argument), every candidate checked; an empty one
+        (compute from scratch, still save states) when there is no answer or
+        it is for another engine."""
+        payload = self._payload(request, payload)
+        # Resume points never fall inside a multimodal item or right after a
+        # prompt-embedding row (see cut_to_item_start).
+        cut = (
+            (lambda n: cut_to_item_start(request, n))
+            if request.mm_features or request.prompt_embeds is not None
+            else (lambda n: n)
+        )
         candidates: list[Candidate] = []
         match_length = 0
         overshoot: tuple = ()
@@ -217,7 +260,9 @@ class SnapshotIndex:
             self.num_bindings += 1
             for origin, local, length in payload.get("c", ())[:MAX_CANDIDATES]:
                 node_id = NodeId(int(origin), int(local))
-                length = min(int(length), request.num_prompt_tokens)
+                length = cut(min(int(length), request.num_prompt_tokens))
+                if length <= 0:
+                    continue
                 self.num_candidates += 1
                 if self.verify(node_id, request, length):
                     candidates.append(Candidate(node_id, length))
@@ -226,7 +271,7 @@ class SnapshotIndex:
             # How far the request's prefix agrees with states here, and the
             # states it stops at or inside of: both from the maintainer, and
             # only steer where new states are saved, never what is reused.
-            match_length = min(int(payload.get("m", 0)), request.num_prompt_tokens)
+            match_length = cut(min(int(payload.get("m", 0)), request.num_prompt_tokens))
             overshoot = tuple(
                 (NodeId(int(o), int(lo)), int(over))
                 for o, lo, over in payload.get("o", ())
@@ -243,13 +288,14 @@ class SnapshotIndex:
                 candidates[0].length,
             )
         return SessionBinding(
-            epoch, 0, tuple(candidates), seq, match_length, overshoot, None
+            epoch, 0, tuple(candidates), seq, match_length, overshoot
         )
 
-    def _payload(self, request: Request) -> dict | None:
-        params = request.sampling_params
-        extra = params.extra_args if params is not None else None
-        raw = extra.get(BINDING_ARG) if extra else None
+    def _payload(self, request: Request, raw: Any = None) -> dict | None:
+        if raw is None:
+            params = request.sampling_params
+            extra = params.extra_args if params is not None else None
+            raw = extra.get(BINDING_ARG) if extra else None
         if raw is None:
             return None
         try:
@@ -336,4 +382,5 @@ class SnapshotIndex:
             "rejected": self.num_rejected,
             "foreign_stream": self.num_foreign_stream,
             "malformed": self.num_malformed,
+            "client_sessions": len(self.client_nodes),
         }

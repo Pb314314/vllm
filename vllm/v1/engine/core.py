@@ -121,7 +121,6 @@ from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
-from vllm.v1.session.resolver import SessionResolver
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.version import __version__ as VLLM_VERSION
 
@@ -215,70 +214,41 @@ class EngineCore:
             block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
         )
-        self.session_resolver: SessionResolver | None = None
-        # External mode: the engine matches nothing; requests arrive with the
+        # Session cache: the engine matches nothing. Requests arrive with the
         # maintainer's candidates, which the index only checks.
         self.session_index = None
         self.snapshot_publisher = None
         if os.environ.get("VLLM_SESSION_TIMING") == "1":
             _time_scheduler(self.scheduler)
         if vllm_config.cache_config.session_cache:
-            # Colocated with the store for now; they only share plain messages.
+            from vllm.v1.session.index import SnapshotIndex
+
             store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
             assert isinstance(store, SessionKVCacheManager)
             timing = os.environ.get("VLLM_SESSION_TIMING") == "1"
             prof = store._step_profile
-            if os.environ.get("VLLM_SESSION_EXTERNAL") == "1":
-                from vllm.v1.session.index import SnapshotIndex
-
-                self.session_index = SnapshotIndex()
-                store.connect(
-                    _timed(self.session_index.apply, "index_apply_ms", prof, timing),
-                    None,
-                    self.session_index.state_at,
-                )
-            else:
-                self.session_resolver = SessionResolver()
-                store.connect(
-                    _timed(self.session_resolver.apply, "resolver_apply_ms", prof, timing),
-                    _timed(self.session_resolver.resolve, "resolve_ms", prof, timing),
-                    self.session_resolver.state_at,
-                )
+            self.session_index = SnapshotIndex()
+            store.connect(
+                _timed(self.session_index.apply, "index_apply_ms", prof, timing),
+                None,
+                self.session_index.state_at,
+            )
             if address := os.environ.get("VLLM_SNAPSHOT_MAINTAINER"):
-                from vllm.v1.session.maintainer import (
-                    EventPublisher,
-                    resolver_base,
-                    resolver_dump,
-                    scheduler_load,
-                )
+                from vllm.v1.session.maintainer import EventPublisher, scheduler_load
 
                 publisher = EventPublisher(
                     address,
                     os.environ.get("VLLM_SNAPSHOT_INSTANCE", ""),
                     store.resume_alignment,
                     store.draft_lookahead,
-                    dump=(
-                        self.session_index.dump
-                        if self.session_index is not None
-                        else resolver_dump(self.session_resolver)
-                    ),
-                    base=(
-                        self.session_index.base
-                        if self.session_index is not None
-                        else resolver_base(self.session_resolver)
-                    ),
+                    dump=self.session_index.dump,
+                    base=self.session_index.base,
                     load=scheduler_load(self.scheduler),
                     query_address=os.environ.get("VLLM_SNAPSHOT_MAINTAINER_QUERIES"),
                 )
-                store.connect(
-                    _timed(publisher, "publish_ms", prof, timing),
-                    None
-                    if self.session_resolver is None
-                    else _timed(self.session_resolver.resolve, "resolve_ms", prof, timing),
-                )
+                store.connect(_timed(publisher, "publish_ms", prof, timing))
                 self.snapshot_publisher = publisher
-                if self.session_index is not None:
-                    self.session_index.stream = publisher.stream
+                self.session_index.stream = publisher.stream
                 if (input_queue := getattr(self, "input_queue", None)) is not None:
                     # A maintainer that asks for a resync gets the dump at
                     # once, even from an idle engine (no store event to wait
@@ -684,23 +654,13 @@ class EngineCore:
                 "Disabling ECTransfer for this request."
             )
 
-        if self.session_resolver is not None:
-            if os.environ.get("VLLM_SESSION_TIMING") == "1":
-                import time as _time
-
-                t = _time.perf_counter()
-                request.session_binding = self.session_resolver.resolve(request)
-                prof = self.scheduler.kv_cache_manager._step_profile  # type: ignore[attr-defined]
-                prof["add_resolve_ms"] += 1e3 * (_time.perf_counter() - t)
-            else:
-                request.session_binding = self.session_resolver.resolve(request)
-        elif self.session_index is not None:
+        if self.session_index is not None:
             store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
             request.session_binding = self.session_index.binding(
                 request, store.epoch, store._publish_seq
             )
         self.scheduler.add_request(request)
-        if self.session_resolver is not None or self.session_index is not None:
+        if self.session_index is not None:
             store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
             store.note_waiting(request)
         if request.abort_immediately:
@@ -1024,14 +984,6 @@ class EngineCore:
                 index.stats(),
                 store.session_stats(),
             )
-        resolver = getattr(self, "session_resolver", None)
-        if resolver is not None:
-            store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
-            logger.info(
-                "Session KV cache stats: resolver %s, store %s",
-                resolver.stats(),
-                store.session_stats(),
-            )
         self.structured_output_manager.clear_backend()
         if self.model_executor:
             self.model_executor.shutdown()
@@ -1094,10 +1046,10 @@ class EngineCore:
         and no LoRA adapter. Blocks other states share stay with them, and a
         state a running request still writes goes once it stops. Returns the
         number of blocks freed now."""
-        if self.session_resolver is None:
+        if self.session_index is None:
             return 0
         store = self.scheduler.kv_cache_manager  # type: ignore[attr-defined]
-        released = self.session_resolver.release(session_ids, (cache_salt, None))
+        released = self.session_index.release(session_ids, (cache_salt, None))
         return store.release(released)
 
     def reset_encoder_cache(self) -> None:
@@ -1452,7 +1404,7 @@ class EngineCore:
         req = Request.from_engine_core_request(
             request, self.request_block_hasher, frontend_hashes
         )
-        if self.session_resolver is not None or self.session_index is not None:
+        if self.session_index is not None:
             validate_session_request(req)
         if req.use_structured_output:
             # Note on thread safety: no race condition.

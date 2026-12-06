@@ -1,92 +1,49 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Engines with no resolver (VLLM_SESSION_EXTERNAL): the maintainer's
-candidates arrive with each request and the engine only checks them.
+"""The engine matches nothing: the maintainer's candidates arrive with each
+request and the engine's index only checks them.
 
 The harness simulates KV content and asserts it on every reuse, so any
 wrong reuse fails, whatever the maintainer said."""
 
-import dataclasses
 import json
-import pickle
 import random
 
 import pytest
 
-from vllm.sampling_params import SamplingParams
-from vllm.v1.request import Request
-from vllm.v1.session.index import BINDING_ARG, SnapshotIndex
-from vllm.v1.session.maintainer import PROTOCOL_VERSION, SnapshotMaintainer, pack
-from vllm.v1.session.protocol import NodePublished
+from vllm.v1.session.index import BINDING_ARG
+from vllm.v1.session.maintainer import SnapshotMaintainer, pack
 
-from .test_session_kv_cache import EOS_TOKEN_ID, Harness, check_invariants
+from .test_session_kv_cache import Harness, check_invariants
 
 
 class Engine:
-    """A Harness whose store has no resolver, wired to a maintainer."""
+    """One engine (a Harness) sharing a maintainer with others."""
 
     def __init__(self, maintainer: SnapshotMaintainer, name: str, **kwargs):
-        self.h = Harness(**kwargs)
+        self.h = Harness(maintainer=maintainer, name=name, **kwargs)
         self.name = name
         self.maintainer = maintainer
-        store = self.h.store
-        store._listeners.clear()
-        store._find_state = None
-        self.index = SnapshotIndex()
-        self.h.resolver = None
-        self.h.index = self.index
-        store.connect(self.index.apply, None, self.index.state_at)
-        self.stream = random.getrandbits(63)
-        self.index.stream = self.stream
-        maintainer.on_message(
-            (
-                "hello",
-                self.stream,
-                name,
-                store.resume_alignment,
-                store.draft_lookahead,
-                0,
-                PROTOCOL_VERSION,
-            )
-        )
-        self.deltas: list[int] = []
-
-        def forward(event):
-            if isinstance(event, NodePublished) and (b := self.index.base(event)):
-                event = dataclasses.replace(
-                    event, tokens=event.tokens[b[1] * 4 :], base=b
-                )
-                self.deltas.append(b[1])
-            maintainer.on_message(
-                pickle.loads(pickle.dumps(("event", self.stream, event)))
-            )
-
-        store.connect(forward, None)
+        self.index = self.h.index
+        self.stream = self.h.stream
+        self.deltas = self.h.deltas
 
     def payload(self, tokens, cache_salt=None):
         return self.maintainer.binding_for(
             self.name, pack(tokens), len(tokens) - 1, (cache_salt, None)
         )
 
-    def add(self, tokens, payload=None, cache_salt=None, max_tokens=2) -> Request:
-        h = self.h
+    def add(self, tokens, payload=None, cache_salt=None, max_tokens=2):
+        """A request carrying `payload` in its extra arguments, as the
+        frontend or a router sends it (None: no answer)."""
         extra = None if payload is None else {BINDING_ARG: json.dumps(payload)}
-        params = SamplingParams(max_tokens=max_tokens, ignore_eos=True, extra_args=extra)
-        params.update_from_generation_config({}, EOS_TOKEN_ID)
-        request = Request(
-            request_id=f"{self.name}{h._next}",
-            prompt_token_ids=list(tokens),
-            sampling_params=params,
-            pooling_params=None,
+        return self.h.add(
+            tokens,
+            max_tokens=max_tokens,
             cache_salt=cache_salt,
+            payload=None,
+            extra_args=extra,
         )
-        h._next += 1
-        request.session_binding = self.index.binding(
-            request, h.store.epoch, h.store._publish_seq
-        )
-        h.sched.add_request(request)
-        h.store.note_waiting(request)
-        return request
 
     def turn(self, tokens, payload="ask", cache_salt=None):
         if payload == "ask":
@@ -207,7 +164,7 @@ def test_evicted_candidate_falls_back_to_a_shorter_one():
 
 
 @pytest.mark.parametrize("concurrent", [False, True])
-def test_identical_states_saved_once_without_a_resolver(concurrent):
+def test_identical_states_saved_once(concurrent):
     maintainer = SnapshotMaintainer()
     engine = Engine(maintainer, "a", hybrid=True)
     prompt = list(range(1000, 1700))
@@ -224,9 +181,10 @@ def test_identical_states_saved_once_without_a_resolver(concurrent):
     for node_id, node in engine.h.store.nodes.items():
         key = (node.end, engine.index.entries[node_id].tokens())
         copies[key] = copies.get(key, 0) + 1
-    # Known limit without a resolver: two requests routed before either saved
-    # anything each save their own copy (neither the maintainer nor the engine
-    # knew of the other). Later requests are deduplicated.
+    # Known limit (requests are bound once, on arrival): two requests routed
+    # before either saved anything each save their own copy (neither the
+    # maintainer nor the engine knew of the other). Later requests are
+    # deduplicated.
     assert max(copies.values()) <= (2 if concurrent else 1), copies.values()
     _, cached = engine.turn(prompt)
     assert cached >= 688

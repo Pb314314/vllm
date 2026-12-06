@@ -650,14 +650,6 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                         "vllm:kv_cache_usage_perc). 1 means 100 percent."
                     ),
                 ),
-                (
-                    "lost_state_rate",
-                    "vllm:session_lost_state_rate",
-                    (
-                        "Session KV cache: share of recent session turns that came "
-                        "back to a state eviction had removed."
-                    ),
-                ),
             )
             for key, name, documentation in session_gauges:
                 self.gauge_session_cache[key] = create_metric_per_engine(

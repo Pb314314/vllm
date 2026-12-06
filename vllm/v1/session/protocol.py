@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Messages between the session resolver (content) and the KV state store
-(physical memory).
+"""Messages between the content side of the session cache (the external
+snapshot maintainer, and the engine's index that checks what it offers) and
+the KV state store (physical memory).
 
-The resolver only hands out references to content it has compared token by
-token; the store only checks that a referenced state still exists. Every
-message is plain data so the resolver can later run in another process.
+Candidates reach the store only after the index compared their content with
+the request token by token; the store only checks that a referenced state
+still exists. Every message is plain data: the maintainer runs in another
+process.
 """
 
 from dataclasses import dataclass
@@ -37,17 +39,13 @@ class SessionBinding:
     session_id: int
     # Longest first. The store takes the first one it can still resume from.
     candidates: tuple[Candidate, ...]
-    # Last store event the resolver had applied when it produced this binding.
+    # Last store event published when the binding was made.
     seq: int
     # Longest prefix this request shares with any state, resumable or not.
     match_length: int = 0
     # States the match stopped inside of or at the end of, with how many
     # tokens they go on.
     overshoot: tuple[tuple[NodeId, int], ...] = ()
-    # Whether this request continues a session: from a live state (False), or
-    # one that eviction removed before the session came back (True). None for
-    # new sessions and re-resolves.
-    lost_state: bool | None = None
 
 
 # `NodePublished.request_id` of a state imported from another instance's

@@ -6,9 +6,10 @@ A node is one state: it holds every block a request needs to resume at path
 positions up to `end`, starting from position 0. Nodes share blocks only by
 reference count, never by structure, so any node can be evicted without
 affecting another, and a node's blocks are directly the block table of a
-request resuming it. The store never compares tokens or hashes blocks: the
-resolver tells it which node a request matches, and the store only checks that
-the node still holds that position.
+request resuming it. The store never matches requests or hashes blocks: the
+snapshot maintainer (outside the engine) names the candidate nodes, the
+engine's index compares their tokens with the request's, and the store only
+checks that the node still holds that position.
 
 Invariants:
   1. Only the store publishes nodes, from the blocks of the request that
@@ -27,7 +28,6 @@ import secrets
 import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator
-from dataclasses import replace
 from typing import Any
 
 import vllm.envs as envs
@@ -63,11 +63,10 @@ from vllm.v1.session.protocol import (
     NodePublished,
     NodeTruncated,
     RequestFinished,
-    SessionBinding,
     StoreEvent,
     StoreReset,
 )
-from vllm.v1.session.resolver import pack_request_tokens
+from vllm.v1.session.tokens import pack_request_tokens
 
 _COMMITTED = (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED)
 # Aborted requests (including stop strings, which the frontend aborts) still
@@ -120,7 +119,7 @@ def validate_session_request(request: Request) -> None:
 
 
 def _namespace(request: Request) -> tuple:
-    """Same as SessionResolver.namespace: who may reuse a state."""
+    """Who may reuse a state (as `index.namespace_of`)."""
     lora = request.lora_request.lora_name if request.lora_request else None
     return (request.cache_salt, lora)
 
@@ -296,10 +295,6 @@ class SessionKVCacheManager(SessionEviction, SessionDiagnostics, KVCacheManager)
         self._aligned_made = 0
         self._aligned_used = 0
         self._aligned_asks = 0
-        # Diagnostics: later turns of sessions, by whether eviction had
-        # removed their session's latest state (`SessionBinding.lost_state`),
-        # halved past 1024 to follow the workload.
-        self._resume_outcomes: Counter[bool] = Counter()
         # Tests and model bring-up: any unexpected fallback is an error.
         self._strict = envs.VLLM_SESSION_STRICT
         self._seal_failure = ""
@@ -317,7 +312,6 @@ class SessionKVCacheManager(SessionEviction, SessionDiagnostics, KVCacheManager)
         self._prompt_tails: Counter[tuple[int, ...]] = Counter()
         self._listeners: list[Callable[[StoreEvent], None]] = []
         self._find_state: Callable[..., NodeId | None] | None = None
-        self._rebind: Callable[[Request], SessionBinding] | None = None
         # The attach just handed to the scheduler, protected from eviction
         # only while that request allocates; after that the request holds the
         # blocks itself. Like prefix caching, a waiting request's match never
@@ -381,13 +375,11 @@ class SessionKVCacheManager(SessionEviction, SessionDiagnostics, KVCacheManager)
     def connect(
         self,
         listener: Callable[[StoreEvent], None],
-        rebind: Callable[[Request], SessionBinding] | None = None,
         find_state: Callable[..., NodeId | None] | None = None,
     ) -> None:
         self._listeners.append(listener)
-        self._rebind = rebind
         if find_state is not None:
-            # The resolver's state_at(): lets a request about to save a state
+            # The index's state_at(): lets a request about to save a state
             # find an identical one already saved (same namespace, path and
             # position) and use it instead of saving a second copy.
             self._find_state = find_state
@@ -430,12 +422,6 @@ class SessionKVCacheManager(SessionEviction, SessionDiagnostics, KVCacheManager)
         binding = request.session_binding
         if not self.prefix_cache_lookup_enabled(request) or binding is None:
             return self.empty_kv_cache_blocks, 0, 0
-        if binding.seq < self._publish_seq and self._rebind is not None:
-            # Only a new node can offer a longer match.
-            lost = binding.lost_state
-            binding = request.session_binding = self._rebind(request)
-            if lost is not None:
-                binding = request.session_binding = replace(binding, lost_state=lost)
         if binding.epoch != self.epoch:
             self.num_stale_bindings += 1
             return self.empty_kv_cache_blocks, 0, 0
@@ -730,22 +716,12 @@ class SessionKVCacheManager(SessionEviction, SessionDiagnostics, KVCacheManager)
             if pending is not None:
                 self._step_profile["resumes"] += 1
         binding = request.session_binding
-        lost = binding.lost_state if binding is not None else None
         if (
             binding is not None
             and request.num_computed_tokens == 0
             and request.num_preemptions == 0
         ):
             self._note_resume_gap(request, binding, pending)
-        if (
-            lost is not None
-            and request.num_computed_tokens == 0
-            and request.num_preemptions == 0
-        ):
-            self._resume_outcomes[lost] += 1
-            if self._resume_outcomes.total() > 1024:
-                for key in self._resume_outcomes:
-                    self._resume_outcomes[key] //= 2
         session = self._open(request.request_id)
         session.waiting = None
         num_scheduled_end = request.num_computed_tokens + num_new_tokens

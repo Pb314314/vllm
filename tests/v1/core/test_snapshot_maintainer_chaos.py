@@ -19,8 +19,6 @@ from vllm.v1.session.maintainer import (
     EventPublisher,
     SnapshotMaintainer,
     pack,
-    resolver_base,
-    resolver_dump,
 )
 
 from .test_session_kv_cache import Harness
@@ -63,11 +61,11 @@ class World:
             name,
             h.store.resume_alignment,
             h.store.draft_lookahead,
-            dump=resolver_dump(h.resolver),
-            base=resolver_base(h.resolver),
+            dump=h.index.dump,
+            base=h.index.base,
             transport=self.link,
         )
-        h.store.connect(publisher, h.resolver.resolve)
+        h.store.connect(publisher)
         self.engines[name] = (h, publisher)
 
     def follows(self, name: str) -> bool:

@@ -158,13 +158,9 @@ class SessionDiagnostics:
         total = self.block_pool.num_gpu_blocks - 1
         used = total - self.block_pool.get_num_free_blocks() - self._idle_blocks
         self._usage = max(0.0, used / total) if total > 0 else 0.0
-        outcomes = self._resume_outcomes
         self._pressure = {
             "live_states": live_states,
             "idle_states": self._idle_blocks / total if total > 0 else 0.0,
-            "lost_state_rate": (
-                outcomes[True] / outcomes.total() if outcomes.total() else 0.0
-            ),
         }
 
     def session_pressure(self) -> dict[str, float]:

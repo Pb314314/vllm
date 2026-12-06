@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Session snapshots in a Mooncake store, through the real scheduler, KV
-manager and resolver, with the KV content checked on every read.
+manager and snapshot maintainer, with the KV content checked on every read.
 
 The simulated GPU blocks are encoded into a CPU tensor that the real
 `MooncakeSnapshotBackend` copies through Mooncake. A copy that cannot be read
@@ -31,7 +31,7 @@ import torch
 
 from vllm.v1.core.session_kv_cache_manager import SessionKVCacheManager
 from vllm.v1.request import RequestStatus
-from vllm.v1.session.resolver import pack_tokens
+from vllm.v1.session.tokens import pack_tokens
 from vllm.v1.simple_kv_offload.mooncake_backend import (
     MooncakeSnapshotBackend,
     block_key,

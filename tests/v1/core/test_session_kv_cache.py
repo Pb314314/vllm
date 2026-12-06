@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Session KV reuse through the real scheduler, KV manager and resolver.
+"""Session KV reuse through the real scheduler and KV manager, with the
+snapshot maintainer (in process) choosing each request's candidates and the
+engine's index checking them, as in serving.
 
-Requests carry no session id unless stated: the resolver must find reuse from
-token content alone, and the store must never hand out KV whose content or
-ownership is wrong.
+Requests carry no session id unless stated: the maintainer must find reuse
+from token content alone, and the store must never hand out KV whose content
+or ownership is wrong.
 """
 
+import dataclasses
+import pickle
 import random
 from array import array
 from collections import Counter
@@ -29,8 +33,16 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
-from vllm.v1.session.protocol import Candidate, NodeId, NodePublished, SessionBinding
-from vllm.v1.session.resolver import SessionResolver, SessionState, pack_tokens
+from vllm.v1.session.index import SnapshotIndex
+from vllm.v1.session.maintainer import PROTOCOL_VERSION, SnapshotMaintainer
+from vllm.v1.session.protocol import (
+    Candidate,
+    NodeId,
+    NodePublished,
+    RequestFinished,
+    SessionBinding,
+)
+from vllm.v1.session.tokens import pack_request_tokens, pack_tokens
 
 from .utils import (
     EOS_TOKEN_ID,
@@ -45,6 +57,14 @@ pytestmark = pytest.mark.cpu_test
 
 BLOCK = 16
 SAMPLED = 7
+
+# Known limit of an engine without a resolver: a request is bound once, when
+# it arrives (the frontend or router asks the maintainer). A state saved after
+# that -- by a request that arrived with it, or by itself before a
+# preemption -- is not offered to it; it computes that part again.
+NOT_REBOUND = pytest.mark.xfail(
+    strict=True, reason="requests are bound once, on arrival (no rebinding)"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -67,6 +87,8 @@ class Harness:
         second_block: int | None = None,
         host_blocks: int | None = None,
         snapshot_blocks: int | None = None,
+        maintainer: SnapshotMaintainer | None = None,
+        name: str = "local",
         **kwargs,
     ):
         def spec(block_size: int, tokens_per_state: int = 1) -> AttentionSpec:
@@ -115,10 +137,7 @@ class Harness:
             **kwargs,
         )
         self.store: SessionKVCacheManager = self.sched.kv_cache_manager  # type: ignore[assignment]
-        self.resolver = SessionResolver()
-        self.store.connect(
-            self.resolver.apply, self.resolver.resolve, self.resolver.state_at
-        )
+        self._connect(maintainer or SnapshotMaintainer(), name)
         self._next = 0
         # Tokens each request reused when it was first scheduled.
         self.cached: dict[str, int] = {}
@@ -133,17 +152,83 @@ class Harness:
             self.host = SessionHostTier(host_blocks, snapshot_blocks)
             self.store.attach_host_tier(self.host)
 
+    def _connect(self, maintainer: SnapshotMaintainer, name: str) -> None:
+        """Wire the store as serving does: the engine's index (checks
+        candidates, nothing else) and an event stream to the maintainer
+        (pickled, as over the wire; new states sent as deltas)."""
+        store = self.store
+        self.maintainer = maintainer
+        self.name = name
+        self.index = SnapshotIndex()
+        store.connect(self.index.apply, self.index.state_at)
+        self.stream = random.getrandbits(63)
+        self.index.stream = self.stream
+        maintainer.on_message(
+            (
+                "hello",
+                self.stream,
+                name,
+                store.resume_alignment,
+                store.draft_lookahead,
+                0,
+                PROTOCOL_VERSION,
+            )
+        )
+        # Positions each delta-sent state took from its base.
+        self.deltas: list[int] = []
+        # Request id -> the state it ended at (RequestFinished).
+        self.finished: dict[str, NodeId | None] = {}
+        # Whether `maintainer` receives this store's events (a test may
+        # rewire them to a real publisher instead).
+        self.mirrored = True
+
+        def forward(event):
+            if isinstance(event, RequestFinished):
+                self.finished[event.request_id] = event.node_id
+            if isinstance(event, NodePublished) and (b := self.index.base(event)):
+                event = dataclasses.replace(
+                    event, tokens=event.tokens[b[1] * 4 :], base=b
+                )
+                self.deltas.append(b[1])
+            maintainer.on_message(
+                pickle.loads(pickle.dumps(("event", self.stream, event)))
+            )
+
+        store.connect(forward)
+
+    def ask(self, request: Request) -> dict | None:
+        """The maintainer's answer for a request (what the frontend or a
+        router attaches)."""
+        lora = request.lora_request.lora_name if request.lora_request else None
+        return self.maintainer.binding_for(
+            self.name,
+            pack_request_tokens(request, 0, request.num_tokens),
+            request.get_max_cache_hit_length(),
+            (request.cache_salt, lora),
+        )
+
+    def bind(self, request: Request, payload="ask") -> None:
+        if payload == "ask":
+            payload = self.ask(request)
+        request.session_binding = self.index.binding(
+            request, self.store.epoch, self.store._publish_seq, payload
+        )
+
     def add(
         self,
         tokens: list[int],
         max_tokens: int = 3,
         session_id: str | None = None,
         cache_salt: str | None = None,
+        payload="ask",
+        extra_args: dict | None = None,
     ) -> Request:
-        params = SamplingParams(max_tokens=max_tokens, ignore_eos=True)
+        params = SamplingParams(
+            max_tokens=max_tokens, ignore_eos=True, extra_args=extra_args
+        )
         params.update_from_generation_config({}, EOS_TOKEN_ID)
         request = Request(
-            request_id=f"r{self._next}",
+            request_id=f"{self.name}{self._next}",
             prompt_token_ids=list(tokens),
             sampling_params=params,
             pooling_params=None,
@@ -151,10 +236,15 @@ class Harness:
             cache_salt=cache_salt,
         )
         self._next += 1
-        request.session_binding = self.resolver.resolve(request)
+        self.bind(request, payload)
         self.sched.add_request(request)
         self.store.note_waiting(request)
         return request
+
+    def final_state(self, request: Request) -> NodeId | None:
+        """The state a finished request ended at (what its next turn
+        continues)."""
+        return self.finished.get(request.request_id)
 
     def step(self):
         output = self.sched.schedule()
@@ -281,10 +371,6 @@ class Harness:
             self.step()
         raise AssertionError("requests did not finish")
 
-    def session(self, request: Request):
-        assert request.session_binding is not None
-        return self.resolver.sessions.get(request.session_binding.session_id)
-
 
 def check_invariants(h: Harness) -> None:
     store = h.store
@@ -315,10 +401,6 @@ def check_invariants(h: Harness) -> None:
             assert block.block_hash is None
     num_free = sum(b.ref_cnt == 0 for b in store.block_pool.blocks if not b.is_null)
     assert store.block_pool.get_num_free_blocks() == num_free
-    # Same process, no lag: the resolver mirrors the store exactly, plus the
-    # ghosts of evicted session states.
-    if h.resolver is not None:
-        assert h.resolver.seq == store.seq
     if h.host is not None:
         # Host blocks are referenced by copies, copies in flight and the GPU
         # blocks nodes hold; the rest are free.
@@ -344,21 +426,19 @@ def check_invariants(h: Harness) -> None:
             assert host.keyed_used <= host.capacity_blocks
     offloaded = h.host.offloaded if h.host is not None else set()
     assert not offloaded & store.nodes.keys()
-    if h.resolver is None:
-        # No resolver (external maintainer): the engine's index records
-        # exactly the store's states.
-        index = h.index
-        assert index.entries.keys() == store.nodes.keys() | offloaded
-        for node_id, node in store.nodes.items():
-            assert index.entries[node_id].length == node.end
-    else:
-        assert (
-            h.resolver.nodes.keys() - h.resolver.ghosts.keys()
-            == store.nodes.keys() | offloaded
-        )
-        assert not h.resolver.ghosts.keys() & store.nodes.keys()
-        for node_id, node in store.nodes.items():
-            assert h.resolver.nodes[node_id].end == node.end
+    # The engine's index records exactly the store's states, and so does the
+    # maintainer (same process: no lag), with the same tokens.
+    index = h.index
+    assert index.entries.keys() == store.nodes.keys() | offloaded
+    if h.mirrored:
+        tree = h.maintainer.tree
+        stream = h.maintainer.streams[h.stream]
+        assert stream.synced and stream.nodes == index.entries.keys()
+        for node_id, entry in index.entries.items():
+            assert tree.nodes[node_id].end == entry.length
+            assert tree.path_of(node_id) == entry.tokens()
+    for node_id, node in store.nodes.items():
+        assert index.entries[node_id].length == node.end
     if not store.block_pool.enable_kv_cache_events:
         # Block hashes are computed only to report KV cache events.
         for request in h.sched.requests.values():
@@ -388,9 +468,7 @@ def test_anonymous_continuation_resumes_at_block_boundary():
     assert h.cached[second.request_id] == 32
     assert output.num_scheduled_tokens[second.request_id] == 43 + 10 - 32
     assert not output.kv_cache_block_copies
-    assert h.session(second) is h.session(first)
     h.run(second)
-    assert h.session(first).state == SessionState.IDLE
 
 
 def test_concurrent_requests_share_a_running_prompt():
@@ -402,7 +480,6 @@ def test_concurrent_requests_share_a_running_prompt():
     second = h.add(system + [4, 5, 6], max_tokens=2)
     h.step()
     assert h.cached[second.request_id] == 48
-    assert h.session(second) is not h.session(first)
     h.run(first, second)
 
 
@@ -415,8 +492,6 @@ def test_fork_of_active_session_gets_its_own_session():
     sibling = h.add(base + [2, 2], max_tokens=2)
     h.step()
     assert h.cached[child.request_id] == h.cached[sibling.request_id] == 32
-    assert h.session(child) is h.session(root)
-    assert h.session(sibling) is not h.session(root)
     h.run(child, sibling)
 
 
@@ -428,8 +503,7 @@ def test_edited_history_does_not_reuse_stale_kv():
     second = h.add(edited)
     h.step()
     assert h.cached[second.request_id] == 16
-    assert h.session(second) is not h.session(first)
-    assert h.session(first).cursor is not None
+    assert h.final_state(first) is not None
     h.run(second)
 
 
@@ -440,7 +514,7 @@ def test_namespaces_are_isolated():
     params = SamplingParams(max_tokens=2, ignore_eos=True)
     params.update_from_generation_config({}, EOS_TOKEN_ID)
     salted = Request("salted", history(first) + [5], params, None, cache_salt="x")
-    salted.session_binding = h.resolver.resolve(salted)
+    h.bind(salted)
     h.sched.add_request(salted)
     h.step()
     assert h.cached[salted.request_id] == 0
@@ -456,7 +530,7 @@ def test_evicted_candidate_falls_back_to_surviving_shorter_state():
     h.run(branch)
     late = h.add(history(branch) + [9])
     # Evict the branch's state before `late` is scheduled.
-    h.store._remove(h.store.nodes[h.session(branch).cursor])
+    h.store._remove(h.store.nodes[h.final_state(branch)])
     h.step()
     assert h.cached[late.request_id] == 32
     h.run(late)
@@ -469,7 +543,7 @@ def test_attention_state_covered_by_its_continuation_is_demoted():
     h = Harness()
     root = h.add(list(range(48)))
     h.run(root)
-    root_id = h.session(root).cursor
+    root_id = h.final_state(root)
     later = h.add(history(root) + list(range(500, 532)))
     h.run(later)
     assert h.store.nodes[root_id].demoted
@@ -487,10 +561,10 @@ def test_intermediate_hybrid_state_is_evicted_without_its_descendant():
     h = Harness(hybrid=True)
     first = h.add(list(range(40)), max_tokens=3)
     h.run(first)
-    earlier = h.store.nodes[h.session(first).cursor]
+    earlier = h.store.nodes[h.final_state(first)]
     second = h.add(history(first) + list(range(300, 310)))
     h.run(second)
-    later = h.store.nodes[h.session(second).cursor]
+    later = h.store.nodes[h.final_state(second)]
     assert later.end > earlier.end
     (state,) = earlier.blocks[1]
     # The next turn continued from it: superseded, so evicted first.
@@ -518,20 +592,17 @@ def test_memory_pressure_trims_idle_states_not_running_requests():
     assert h.store.num_evicted_blocks > 0
 
 
-def test_abort_returns_session_to_idle_and_frees_nothing_shared():
+def test_abort_frees_nothing_shared():
     h = Harness()
     first = h.add(list(range(40)))
     h.run(first)
     second = h.add(history(first) + [3], max_tokens=50)
     h.step()
-    assert h.session(first).state == SessionState.ACTIVE
     h.sched.finish_requests([second.request_id], RequestStatus.FINISHED_ABORTED)
     check_invariants(h)
-    assert h.session(first).state == SessionState.IDLE
     third = h.add(history(first) + [4])
     h.step()
     assert h.cached[third.request_id] == 32
-    assert h.session(third) is h.session(first)
     h.run(third)
 
 
@@ -623,18 +694,16 @@ def test_fuzz_invariants(
     while live:
         h.step()
         live = [r for r in live if not r.is_finished()]
-    for state in h.resolver.sessions.values():
-        assert state.state != SessionState.ACTIVE
     assert h.store.num_attached_requests > 0
 
 
 def test_store_rejects_non_commit_point_candidates():
-    """The store, not only the resolver, enforces resumable positions."""
+    """The store, not only the maintainer, enforces resumable positions."""
     h = Harness(hybrid=True)
     first = h.add(list(range(40)))
     h.run(first)
     second = h.add(history(first) + [5])
-    node_id = h.session(first).cursor
+    node_id = h.final_state(first)
     binding = second.session_binding
     assert binding is not None
     second.session_binding = SessionBinding(
@@ -665,19 +734,20 @@ def test_aborted_request_publishes_without_moving_session():
     h = Harness()
     first = h.add(list(range(40)))
     h.run(first)
-    cursor = h.session(first).cursor
+    cursor = h.final_state(first)
     second = h.add(history(first) + list(range(300, 340)), max_tokens=50)
     h.step()
     h.step()
     h.sched.finish_requests([second.request_id], RequestStatus.FINISHED_ABORTED)
     check_invariants(h)
-    assert h.session(first).cursor == cursor
+    assert h.final_state(first) == cursor
     third = h.add(history(second) + [1])
     h.step()
     assert h.cached[third.request_id] >= len(history(first)) + 32
     h.run(third)
 
 
+@NOT_REBOUND
 def test_same_step_arrivals_share_the_prompt_being_computed():
     h = Harness()
     system = list(range(400, 448))
@@ -736,7 +806,7 @@ def test_continued_attention_state_is_demoted_without_eviction():
     h = Harness()
     first = h.add(list(range(40)))
     h.run(first)
-    earlier = h.store.nodes[h.session(first).cursor]
+    earlier = h.store.nodes[h.final_state(first)]
     assert earlier.end % BLOCK == 0
     second = h.add(history(first) + list(range(300, 340)))
     h.run(second)
@@ -808,6 +878,7 @@ def test_eagle_resume_stops_before_the_unshared_next_token():
     h.run(second)
 
 
+@NOT_REBOUND
 def test_hybrid_running_prompt_lets_a_concurrent_request_save_the_divergence():
     """A hybrid prompt is published for matching while it runs, so a request
     arriving meanwhile still saves its state where the two diverge."""
@@ -859,7 +930,7 @@ def _add_with_priority(h: Harness, tokens: list[int], priority: int) -> Request:
     params.update_from_generation_config({}, EOS_TOKEN_ID)
     request = Request(f"p{h._next}", tokens, params, None, priority=priority)
     h._next += 1
-    request.session_binding = h.resolver.resolve(request)
+    h.bind(request)
     h.sched.add_request(request)
     return request
 
@@ -969,7 +1040,8 @@ def test_node_ids_are_never_reused_across_stores_or_resets():
 
 
 def test_store_events_round_trip_through_msgpack():
-    """Events are plain data so the resolver can run in another process."""
+    """Events and bindings are plain data (the maintainer runs in another
+    process)."""
     import msgspec
 
     from vllm.v1.session.protocol import NodeId, NodePublished, SessionBinding
@@ -979,7 +1051,7 @@ def test_store_events_round_trip_through_msgpack():
     assert decoded == event and isinstance(decoded.node_id, NodeId)
     h = Harness()
     h.run(h.add(list(range(40))))
-    binding = h.resolver.resolve(h.add(list(range(40)) + [1]))
+    binding = h.add(list(range(40)) + [1]).session_binding
     encoded = msgspec.msgpack.encode(binding)
     assert msgspec.msgpack.decode(encoded, type=SessionBinding) == binding
 
@@ -991,10 +1063,8 @@ def test_session_id_continues_its_session_directly():
     first = h.add(list(range(100, 140)), session_id="s")
     h.run(first)
     second = h.add(history(first) + list(range(200, 210)), session_id="s")
-    assert h.resolver.num_direct == 1
     h.step()
     assert h.cached[second.request_id] == 32
-    assert h.session(second) is h.session(first)
     h.run(second)
 
 
@@ -1007,7 +1077,6 @@ def test_session_id_with_rewritten_history_falls_back_to_matching():
     h.run(first)
     rewritten = history(first)[:40] + list(range(900, 930))
     second = h.add(rewritten, session_id="s")
-    assert h.resolver.num_direct == 0
     h.step()
     assert h.cached[second.request_id] == 32
     h.run(second)
@@ -1021,14 +1090,12 @@ def test_session_id_is_scoped_by_cache_salt():
     mine = h.add(tokens, session_id="s", cache_salt="a")
     h.run(mine)
     theirs = h.add(history(mine) + [1, 2], session_id="s", cache_salt="b")
-    assert h.resolver.num_direct == 0
     h.step()
     assert h.cached[theirs.request_id] == 0
     h.run(theirs)
-    assert h.store.release(h.resolver.release(["s"], ("b", None))) > 0
+    assert h.store.release(h.index.release(["s"], ("b", None))) > 0
     check_invariants(h)
     again = h.add(history(mine) + [3], session_id="s", cache_salt="a")
-    assert h.resolver.num_direct == 1
     h.step()
     assert h.cached[again.request_id] == 64
     h.run(again)
@@ -1041,13 +1108,10 @@ def test_session_id_naming_an_anonymous_session_takes_it_over():
     first = h.add(list(range(100, 164)))
     h.run(first)
     named = h.add(history(first) + [1, 2], session_id="s")
-    assert h.session(named) is h.session(first)
     h.run(named)
-    session = h.session(named)
-    assert session is not None and session.client_id == "s"
+    assert h.index.client_nodes[(None, None), "s"]
     _release(h, "s")
     again = h.add(history(named) + [3], session_id="s")
-    assert h.resolver.num_direct == 0
     h.run(again)
 
 
@@ -1058,11 +1122,9 @@ def test_session_id_never_continues_another_clients_session():
     first = h.add(list(range(100, 164)), session_id="a")
     h.run(first)
     other = h.add(history(first) + [1, 2], session_id="b")
-    assert h.session(other) is not h.session(first)
     h.run(other)
     # The fork's state covers `first`'s, so it replaced it; "a" still reuses it.
     again = h.add(history(first) + [5], session_id="a")
-    assert h.session(again) is not h.session(other)
     h.step()
     assert h.cached[again.request_id] == 64
     h.run(again)
@@ -1077,8 +1139,6 @@ def test_session_id_on_a_busy_session_forks():
     base = history(first)
     child = h.add(base + [1, 1], max_tokens=10, session_id="s")
     sibling = h.add(base + [2, 2], max_tokens=2, session_id="s")
-    assert h.resolver.num_direct == 1
-    assert h.session(sibling) is not h.session(child)
     h.run(child, sibling)
 
 
@@ -1238,6 +1298,7 @@ def _reply_dropping_turns(h: Harness, extra: list[int], max_tokens: int) -> Requ
     )
 
 
+@NOT_REBOUND
 def test_preempted_hybrid_request_resumes_its_own_prompt_end():
     """A preempted request's prompt-end state is no longer protected, and the
     request, re-resolved, resumes from it instead of its session's cursor."""
@@ -1289,26 +1350,8 @@ def test_reclaimable_count_leaves_out_states_eviction_keeps():
     h.run(running)
 
 
-def test_preempted_fork_keeps_its_session():
-    """A request re-resolved after preemption keeps its session, so no session
-    is left active with no writer to finish it."""
-    h = Harness()
-    prompt = list(range(100, 140))
-    r0 = h.add(prompt, max_tokens=30, session_id="s")
-    h.step()
-    r1 = h.add(prompt, max_tokens=30, session_id="s")
-    h.step()
-    r2 = h.add(prompt, max_tokens=2, session_id="s")
-    h.run(r2)
-    _preempt(h, r1)
-    h.run(r0, r1)
-    assert all(
-        session.state == SessionState.IDLE for session in h.resolver.sessions.values()
-    )
-
-
 def _release(h: Harness, *client_ids: str) -> int:
-    freed = h.store.release(h.resolver.release(list(client_ids)))
+    freed = h.store.release(h.index.release(list(client_ids), (None, None)))
     check_invariants(h)
     return freed
 
@@ -1448,17 +1491,29 @@ def test_hybrid_spec_decode_resume_one_token_before_prefill_end():
 def test_attention_candidates_prefer_states_reaching_the_match():
     """Newer states holding only a prefix of the match must not crowd out an
     older state that holds all of it."""
-    resolver = SessionResolver()
+    maintainer = SnapshotMaintainer()
+    maintainer.on_message(("hello", 1, "a", 1, 0, 0, PROTOCOL_VERSION))
     tokens = list(range(1000))
     for local, end in enumerate((1000, 100, 200, 300, 400), start=1):
-        resolver.apply(
-            NodePublished(
-                local, NodeId(1, local), end, pack_tokens(tokens[:end]), None, "r"
+        maintainer.on_message(
+            (
+                "event",
+                1,
+                NodePublished(
+                    local,
+                    NodeId(1, local),
+                    end,
+                    pack_tokens(tokens[:end]),
+                    None,
+                    "r",
+                    (None, None),
+                ),
             )
         )
-    path, matched = resolver._match(None, pack_tokens(tokens + [5]), 1000)
-    candidates = resolver._candidates(path, matched)
-    assert candidates[0] == Candidate(NodeId(1, 1), 1000)
+    payload = maintainer.binding_for(
+        "a", pack_tokens(tokens + [5]), 1000, (None, None)
+    )
+    assert payload["c"][0] == [1, 1, 1000]
 
 
 def _image(identifier: str, offset: int, length: int):
@@ -1491,7 +1546,7 @@ def _add_with_images(h: Harness, prefix: list[int], images: list[str], suffix):
     params.update_from_generation_config({}, EOS_TOKEN_ID)
     request = _TextScheduled(f"m{h._next}", tokens, params, None, mm_features=features)
     h._next += 1
-    request.session_binding = h.resolver.resolve(request)
+    h.bind(request)
     h.sched.add_request(request)
     return request
 
@@ -1500,7 +1555,7 @@ def _add_with_images(h: Harness, prefix: list[int], images: list[str], suffix):
 def test_multimodal_prompts_match_only_as_far_as_their_media(hybrid: bool):
     """Prompts with the same placeholder tokens but different images share
     nothing past the first image they differ in; the same image is reused."""
-    import vllm.v1.session.resolver as resolver
+    from vllm.v1.session.tokens import cut_to_item_start
 
     prefix = list(range(100, 132))
     h = Harness(hybrid=hybrid)
@@ -1515,13 +1570,14 @@ def test_multimodal_prompts_match_only_as_far_as_their_media(hybrid: bool):
             pooling_params=None,
             mm_features=[_image(images[0], 32, 40)],
         )
-        binding = h.resolver.resolve(request)
+        h.bind(request)
+        binding = request.session_binding
         best = max((c.length for c in binding.candidates), default=0)
         reach = expected if hybrid else expected - expected % BLOCK
         if images == ["dog"] and hybrid:
             # A hybrid state resumes only at its commit points.
             reach = 0
-        assert best <= expected and resolver.cut_to_item_start(request, best) == best
+        assert best <= expected and cut_to_item_start(request, best) == best
         assert best >= reach
 
 
@@ -1544,6 +1600,7 @@ def test_hybrid_learns_the_prompt_tail_later_turns_drop():
     h.run(third)
 
 
+@NOT_REBOUND
 def test_hybrid_cohort_resumes_a_checkpoint_before_its_copy_runs():
     """Requests that arrive together share a system prompt. The first step's
     requests save a checkpoint where they diverge; the next step's requests
@@ -1559,6 +1616,7 @@ def test_hybrid_cohort_resumes_a_checkpoint_before_its_copy_runs():
     assert [h.cached[r.request_id] for r in requests] == [0, 0] + [1200] * 4
 
 
+@NOT_REBOUND
 def test_hybrid_parallel_copies_of_a_prompt_resume_one_token_short():
     """Copies of one prompt sent together (parallel samples) always recompute
     their last token. The first saves block-aligned states, so the second
@@ -1664,7 +1722,7 @@ def test_hybrid_hinted_system_prompt_end_resumes_from_the_second_request():
         )
         request = Request(f"h{h._next}", tokens, params, None, kv_hints=hints)
         h._next += 1
-        request.session_binding = h.resolver.resolve(request)
+        h.bind(request)
         h.sched.add_request(request)
         return request
 
@@ -1717,27 +1775,10 @@ def _two_turn_sessions(
     h.run(*second, max_steps=2000)
 
 
-def test_ghost_paths_do_not_count_as_shared_prefix():
-    """A ghost keeps an evicted session's path only to recognize it: a
-    request returning to it shares nothing with existing states, so the store
-    sees no shared prefix to stop at or save."""
-    tight = Harness(num_blocks=320, hybrid=True)
-    _two_turn_sessions(tight, 48, 512, ids=False)
-    resolver = tight.resolver
-    assert resolver.ghosts
-    ghost = next(iter(resolver.ghosts))
-    path = resolver._node_path(resolver.nodes[ghost])
-    tokens = list(array("i", path)) + [5, 6, 7]
-    request = tight.add(tokens, max_tokens=1)
-    binding = request.session_binding
-    assert binding.lost_state
-    assert binding.match_length == 0 and not binding.candidates
-
-
 def test_multimodal_position_keys_collide_independently():
     """Two items whose content hashes are adjacent, or that share a few
     position keys by chance, still differ at almost every position."""
-    from vllm.v1.session.resolver import _position_key
+    from vllm.v1.session.tokens import _position_key
 
     keys = [[_position_key(item, offset) for offset in range(256)] for item in (7, 8)]
     assert sum(a == b for a, b in zip(*keys)) <= 1
@@ -1754,7 +1795,7 @@ def test_release_keeps_hybrid_checkpoints_other_sessions_resume():
     h.run(a)
     b = h.add(shared + [4, 5, 6] * 20, max_tokens=2, session_id="b")
     h.run(b)
-    h.store.release(h.resolver.release(["b"]))
+    h.store.release(h.index.release(["b"], (None, None)))
     c = h.add(shared + [7, 8, 9] * 20, max_tokens=2, session_id="c")
     h.run(c)
     assert h.store.num_attached_tokens >= 256
@@ -1892,35 +1933,37 @@ def test_continued_state_stays_cached_by_default():
     h.run(retry)
 
 
+@pytest.mark.parametrize(
+    "concurrent", [False, pytest.param(True, marks=NOT_REBOUND)]
+)
 @pytest.mark.parametrize("no_final", ["0", "1"])
-def test_identical_states_are_saved_once(monkeypatch, no_final):
+def test_identical_states_are_saved_once(monkeypatch, no_final, concurrent):
     """The same prompt, again or at the same time: one state per position."""
     monkeypatch.setenv("VLLM_SESSION_NO_FINAL", no_final)
-    for concurrent in (False, True):
-        h = Harness(hybrid=True)
-        prompt = list(range(1000, 1700))
-        if concurrent:
-            a, b = h.add(prompt, max_tokens=2), h.add(prompt, max_tokens=2)
-            h.step()
-            h.run(a, b)
-        else:
-            for _ in range(2):
-                r = h.add(prompt, max_tokens=2)
-                h.step()
-                h.run(r)
-        seen = {}
-        for node in h.store.nodes.values():
-            assert node.commit_points, "an unsealed node was left behind"
-            key = (node.end, h.resolver._node_path(h.resolver.nodes[node.node_id]))
-            assert key not in seen, (concurrent, node.end)
-            seen[key] = node.node_id
-        if concurrent:
-            assert h.store._debug_counts.get("dedup_states", 0) >= 1
-        # And the next identical prompt still reuses all it can.
-        r = h.add(prompt, max_tokens=2)
+    h = Harness(hybrid=True)
+    prompt = list(range(1000, 1700))
+    if concurrent:
+        a, b = h.add(prompt, max_tokens=2), h.add(prompt, max_tokens=2)
         h.step()
-        assert h.cached[r.request_id] >= 688
-        h.run(r)
+        h.run(a, b)
+    else:
+        for _ in range(2):
+            r = h.add(prompt, max_tokens=2)
+            h.step()
+            h.run(r)
+    seen = {}
+    for node in h.store.nodes.values():
+        assert node.commit_points, "an unsealed node was left behind"
+        key = (node.end, h.index.entries[node.node_id].tokens())
+        assert key not in seen, (concurrent, node.end)
+        seen[key] = node.node_id
+    if concurrent:
+        assert h.store._debug_counts.get("dedup_states", 0) >= 1
+    # And the next identical prompt still reuses all it can.
+    r = h.add(prompt, max_tokens=2)
+    h.step()
+    assert h.cached[r.request_id] >= 688
+    h.run(r)
 
 
 def test_superseded_state_is_kept_demoted_and_reusable():

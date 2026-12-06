@@ -13,7 +13,6 @@ from vllm.v1.session.maintainer import (
     PROTOCOL_VERSION,
     SnapshotMaintainer,
     pack,
-    resolver_base,
 )
 from vllm.v1.session.protocol import NodeId, NodePublished, StoreReset
 
@@ -22,28 +21,6 @@ from .test_session_kv_cache import Harness, history
 
 def _hello(stream, instance, alignment=1, lookahead=0, base_seq=0):
     return ("hello", stream, instance, alignment, lookahead, base_seq, PROTOCOL_VERSION)
-
-
-DELTAS: list[int] = []
-
-
-def _attach(h: Harness, maintainer: SnapshotMaintainer, instance: str) -> None:
-    stream = random.getrandbits(63)
-    maintainer.on_message(
-        _hello(stream, instance, h.store.resume_alignment, h.store.draft_lookahead)
-    )
-
-    base = resolver_base(h.resolver)
-
-    def forward(event):
-        # Through pickle, as on the wire; new states as deltas, as the
-        # engine's publisher sends them.
-        if isinstance(event, NodePublished) and (b := base(event)) is not None:
-            event = dataclasses.replace(event, tokens=event.tokens[b[1] * 4 :], base=b)
-            DELTAS.append(b[1])
-        maintainer.on_message(pickle.loads(pickle.dumps(("event", stream, event))))
-
-    h.store.connect(forward, h.resolver.resolve)
 
 
 def _predicted(maintainer, instance, tokens):
@@ -56,10 +33,11 @@ def test_lookup_matches_what_each_store_reuses(hybrid, num_blocks):
     rng = random.Random(num_blocks)
     maintainer = SnapshotMaintainer()
     engines = {
-        name: Harness(hybrid=hybrid, num_blocks=num_blocks) for name in ("a", "b", "c")
+        name: Harness(
+            hybrid=hybrid, num_blocks=num_blocks, maintainer=maintainer, name=name
+        )
+        for name in ("a", "b", "c")
     }
-    for name, h in engines.items():
-        _attach(h, maintainer, name)
     system = list(range(1000, 1100))
     histories: dict[str, list[int]] = {}
     checked = 0
@@ -154,9 +132,10 @@ def test_timeout_drops_the_store():
 
 def _two_engines(hybrid=True):
     maintainer = SnapshotMaintainer()
-    engines = {name: Harness(hybrid=hybrid) for name in ("a", "b")}
-    for name, h in engines.items():
-        _attach(h, maintainer, name)
+    engines = {
+        name: Harness(hybrid=hybrid, maintainer=maintainer, name=name)
+        for name in ("a", "b")
+    }
     return maintainer, engines
 
 
@@ -236,8 +215,7 @@ def test_bad_messages_and_queries_never_take_the_maintainer_down():
     from vllm.v1.session.maintainer import _apply_safely, answer
 
     maintainer = SnapshotMaintainer()
-    h = Harness(hybrid=True)
-    _attach(h, maintainer, "a")
+    h = Harness(hybrid=True, maintainer=maintainer, name="a")
     request, _ = _turn(h, list(range(100, 700)))
     tokens = list(request.all_token_ids) + [1] * 20
     assert _predicted(maintainer, "a", tokens) > 0
@@ -298,10 +276,8 @@ def test_lost_router_does_not_leave_load_forever(monkeypatch):
 def test_new_states_travel_as_deltas():
     """A growing session's states are sent as deltas from its previous state;
     the maintainer rebuilds the full path, and answers stay exact."""
-    DELTAS.clear()
     maintainer = SnapshotMaintainer()
-    h = Harness(hybrid=True)
-    _attach(h, maintainer, "a")
+    h = Harness(hybrid=True, maintainer=maintainer, name="a")
     tokens = list(range(100, 700))
     for turn in range(5):
         request, cached = _turn(h, tokens)
@@ -311,7 +287,7 @@ def test_new_states_travel_as_deltas():
         h.step()
         assert predicted == h.cached[request.request_id] > 0
         h.run(request)
-    assert len(DELTAS) >= 3 and max(DELTAS) >= 1000
+    assert len(h.deltas) >= 3 and max(h.deltas) >= 1000
 
 
 def test_a_delta_against_an_unknown_state_drops_the_stream():
