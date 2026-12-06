@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The serving frontend's side of an external snapshot maintainer.
+"""The serving frontend's side of the snapshot maintainer.
 
-VLLM_SNAPSHOT_MAINTAINER=auto: `vllm serve` starts a maintainer process next
-to itself (IPC sockets, stopped with the server), the engine runs without a
-resolver (VLLM_SESSION_EXTERNAL=1), and the frontend asks the maintainer for
-each request's candidates before handing it to the engine -- the role a
-router plays when several instances share one maintainer.
+The engine never matches requests to snapshots; the maintainer does. With
+VLLM_SNAPSHOT_MAINTAINER unset (or `auto`), `vllm serve --session-cache`
+starts a maintainer process next to itself (IPC sockets, stopped with the
+server) and the frontend asks it for each request's candidates before
+handing the request to the engine -- the role a router plays when several
+instances share one maintainer (VLLM_SNAPSHOT_MAINTAINER=<address>).
 
 A request the maintainer does not answer in time (or a multimodal / prompt
 embedding request, whose content keys only the engine computes) goes without
@@ -37,13 +38,19 @@ QUERY_TIMEOUT_S = float(os.environ.get("VLLM_SNAPSHOT_QUERY_TIMEOUT_S", "0.5"))
 _process: subprocess.Popen | None = None
 
 
+def maintainer_mode() -> str:
+    """`auto` (a maintainer of this server's own, the default) or the
+    address of a shared one."""
+    return os.environ.get("VLLM_SNAPSHOT_MAINTAINER") or "auto"
+
+
 def start_local_maintainer() -> bool:
-    """With VLLM_SNAPSHOT_MAINTAINER=auto: start a maintainer for this server
-    and point the engine at it (environment the engine processes inherit).
-    Returns whether the frontend should attach candidates."""
+    """Unless VLLM_SNAPSHOT_MAINTAINER names a shared maintainer: start one
+    for this server and point the engine at it (environment the engine
+    processes inherit). Returns whether the frontend should attach
+    candidates."""
     global _process
-    mode = os.environ.get("VLLM_SNAPSHOT_MAINTAINER")
-    if mode != "auto":
+    if maintainer_mode() != "auto":
         return os.environ.get("VLLM_SNAPSHOT_FRONTEND_QUERIES") == "1"
     base = os.path.join(tempfile.gettempdir(), f"vllm-snap-{secrets.token_hex(6)}")
     events, queries = f"ipc://{base}-ev", f"ipc://{base}-q"
@@ -63,7 +70,6 @@ def start_local_maintainer() -> bool:
     os.environ.update(
         VLLM_SNAPSHOT_MAINTAINER=events,
         VLLM_SNAPSHOT_MAINTAINER_QUERIES=queries,
-        VLLM_SESSION_EXTERNAL="1",
         VLLM_SNAPSHOT_INSTANCE=os.environ.get("VLLM_SNAPSHOT_INSTANCE") or "local",
         VLLM_SNAPSHOT_FRONTEND_QUERIES="1",
     )

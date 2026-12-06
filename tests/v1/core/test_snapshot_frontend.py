@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""VLLM_SNAPSHOT_MAINTAINER=auto: a maintainer process started next to the
-server, a real publisher (ZMQ, heartbeat thread) on an engine without a
-resolver, and the frontend's query client attaching candidates."""
+"""The default (VLLM_SNAPSHOT_MAINTAINER unset or `auto`): a maintainer
+process started next to the server, a real publisher (ZMQ, heartbeat thread)
+on the engine, and the frontend's query client attaching candidates."""
 
 import asyncio
 import os
@@ -14,14 +14,9 @@ import pytest
 from vllm.sampling_params import SamplingParams
 from vllm.v1.session import frontend
 from vllm.v1.session.index import BINDING_ARG
-from vllm.v1.session.maintainer import EventPublisher
+from vllm.v1.session.maintainer import EventPublisher, SnapshotMaintainer
 
 from .test_snapshot_external import Engine
-
-
-class _NoMaintainer:
-    def on_message(self, message):
-        pass
 
 
 def _request(tokens, cache_salt=None, extra=None):
@@ -35,13 +30,16 @@ def _request(tokens, cache_salt=None, extra=None):
     )
 
 
-@pytest.fixture
-def auto(monkeypatch):
+@pytest.fixture(params=["unset", "auto"])
+def auto(monkeypatch, request):
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__)))))
     monkeypatch.setenv("PYTHONPATH", root)
-    monkeypatch.setenv("VLLM_SNAPSHOT_MAINTAINER", "auto")
-    for key in ("VLLM_SNAPSHOT_MAINTAINER_QUERIES", "VLLM_SESSION_EXTERNAL",
+    if request.param == "auto":
+        monkeypatch.setenv("VLLM_SNAPSHOT_MAINTAINER", "auto")
+    else:
+        monkeypatch.delenv("VLLM_SNAPSHOT_MAINTAINER", raising=False)
+    for key in ("VLLM_SNAPSHOT_MAINTAINER_QUERIES",
                 "VLLM_SNAPSHOT_INSTANCE", "VLLM_SNAPSHOT_FRONTEND_QUERIES"):
         monkeypatch.delenv(key, raising=False)
     assert frontend.start_local_maintainer()
@@ -50,8 +48,10 @@ def auto(monkeypatch):
 
 
 def test_auto_maintainer_serves_the_frontend(auto):
-    assert os.environ["VLLM_SESSION_EXTERNAL"] == "1"
-    engine = Engine(_NoMaintainer(), "local", hybrid=True)
+    assert os.environ["VLLM_SNAPSHOT_MAINTAINER"].startswith("ipc://")
+    engine = Engine(SnapshotMaintainer(), "local", hybrid=True)
+    # Its events go to the server's maintainer process instead.
+    engine.h.mirrored = False
     store = engine.h.store
     publisher = EventPublisher(
         os.environ["VLLM_SNAPSHOT_MAINTAINER"],

@@ -188,20 +188,24 @@ class AsyncLLM(EngineClient):
             admission_stats=self.admission_stats,
         )
 
-        # Snapshot maintainer (session cache without a resolver in the
-        # engine): started here with VLLM_SNAPSHOT_MAINTAINER=auto, before the
-        # engine processes, which inherit its addresses.
+        # Snapshot maintainer: the engine matches nothing, so a session cache
+        # needs one. Unless VLLM_SNAPSHOT_MAINTAINER names a shared one (several
+        # instances), it is started here, before the engine processes, which
+        # inherit its addresses.
         self._snapshot_queries = None
         if vllm_config.cache_config.session_cache:
             from vllm.v1.session.frontend import (
                 SnapshotQueryClient,
+                maintainer_mode,
                 start_local_maintainer,
             )
 
-            if client_addresses and os.environ.get("VLLM_SNAPSHOT_MAINTAINER") == "auto":
+            if client_addresses and maintainer_mode() == "auto":
                 logger.warning(
-                    "VLLM_SNAPSHOT_MAINTAINER=auto needs a single API server; "
-                    "run a maintainer and set its address instead"
+                    "The session cache's local snapshot maintainer needs a single "
+                    "API server; run a maintainer and set "
+                    "VLLM_SNAPSHOT_MAINTAINER to its address instead. Requests "
+                    "will not reuse session states."
                 )
             elif start_local_maintainer():
                 self._snapshot_queries = SnapshotQueryClient()
