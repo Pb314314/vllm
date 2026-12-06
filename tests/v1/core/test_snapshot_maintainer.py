@@ -79,6 +79,10 @@ def test_lookup_matches_what_each_store_reuses(hybrid, num_blocks):
         histories[key] = list(request.prompt_token_ids)
     assert checked > 5
     stats = maintainer.stats()
+    # Every state is a replica of exactly one logical snapshot.
+    tree = maintainer.tree
+    assert set(tree.logical_of) == set(tree.nodes)
+    assert sum(map(len, tree.replicas.values())) == len(tree.nodes)
     assert stats["gaps"] == 0
     assert all(s["synced"] for s in stats["streams"].values())
 
@@ -331,3 +335,30 @@ def test_engine_load_counts_only_uncached_prefill():
     assert load["waiting"] == 1
     assert load["pending_prefill"] < 100
     h.run(second)
+
+
+def test_logical_snapshot_outlives_one_replica():
+    """The same content on two instances is one logical snapshot with two
+    physical replicas; it lives while either does."""
+    maintainer, engines = _two_engines()
+    tokens = list(range(1000, 1700))
+    for name in ("a", "b"):
+        _turn(engines[name], tokens)
+    tree = maintainer.tree
+    stats = tree.logical_stats()
+    assert stats["logical_on_several_instances"] >= 1
+    assert stats["logical_twice_on_one_instance"] == 0
+    shared = next(
+        n for n in tree.logical_of if len(tree.replicas_of(n)) == 2
+    )
+    logical = tree.logical_of[shared]
+    replicas = tree.replicas_of(shared)
+    # Instance a loses its copy: the snapshot is still on b.
+    for node_id in replicas["a"]:
+        engines["a"].store._remove(engines["a"].store.nodes[node_id], evicted=True)
+    assert logical in tree.replicas and list(tree.replicas_of(replicas["b"][0])) == ["b"]
+    # And b's too: gone.
+    for node_id in replicas["b"]:
+        engines["b"].store._remove(engines["b"].store.nodes[node_id], evicted=True)
+    assert logical not in tree.replicas
+    assert tree.logical_stats()["physical"] == len(tree.logical_of)

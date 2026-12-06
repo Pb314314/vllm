@@ -351,6 +351,66 @@ class GlobalTree(SessionResolver):
         super().__init__()
         self.owner: dict[NodeId, "_Stream"] = {}
         self.on_remove = on_remove
+        # Logical snapshots: content (namespace, path, end) independent of
+        # where it is held. Each state the stores report is a physical
+        # replica of exactly one; a logical snapshot lives while it has one.
+        self.logical_of: dict[NodeId, int] = {}
+        self.replicas: dict[int, dict[NodeId, None]] = {}
+        self._next_logical = 1
+
+    def _assign(self, node_id: NodeId) -> None:
+        """(Re)file a state under its logical snapshot: the one of any other
+        state ending at the same position of the same path (same terminal
+        vertex, same end), else a new one."""
+        node = self.nodes[node_id]
+        logical = next(
+            (
+                self.logical_of[peer]
+                for peer in node.terminal.ends
+                if peer != node_id
+                and peer in self.logical_of
+                and self.nodes[peer].end == node.end
+            ),
+            None,
+        )
+        old = self.logical_of.get(node_id)
+        if old is not None and old == logical:
+            return
+        self._unassign(node_id)
+        if logical is None:
+            logical = self._next_logical
+            self._next_logical += 1
+        self.logical_of[node_id] = logical
+        self.replicas.setdefault(logical, {})[node_id] = None
+
+    def _unassign(self, node_id: NodeId) -> None:
+        logical = self.logical_of.pop(node_id, None)
+        if logical is None:
+            return
+        replicas = self.replicas[logical]
+        replicas.pop(node_id, None)
+        if not replicas:
+            del self.replicas[logical]
+
+    def replicas_of(self, node_id: NodeId) -> dict[str, list[NodeId]]:
+        """Instance -> its states holding the same content as `node_id`."""
+        out: dict[str, list[NodeId]] = {}
+        for replica in self.replicas.get(self.logical_of.get(node_id, -1), ()):
+            out.setdefault(self.owner[replica].instance, []).append(replica)
+        return out
+
+    def logical_stats(self) -> dict[str, int]:
+        across = within = 0
+        for replicas in self.replicas.values():
+            owners = [self.owner[r] for r in replicas]
+            across += len(set(map(id, owners))) > 1
+            within += len(owners) > len(set(map(id, owners)))
+        return {
+            "logical": len(self.replicas),
+            "physical": len(self.logical_of),
+            "logical_on_several_instances": across,
+            "logical_twice_on_one_instance": within,
+        }
 
     def insert(self, stream: "_Stream", event: NodePublished) -> None:
         if event.base is not None:
@@ -370,6 +430,7 @@ class GlobalTree(SessionResolver):
         if event.commit_points is None:
             self.resume_anywhere = True
         self._add_path(event.node_id, event.tokens)
+        self._assign(event.node_id)
 
     def path_of(self, node_id: NodeId) -> bytes:
         return self._node_path(self.nodes[node_id])
@@ -380,6 +441,7 @@ class GlobalTree(SessionResolver):
             stream.nodes.discard(node_id)
         if self.on_remove is not None:
             self.on_remove(node_id)
+        self._unassign(node_id)
         self._truncate(node_id, 0, None)
 
     def apply_event(self, stream: "_Stream", event: StoreEvent) -> None:
@@ -388,11 +450,14 @@ class GlobalTree(SessionResolver):
         elif isinstance(event, NodeExtended):
             if event.node_id in self.nodes:
                 self._extend(event)
+                self._assign(event.node_id)
         elif isinstance(event, NodeTruncated):
             if event.end == 0:
                 self.remove(event.node_id)
             else:
                 self._truncate(event.node_id, event.end, event.commit_points)
+                if event.node_id in self.nodes:
+                    self._assign(event.node_id)
         elif isinstance(event, StoreReset):
             self.drop(stream)
 
@@ -913,6 +978,7 @@ class SnapshotMaintainer:
                 for k, s in self.streams.items()
             },
             "tree_nodes": len(self.tree.nodes),
+            **self.tree.logical_stats(),
             "sessions": len(self.sessions),
             "dumps": self.num_dumps,
             "resync_requests": self.num_resync_requests,
