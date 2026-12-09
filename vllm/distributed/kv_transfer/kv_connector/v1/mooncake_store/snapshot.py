@@ -1,0 +1,444 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Snapshot mode of MooncakeStoreConnector (`VLLM_MOONCAKE_STORE_SNAPSHOT=1`).
+
+A snapshot node at position `m` is the Mamba state at `m` plus the KV of the
+first `m` tokens. The Mooncake master keeps the nodes as a tree; each node
+lists only the KV keys added since its parent (its delta) and its state keys.
+
+- Save: one snapshot per request, at the deepest prompt checkpoint whose state
+  the core keeps. Workers write the delta KV blocks and the state; once every
+  rank reports success the scheduler commits the node through worker rank 0.
+- Lookup: one `snapshot_lookup` over the request's candidate ids, deepest
+  first (`snapshot_matcher`); the first loadable id is the hit.
+
+This module holds what the scheduler and worker rank 0 share: wire payloads,
+key expansion, the commit/retry/cleanup procedure, and the counters.
+"""
+
+import json
+import os
+import threading
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
+    snapshot_matcher as matcher,
+)
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
+SNAPSHOT_ENV = "VLLM_MOONCAKE_STORE_SNAPSHOT"
+SNAPSHOT_LOG_ENV = "VLLM_MC_SNAP_LOG"
+SNAPSHOT_NAMESPACE_ENV = "VLLM_MC_SNAP_NAMESPACE"
+SNAPSHOT_STATS_INTERVAL_ENV = "VLLM_MC_SNAP_STATS_INTERVAL_S"
+SNAPSHOT_PROBE_ENV = "VLLM_MC_SNAP_ARRIVAL_PROBE"
+
+SNAPSHOT_API = (
+    "snapshot_commit",
+    "snapshot_lookup",
+    "snapshot_remove",
+    "snapshot_get",
+    "snapshot_stats",
+)
+
+# Mooncake ErrorCode values returned by `snapshot_commit`.
+_COMMIT_REASONS = {
+    -1800: "parent_missing",
+    -704: "key_missing",
+    -600: "invalid_params",
+}
+
+
+def snapshot_enabled() -> bool:
+    return os.environ.get(SNAPSHOT_ENV, "0").strip().lower() in ("1", "true")
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def snapshot_granularity(
+    cache_hit_alignment_tokens: int | None,
+    scheduler_block_size: int,
+    hash_block_size: int,
+) -> int:
+    """Checkpoint spacing: the core's hit alignment (prefix match unit) when it
+    is finer than the scheduler block, else the scheduler block."""
+    gran = scheduler_block_size
+    if (
+        cache_hit_alignment_tokens is not None
+        and cache_hit_alignment_tokens < scheduler_block_size
+    ):
+        gran = cache_hit_alignment_tokens
+    if gran % hash_block_size:
+        gran = hash_block_size
+    return gran
+
+
+def commit_reason(rc: int) -> str:
+    return _COMMIT_REASONS.get(rc, f"rc{rc}")
+
+
+# ----------------------------------------------------------------------------
+# Wire payloads (scheduler <-> worker rank 0 over the LookupKey channel)
+# ----------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class SnapshotLookupInfo:
+    """Rank 0's answer to a snapshot lookup."""
+
+    hit: int = 0
+    # Sparse {position: status} of the candidate nodes that exist.
+    statuses: dict[int, int] = field(default_factory=dict)
+    ids_checked: int = 0
+    latency_us: int = 0
+    error: bool = False
+
+    def parent_below(self, m: int) -> int:
+        return max((p for p, s in self.statuses.items() if p < m and s >= 1), default=0)
+
+    def encode(self) -> bytes:
+        return json.dumps(
+            {
+                "hit": self.hit,
+                "st": sorted(self.statuses.items()),
+                "n": self.ids_checked,
+                "us": self.latency_us,
+                "err": self.error,
+            }
+        ).encode()
+
+    @classmethod
+    def decode(cls, payload: bytes) -> "SnapshotLookupInfo":
+        d = json.loads(bytes(payload))
+        return cls(
+            hit=int(d["hit"]),
+            statuses={int(p): int(s) for p, s in d["st"]},
+            ids_checked=int(d["n"]),
+            latency_us=int(d["us"]),
+            error=bool(d["err"]),
+        )
+
+
+@dataclass(slots=True)
+class SnapshotCommitPlan:
+    """What rank 0 needs to commit (or clean up) one request's snapshot.
+
+    `kv` lists every non-Mamba block put of the full prefix `[0, m)` as
+    `(store_group_id, key_num_tokens)`, the same entries the workers put as
+    boundary puts. The delta for a parent at `p` is the entries ending past
+    `p`. `state` lists the Mamba state puts at `m`.
+    """
+
+    req_id: str
+    m: int
+    parent_m: int
+    status_at_m: int
+    kv: list[tuple[int, int]]
+    state: list[tuple[int, int]]
+    written: list[str] = field(default_factory=list)
+    commit: bool = True
+
+    def encode(self) -> bytes:
+        return json.dumps(
+            {
+                "req": self.req_id,
+                "m": self.m,
+                "p": self.parent_m,
+                "sm": self.status_at_m,
+                "kv": self.kv,
+                "state": self.state,
+                "w": self.written,
+                "c": self.commit,
+            }
+        ).encode()
+
+    @classmethod
+    def decode(cls, payload: bytes) -> "SnapshotCommitPlan":
+        d = json.loads(bytes(payload))
+        return cls(
+            req_id=d["req"],
+            m=int(d["m"]),
+            parent_m=int(d["p"]),
+            status_at_m=int(d["sm"]),
+            kv=[(int(g), int(n)) for g, n in d["kv"]],
+            state=[(int(g), int(n)) for g, n in d["state"]],
+            written=list(d["w"]),
+            commit=bool(d["c"]),
+        )
+
+
+@dataclass(slots=True)
+class SnapshotCommitResult:
+    # ok | ok_retry | exists | rejected | put_failed | error
+    result: str
+    reason: str = ""
+    parent_m: int = 0
+    num_keys: int = 0
+    num_state_keys: int = 0
+    removed: int = 0
+
+    @property
+    def committed(self) -> bool:
+        return self.result in ("ok", "ok_retry", "exists")
+
+    def encode(self) -> bytes:
+        return json.dumps(
+            [
+                self.result,
+                self.reason,
+                self.parent_m,
+                self.num_keys,
+                self.num_state_keys,
+                self.removed,
+            ]
+        ).encode()
+
+    @classmethod
+    def decode(cls, payload: bytes) -> "SnapshotCommitResult":
+        r, reason, parent_m, nk, ns, removed = json.loads(bytes(payload))
+        return cls(r, reason, int(parent_m), int(nk), int(ns), int(removed))
+
+
+# ----------------------------------------------------------------------------
+# Rank 0: commit with one re-lookup retry, then cleanup
+# ----------------------------------------------------------------------------
+
+KeyExpander = Callable[[int, int, Sequence[bytes]], list[str]]
+
+
+def _expand(
+    entries: Sequence[tuple[int, int]],
+    block_hashes: Sequence[bytes],
+    expand: KeyExpander,
+) -> list[str]:
+    keys: list[str] = []
+    for group_id, num_tokens in entries:
+        keys.extend(expand(group_id, num_tokens, block_hashes))
+    return list(dict.fromkeys(keys))
+
+
+def run_snapshot_commit(
+    store: Any,
+    plan: SnapshotCommitPlan,
+    block_hashes: Sequence[bytes],
+    hash_block_size: int,
+    granularity: int,
+    namespace: str,
+    expand: KeyExpander,
+) -> SnapshotCommitResult:
+    """Commit `plan` on the Mooncake master.
+
+    On a reject, look the candidates up once more, re-pick the parent (and
+    notice a node that appeared at `m`), and retry once. If that fails too, or
+    the plan is a cleanup, best-effort remove the keys this request wrote.
+    """
+
+    def node_id(pos: int) -> str:
+        return matcher.snapshot_id(namespace, block_hashes[pos // hash_block_size - 1])
+
+    sid = node_id(plan.m)
+    state_keys = _expand(plan.state, block_hashes, expand)
+
+    def attempt(parent_m: int, status_at_m: int) -> tuple[int, list[str], str]:
+        if status_at_m >= matcher.SNAP_LOADABLE:
+            return 0, [], ""
+        if status_at_m == matcher.SNAP_KV_ONLY:
+            # The node exists without state: only the state is attached.
+            keys: list[str] = []
+            parent = ""
+        else:
+            keys = _expand(
+                [(g, n) for g, n in plan.kv if n > parent_m], block_hashes, expand
+            )
+            parent = node_id(parent_m) if parent_m > 0 else ""
+        rc = int(store.snapshot_commit(sid, parent, keys, state_keys, ""))
+        return rc, keys, parent
+
+    result = SnapshotCommitResult("put_failed", "put_failed", plan.parent_m)
+    if plan.commit:
+        rc, keys, _ = attempt(plan.parent_m, plan.status_at_m)
+        if rc == 0:
+            return SnapshotCommitResult(
+                "exists" if plan.status_at_m >= matcher.SNAP_LOADABLE else "ok",
+                "",
+                plan.parent_m,
+                len(keys),
+                len(state_keys),
+            )
+        first_reason = commit_reason(rc)
+        cands = matcher.candidates(
+            block_hashes, hash_block_size, granularity, namespace, max_position=plan.m
+        )
+        try:
+            statuses = matcher.lookup_statuses(store, cands)
+        except Exception as e:
+            logger.warning("Mooncake snapshot re-lookup failed: %s", e)
+            statuses = []
+        if statuses and min(statuses) >= 0:
+            by_pos = matcher.statuses_by_position(cands, statuses)
+            status_at_m = by_pos.get(plan.m, 0)
+            parent_m = max(
+                (p for p, s in by_pos.items() if p < plan.m and s >= 1), default=0
+            )
+            rc2, keys2, _ = attempt(parent_m, status_at_m)
+            if rc2 == 0:
+                return SnapshotCommitResult(
+                    "ok_retry", first_reason, parent_m, len(keys2), len(state_keys)
+                )
+            result = SnapshotCommitResult(
+                "rejected", f"{first_reason}+{commit_reason(rc2)}", parent_m
+            )
+        else:
+            result = SnapshotCommitResult(
+                "rejected", f"{first_reason}+lookup_error", plan.parent_m
+            )
+
+    # Best-effort cleanup of the objects this request wrote itself. They are
+    # unreferenced unless another node committed over them in the meantime;
+    # the master keeps referenced objects (refcounted records).
+    removed = 0
+    if plan.written:
+        try:
+            if hasattr(store, "batch_remove"):
+                codes = store.batch_remove(plan.written, False)
+                removed = sum(1 for c in codes if c == 0)
+            else:
+                for key in plan.written:
+                    removed += int(store.remove(key) == 0)
+        except Exception as e:
+            logger.warning("Mooncake snapshot cleanup failed: %s", e)
+    result.removed = removed
+    return result
+
+
+# ----------------------------------------------------------------------------
+# Scheduler-side per-request record and counters
+# ----------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class SnapshotRequestRecord:
+    req_id: str
+    prompt_len: int
+    log: bool = False
+    sidecar_hit: int | None = None
+    sidecar_future: Any = None
+    local_hit: int | None = None
+    used_hit: int | None = None
+    lookup: SnapshotLookupInfo | None = None
+    tokens_loaded: int = 0
+    load: str = "-"  # - | issued | ok | fail
+    save_m: int = 0
+    parent_m: int = 0
+    save_note: str = "-"
+    keys_written: int = 0
+    keys_skipped: int = 0
+    state_written: int = 0
+    commit: str = "-"
+    commit_pending: bool = False
+    finished: bool = False
+    logged: bool = False
+
+
+def _percentile(values: list[float], q: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, int(round(q * (len(ordered) - 1))))
+    return ordered[idx]
+
+
+class SnapshotStats:
+    """Cumulative snapshot counters, logged every interval."""
+
+    _MAX_SAMPLES = 20000
+
+    def __init__(self) -> None:
+        self.counters: dict[str, int] = {}
+        self.commit_rejects: dict[str, int] = {}
+        self.no_save: dict[str, int] = {}
+        self.lookup_us: list[float] = []
+        self.ids_per_lookup: list[int] = []
+        self._lock = threading.Lock()
+        self.interval_s = float(_env_int(SNAPSHOT_STATS_INTERVAL_ENV, 60))
+        self._last_log = time.monotonic()
+
+    def add(self, name: str, value: int = 1) -> None:
+        with self._lock:
+            self.counters[name] = self.counters.get(name, 0) + value
+
+    def add_reason(self, table: dict[str, int], reason: str) -> None:
+        with self._lock:
+            table[reason] = table.get(reason, 0) + 1
+
+    def record_lookup(self, info: SnapshotLookupInfo) -> None:
+        with self._lock:
+            self.counters["lookups"] = self.counters.get("lookups", 0) + 1
+            if info.error:
+                self.counters["lookup_errors"] = (
+                    self.counters.get("lookup_errors", 0) + 1
+                )
+                return
+            if len(self.lookup_us) >= self._MAX_SAMPLES:
+                self.lookup_us = self.lookup_us[self._MAX_SAMPLES // 2 :]
+                self.ids_per_lookup = self.ids_per_lookup[self._MAX_SAMPLES // 2 :]
+            self.lookup_us.append(info.latency_us)
+            self.ids_per_lookup.append(info.ids_checked)
+
+    def format(self) -> str:
+        with self._lock:
+            c = dict(self.counters)
+            lat = list(self.lookup_us)
+            ids = list(self.ids_per_lookup)
+            rejects = dict(self.commit_rejects)
+            no_save = dict(self.no_save)
+        g = c.get
+        return (
+            f"commits_ok={g('commits_ok', 0)} commits_retry_ok="
+            f"{g('commits_retry_ok', 0)} commits_exists={g('commits_exists', 0)} "
+            f"commits_rejected={g('commits_rejected', 0)} reject_reasons={rejects} "
+            f"put_failed={g('put_failed', 0)} cleanup_removes="
+            f"{g('cleanup_removes', 0)} snapshots_planned="
+            f"{g('snapshots_planned', 0)} no_save={no_save} "
+            f"kv_puts={g('kv_puts', 0)} kv_bytes={g('kv_bytes', 0)} "
+            f"state_puts={g('state_puts', 0)} state_bytes={g('state_bytes', 0)} "
+            f"skipped_existing={g('skipped_existing', 0)} "
+            f"lookups={g('lookups', 0)} lookup_errors={g('lookup_errors', 0)} "
+            f"ids_per_lookup_mean={sum(ids) / len(ids) if ids else 0:.1f} "
+            f"ids_per_lookup_max={max(ids, default=0)} "
+            f"lookup_p50_ms={_percentile(lat, 0.5) / 1e3:.3f} "
+            f"lookup_p99_ms={_percentile(lat, 0.99) / 1e3:.3f} "
+            f"loads={g('loads', 0)} load_failures={g('load_failures', 0)} "
+            f"tokens_loaded={g('tokens_loaded', 0)} "
+            f"sidecar_match={g('sidecar_match', 0)} "
+            f"sidecar_mismatch={g('sidecar_mismatch', 0)}"
+        )
+
+    def maybe_log(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_log < self.interval_s:
+            return
+        self._last_log = now
+        logger.info("Mooncake snapshot stats: %s", self.format())
+
+
+def format_request_record(rec: SnapshotRequestRecord) -> str:
+    return (
+        f"req={rec.req_id} prompt_len={rec.prompt_len} "
+        f"sidecar_m*={rec.sidecar_hit if rec.sidecar_hit is not None else '-'} "
+        f"v={rec.local_hit if rec.local_hit is not None else '-'} "
+        f"used_m*={rec.used_hit if rec.used_hit is not None else '-'} "
+        f"tokens_loaded={rec.tokens_loaded} load={rec.load} "
+        f"save_m={rec.save_m} parent_m={rec.parent_m} save={rec.save_note} "
+        f"keys_written={rec.keys_written} keys_skipped={rec.keys_skipped} "
+        f"state_written={rec.state_written} commit={rec.commit}"
+    )

@@ -1,0 +1,572 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Snapshot mode of MooncakeStoreConnector (`VLLM_MOONCAKE_STORE_SNAPSHOT=1`),
+against an in-memory fake of the Mooncake snapshot-tree API."""
+
+import subprocess
+import sys
+from concurrent.futures import Future
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from tests.v1.kv_connector.unit.test_mooncake_store_scheduler import (
+    _make_bare_scheduler,
+)
+from tests.v1.kv_connector.unit.test_mooncake_store_worker import (
+    _make_partial_tail_send_thread,
+    _run_store_req,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
+    snapshot_matcher as matcher,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
+    BoundaryPut,
+    MooncakeLookupResult,
+    MooncakeStoreConnectorMetadata,
+    MooncakeStoreWorkerMetadata,
+    ReqMeta,
+    RequestTracker,
+    SnapshotPutReport,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (
+    _SnapshotState,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.snapshot import (
+    SnapshotCommitPlan,
+    SnapshotCommitResult,
+    SnapshotLookupInfo,
+    run_snapshot_commit,
+)
+from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.core.sched.output import KVConnectorBlockState
+from vllm.v1.outputs import KVConnectorOutput
+
+NS = "ns"
+PARENT_MISSING = -1800
+KEY_MISSING = -704
+
+
+class FakeSnapshotStore:
+    """In-memory Mooncake objects plus the snapshot-tree API contract."""
+
+    def __init__(self) -> None:
+        self.objects: set[str] = set()
+        # id -> (parent, keys, state_keys or None)
+        self.nodes: dict[str, tuple[str, list[str], list[str] | None]] = {}
+        self.commits: list[tuple[str, str, list[str], list[str]]] = []
+        self.lookups: list[list[str]] = []
+        self.removed: list[str] = []
+
+    # Object API
+    def batch_is_exist(self, keys):
+        return [int(k in self.objects) for k in keys]
+
+    def batch_put_from_multi_buffers(self, keys, addrs, sizes, config):
+        self.objects.update(keys)
+        return [sum(s) for s in sizes]
+
+    def batch_remove(self, keys, force=False):
+        self.removed.extend(keys)
+        out = []
+        for k in keys:
+            out.append(0 if k in self.objects else -704)
+            self.objects.discard(k)
+        return out
+
+    # Snapshot API
+    def snapshot_commit(self, id, parent, keys, state_keys, meta=""):
+        self.commits.append((id, parent, list(keys), list(state_keys)))
+        node = self.nodes.get(id)
+        if node is not None:
+            if node[2] is None:
+                if any(k not in self.objects for k in state_keys):
+                    return KEY_MISSING
+                self.nodes[id] = (node[0], node[1], list(state_keys))
+            return 0
+        if parent and parent not in self.nodes:
+            return PARENT_MISSING
+        if any(k not in self.objects for k in [*keys, *state_keys]):
+            return KEY_MISSING
+        self.nodes[id] = (parent, list(keys), list(state_keys))
+        return 0
+
+    def _loadable(self, node_id: str) -> bool:
+        parent, keys, state = self.nodes[node_id]
+        if state is None or any(k not in self.objects for k in state):
+            return False
+        while True:
+            if any(k not in self.objects for k in keys):
+                return False
+            if not parent:
+                return True
+            parent, keys, _ = self.nodes[parent]
+
+    def snapshot_lookup(self, ids):
+        self.lookups.append(list(ids))
+        out = []
+        for node_id in ids:
+            if node_id not in self.nodes:
+                out.append(0)
+            else:
+                out.append(2 if self._loadable(node_id) else 1)
+        return out
+
+    def snapshot_remove(self, ids):
+        return [0 if self.nodes.pop(i, None) else -704 for i in ids]
+
+    def snapshot_get(self, node_id):
+        return self.nodes.get(node_id)
+
+    def snapshot_stats(self):
+        return {"nodes": len(self.nodes)}
+
+    def drop_state(self, node_id: str) -> None:
+        parent, keys, _ = self.nodes[node_id]
+        self.nodes[node_id] = (parent, keys, None)
+
+
+def _hashes(n: int) -> list[bytes]:
+    return [bytes([i + 1]) * 4 for i in range(n)]
+
+
+def _key(group_id: int, num_tokens: int, hashes, hash_block_size=16) -> list[str]:
+    return [f"g{group_id}@{hashes[num_tokens // hash_block_size - 1].hex()}"]
+
+
+def _expander(hash_block_size: int = 16):
+    def expand(group_id, num_tokens, hashes):
+        return _key(group_id, num_tokens, hashes, hash_block_size)
+
+    return expand
+
+
+# ----------------------------------------------------------------------------
+# Matcher
+# ----------------------------------------------------------------------------
+
+
+def test_matcher_candidates_deepest_first_and_last_token_recomputed():
+    hs = _hashes(5)
+    cands = matcher.candidates(hs, 16, 32, NS, num_tokens=80)
+    # 80 tokens: the last token is recomputed, so 64 is the deepest.
+    assert [p for p, _ in cands] == [64, 32]
+    assert cands[0][1] == f"{NS}/{hs[3].hex()}"
+    assert matcher.candidates(hs, 16, 16, NS, num_tokens=81)[0][0] == 80
+
+
+def test_lookup_picks_deepest_loadable_and_ignores_kv_only():
+    store = FakeSnapshotStore()
+    hs = _hashes(4)
+    cands = matcher.candidates(hs, 16, 16, NS, num_tokens=65)
+    store.objects.update(["a", "s16", "s48"])
+    store.nodes[cands[3][1]] = ("", ["a"], ["s16"])  # 16: loadable
+    store.nodes[cands[2][1]] = (cands[3][1], [], ["s32-missing"])  # 32: state gone
+    store.nodes[cands[1][1]] = (cands[3][1], [], None)  # 48: KV-only
+    m, checked = matcher.find_deepest(store, cands)
+    assert (m, checked) == (16, 4)
+    assert store.lookups == [[cid for _, cid in cands]]
+
+
+def test_matcher_imports_standalone_without_vllm():
+    path = Path(matcher.__file__)
+    code = (
+        "import importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('m', {str(path)!r})\n"
+        "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+        "assert not any(n == 'vllm' or n.startswith('vllm.') for n in sys.modules)\n"
+        "assert not any(n == 'torch' for n in sys.modules)\n"
+        "print(mod.candidates([b'ab'] * 2, 2, 2, 'x', num_tokens=5)[0])\n"
+    )
+    out = subprocess.run(
+        [sys.executable, "-I", "-c", code], capture_output=True, text=True
+    )
+    assert out.returncode == 0, out.stderr
+    assert "(4, 'x/6162')" in out.stdout
+
+
+# ----------------------------------------------------------------------------
+# Rank-0 commit: parent, retry, cleanup
+# ----------------------------------------------------------------------------
+
+
+def _plan(m, parent_m, kv_until, **kw) -> SnapshotCommitPlan:
+    return SnapshotCommitPlan(
+        req_id="r",
+        m=m,
+        parent_m=parent_m,
+        status_at_m=kw.pop("status_at_m", 0),
+        kv=[(0, n) for n in range(16, kv_until + 1, 16)],
+        state=[(1, m)],
+        **kw,
+    )
+
+
+def _commit(store, plan, hs):
+    return run_snapshot_commit(store, plan, hs, 16, 16, NS, _expander())
+
+
+def test_commit_sends_only_delta_since_parent():
+    store = FakeSnapshotStore()
+    hs = _hashes(4)
+    store.objects.update(k for n in (16, 32, 48) for k in _key(0, n, hs))
+    store.objects.update(_key(1, 16, hs) + _key(1, 48, hs))
+    assert _commit(store, _plan(16, 0, 16), hs).result == "ok"
+    res = _commit(store, _plan(48, 16, 48), hs)
+    assert res.result == "ok" and res.num_keys == 2
+    node_id, parent, keys, state = store.commits[-1]
+    assert parent == matcher.snapshot_id(NS, hs[0])
+    assert keys == _key(0, 32, hs) + _key(0, 48, hs)
+    assert state == _key(1, 48, hs)
+    m, _ = matcher.find_deepest(store, matcher.candidates(hs, 16, 16, NS, 65))
+    assert m == 48
+
+
+def test_commit_reject_relookups_parent_once_and_retries():
+    store = FakeSnapshotStore()
+    hs = _hashes(4)
+    store.objects.update(k for n in (16, 32) for k in _key(0, n, hs))
+    store.objects.update(_key(1, 32, hs))
+    # The scheduler saw a parent at 16 that the master dropped since.
+    res = _commit(store, _plan(32, 16, 32), hs)
+    assert res.result == "ok_retry" and res.reason == "parent_missing"
+    assert res.parent_m == 0
+    _, parent, keys, _ = store.commits[-1]
+    assert parent == "" and keys == _key(0, 16, hs) + _key(0, 32, hs)
+
+
+def test_commit_reject_twice_cleans_up_written_objects():
+    store = FakeSnapshotStore()
+    hs = _hashes(4)
+    written = _key(0, 32, hs) + _key(1, 32, hs)
+    store.objects.update(written)  # block 16 is missing: no parent covers it
+    res = _commit(store, _plan(32, 16, 32, written=written), hs)
+    assert res.result == "rejected"
+    assert res.reason == "parent_missing+key_missing"
+    assert res.removed == 2 and not store.objects
+    assert not store.nodes
+
+
+def test_put_failure_plan_only_cleans_up():
+    store = FakeSnapshotStore()
+    hs = _hashes(2)
+    store.objects.update(_key(0, 16, hs))
+    res = _commit(store, _plan(16, 0, 16, written=_key(0, 16, hs), commit=False), hs)
+    assert res.result == "put_failed" and res.removed == 1
+    assert not store.commits
+
+
+def test_commit_attaches_state_to_kv_only_node():
+    store = FakeSnapshotStore()
+    hs = _hashes(2)
+    store.objects.update(_key(0, 16, hs) + _key(1, 16, hs))
+    node_id = matcher.snapshot_id(NS, hs[0])
+    store.nodes[node_id] = ("", _key(0, 16, hs), None)
+    res = _commit(store, _plan(16, 0, 16, status_at_m=1), hs)
+    assert res.result == "ok"
+    assert store.commits[-1] == (node_id, "", [], _key(1, 16, hs))
+    assert store.snapshot_lookup([node_id]) == [2]
+
+
+# ----------------------------------------------------------------------------
+# Scheduler: plan, gating, commit after all ranks
+# ----------------------------------------------------------------------------
+
+
+class _SnapClient:
+    def __init__(self, info: SnapshotLookupInfo | None = None) -> None:
+        self.info = info
+        self.commits: list[SnapshotCommitPlan] = []
+        self.result = SnapshotCommitResult("ok")
+
+    def discard(self, req_id):
+        pass
+
+    def lookup(self, req_id, num_tokens, block_hashes, non_block=False):
+        info = self.info or SnapshotLookupInfo()
+        return MooncakeLookupResult(info.hit, snapshot=info)
+
+    def snapshot_probe(self, num_tokens, block_hashes):
+        future: Future = Future()
+        future.set_result(self.lookup("probe", num_tokens, block_hashes))
+        return future
+
+    def snapshot_commit_async(self, plan, block_hashes):
+        self.commits.append(plan)
+        future: Future = Future()
+        future.set_result(self.result)
+        return future
+
+
+def _snapshot_scheduler(
+    *,
+    hash_block_size=16,
+    granularity=16,
+    num_workers=1,
+    info=None,
+):
+    scheduler = _make_bare_scheduler(
+        hash_block_size=hash_block_size,
+        enable_partial_hash_hits=hash_block_size < 16,
+    )
+    scheduler.snapshot_mode = True
+    scheduler._snap = _SnapshotState(granularity)
+    scheduler._store_group_ids = (0, 1)
+    scheduler._num_workers = num_workers
+    scheduler.client = _SnapClient(info)
+    scheduler.load_async = True
+    return scheduler
+
+
+def _set_state_block(scheduler, block_id: int, num_tokens: int) -> None:
+    block = scheduler._gpu_block_pool.blocks[block_id]
+    block.block_hash = b"state" + bytes([num_tokens])
+    block.block_hash_num_tokens = num_tokens
+
+
+def _add_request(scheduler, *, prompt_len, hashes, info=None):
+    request = SimpleNamespace(
+        num_prompt_tokens=prompt_len,
+        block_hashes=hashes,
+        all_token_ids=list(range(prompt_len)),
+    )
+    scheduler._unfinished_requests["req-0"] = (request, ())
+    scheduler._unfinished_request_ids.add("req-0")
+    scheduler._request_trackers["req-0"] = RequestTracker(
+        req_id="req-0",
+        token_len=0,
+        allocated_block_ids=([], []),
+        prefill_end_tokens=prompt_len,
+    )
+    scheduler._snapshot_on_arrival(
+        SimpleNamespace(
+            request_id="req-0",
+            num_prompt_tokens=prompt_len,
+            num_tokens=prompt_len,
+            block_hashes=[],
+            skip_reading_external_kv=False,
+        )
+    )
+    if info is not None:
+        scheduler._snap.records["req-0"].lookup = info
+
+
+def _step(scheduler, *, computed, scheduled, tables):
+    output = SimpleNamespace(
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=["req-0"],
+            new_block_ids=[None],
+            num_computed_tokens=[computed],
+        ),
+        num_scheduled_tokens={"req-0": scheduled},
+        scheduled_spec_decode_tokens={},
+        kv_connector_block_state=KVConnectorBlockState(
+            req_ids={"req-0"},
+            resolve_block_ids={"req-0": tables}.__getitem__,
+            boundary_state_offloads={"req-0": [(1, 9, 64)]},
+        ),
+    )
+    scheduler._request_trackers["req-0"].token_len = computed
+    return scheduler.build_connector_meta(output)
+
+
+def test_save_writes_only_parent_to_m_plus_one_state():
+    """Prompt of 70 tokens: the snapshot is at 64; with a node at 32 it writes
+    KV blocks ending at 48 and 64 plus one state, never the block past 64."""
+    info = SnapshotLookupInfo(statuses={32: 1, 16: 2})
+    scheduler = _snapshot_scheduler(info=info)
+    _add_request(scheduler, prompt_len=70, hashes=_hashes(4), info=info)
+    _set_state_block(scheduler, 9, 64)
+    tables = ([1, 2, 3, 4, 5], [0, 0, 0, 9, 10])
+    meta = _step(scheduler, computed=48, scheduled=22, tables=tables)
+
+    (req_meta,) = meta.requests
+    assert req_meta.snapshot_m == 64 and req_meta.can_save
+    assert req_meta.token_len_chunk == 0
+    assert req_meta.boundary_puts == [
+        BoundaryPut(0, 3, 48),
+        BoundaryPut(0, 4, 64),
+        BoundaryPut(1, 9, 64),
+    ]
+    (job,) = scheduler._snap.jobs.values()
+    assert job.plan.parent_m == 32 and job.plan.m == 64
+    assert job.plan.kv == [(0, 16), (0, 32), (0, 48), (0, 64)]
+    assert job.plan.state == [(1, 64)]
+    # One snapshot per request: later steps plan nothing.
+    meta = _step(scheduler, computed=70, scheduled=1, tables=tables)
+    assert not meta.requests
+
+
+def test_snapshot_mode_suppresses_normal_and_handoff_saves():
+    scheduler = _snapshot_scheduler()
+    _add_request(scheduler, prompt_len=70, hashes=_hashes(4))
+    # No state block at 64 yet and the prompt is not done: nothing is saved,
+    # although the core offered a hand-off and 32 tokens fill two blocks.
+    meta = _step(scheduler, computed=0, scheduled=32, tables=([1, 2, 3, 4, 5], [0, 9]))
+    assert not meta.requests
+
+
+def test_save_waits_for_state_then_falls_back_to_deepest_kept_state():
+    scheduler = _snapshot_scheduler()
+    _add_request(scheduler, prompt_len=70, hashes=_hashes(4))
+    _set_state_block(scheduler, 8, 32)
+    tables = ([1, 2, 3, 4, 5], [0, 8, 0, 0, 10])
+    assert not _step(scheduler, computed=48, scheduled=16, tables=tables).requests
+    meta = _step(scheduler, computed=64, scheduled=6, tables=tables)
+    (req_meta,) = meta.requests
+    assert req_meta.snapshot_m == 32
+    assert req_meta.boundary_puts[-1] == BoundaryPut(1, 8, 32)
+    assert all(put.num_tokens <= 32 for put in req_meta.boundary_puts)
+
+
+def test_existing_loadable_snapshot_is_not_rewritten():
+    info = SnapshotLookupInfo(hit=64, statuses={64: 2})
+    scheduler = _snapshot_scheduler(info=info)
+    _add_request(scheduler, prompt_len=70, hashes=_hashes(4), info=info)
+    _set_state_block(scheduler, 9, 64)
+    meta = _step(scheduler, computed=64, scheduled=6, tables=([1] * 5, [0, 0, 0, 9]))
+    assert not meta.requests
+    assert scheduler._snap.stats.no_save == {"exists": 1}
+
+
+def _report(job_id, *, ok=True, written=()):
+    return KVConnectorOutput(
+        kv_connector_worker_meta=MooncakeStoreWorkerMetadata(
+            completed_saves={job_id: 1},
+            snapshot_reports={
+                job_id: SnapshotPutReport(
+                    ok=ok, written=list(written), kv_written=len(written)
+                )
+            },
+        )
+    )
+
+
+def _planned_job(scheduler):
+    info = SnapshotLookupInfo()
+    _add_request(scheduler, prompt_len=70, hashes=_hashes(4), info=info)
+    _set_state_block(scheduler, 9, 64)
+    _step(scheduler, computed=48, scheduled=22, tables=([1, 2, 3, 4, 5], [0, 0, 0, 9]))
+    (job_id,) = scheduler._snap.jobs
+    return job_id
+
+
+def test_commit_only_after_all_ranks_report():
+    scheduler = _snapshot_scheduler(num_workers=2)
+    job_id = _planned_job(scheduler)
+    scheduler.update_connector_output(_report(job_id, written=["k0"]))
+    assert not scheduler.client.commits
+    scheduler.update_connector_output(_report(job_id, written=["k1"]))
+    (plan,) = scheduler.client.commits
+    assert plan.commit and plan.written == ["k0", "k1"]
+    assert plan.m == 64 and plan.parent_m == 0
+    assert not scheduler._snap.jobs and not scheduler._pinned_saves
+
+
+def test_failed_rank_skips_commit_and_cleans_up():
+    scheduler = _snapshot_scheduler(num_workers=2)
+    job_id = _planned_job(scheduler)
+    scheduler.update_connector_output(_report(job_id, written=["k0"]))
+    scheduler.update_connector_output(_report(job_id, ok=False))
+    (plan,) = scheduler.client.commits
+    assert not plan.commit and plan.written == ["k0"]
+    assert scheduler._snap.stats.counters["put_failed"] == 1
+
+
+def test_lookup_hit_loads_from_local_hit_to_snapshot():
+    info = SnapshotLookupInfo(hit=48, statuses={48: 2, 32: 1}, ids_checked=4)
+    scheduler = _snapshot_scheduler(info=info)
+    request = SimpleNamespace(
+        request_id="req-0",
+        num_tokens=70,
+        num_prompt_tokens=70,
+        block_hashes=_hashes(4),
+        skip_reading_external_kv=False,
+    )
+    scheduler._snapshot_on_arrival(request)
+    assert scheduler.get_num_new_matched_tokens(request, 16) == (32, True)
+    spec = scheduler.load_specs["req-0"]
+    assert (spec.vllm_cached_tokens, spec.kvpool_cached_tokens) == (16, 48)
+    rec = scheduler._snap.records["req-0"]
+    assert (rec.local_hit, rec.used_hit, rec.sidecar_hit) == (16, 48, 48)
+    assert scheduler._snap.stats.counters["sidecar_match"] == 1
+
+
+# ----------------------------------------------------------------------------
+# Worker: snapshot job puts and report
+# ----------------------------------------------------------------------------
+
+
+def test_worker_snapshot_job_reports_and_pmu_partial_key_differs():
+    store = FakeSnapshotStore()
+    thread = _make_partial_tail_send_thread(store)
+    hs = _hashes(4)  # hash block 4: 16 tokens
+    # Partial attention block at the pmu boundary 12 plus the state at 12.
+    req = ReqMeta(
+        req_id="req-a",
+        token_len_chunk=0,
+        block_ids=([1, 2, 3, 4], [5]),
+        block_hashes=hs,
+        can_save=True,
+        boundary_puts=[BoundaryPut(0, 3, 12), BoundaryPut(1, 7, 12)],
+        snapshot_m=12,
+    )
+    _run_store_req(thread, req)
+    attn_db, mamba_db = thread.token_databases
+    partial_key = attn_db.store_layout.key_for(0, BlockHash(hs[2]))
+    full_key = attn_db.store_layout.key_for(0, BlockHash(hs[3]))
+    state_key = mamba_db.store_layout.key_for(0, BlockHash(hs[2]))
+    assert partial_key != full_key
+    assert partial_key in store.objects and full_key not in store.objects
+    assert state_key in store.objects
+    (report,) = thread.take_snapshot_reports().values()
+    assert report.ok and report.state_written == 1 and report.kv_written == 1
+    assert sorted(report.written) == sorted([partial_key, state_key])
+
+    # A rerun finds everything present: skipped, nothing written.
+    req.store_job_id = None
+    _run_store_req(thread, req)
+    (report,) = thread.take_snapshot_reports().values()
+    assert report.ok and report.skipped == 2 and not report.written
+
+
+def test_worker_meta_aggregates_snapshot_reports():
+    a = MooncakeStoreWorkerMetadata(
+        snapshot_reports={3: SnapshotPutReport(written=["a"], kv_written=1)}
+    )
+    b = MooncakeStoreWorkerMetadata(
+        snapshot_reports={3: SnapshotPutReport(ok=False, written=["b"])}
+    )
+    merged = a.aggregate(b).snapshot_reports[3]
+    assert not merged.ok and merged.ranks == 2 and merged.written == ["a", "b"]
+
+
+@pytest.mark.parametrize("value", ["", "0"])
+def test_snapshot_mode_is_off_by_default(monkeypatch, value):
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.snapshot import (
+        snapshot_enabled,
+    )
+
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SNAPSHOT", value)
+    assert not snapshot_enabled()
+    scheduler = _make_bare_scheduler()
+    assert scheduler._snap is None and not scheduler.snapshot_mode
+    assert isinstance(
+        scheduler.build_connector_meta(
+            SimpleNamespace(
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[], new_block_ids=[], num_computed_tokens=[]
+                ),
+                num_scheduled_tokens={},
+                kv_connector_block_state=None,
+            )
+        ),
+        MooncakeStoreConnectorMetadata,
+    )

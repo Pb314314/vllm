@@ -41,6 +41,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
 # Request message-type tags. Frame 0 of every request.
 LOOKUP_MSG: bytes = b"lookup"
 RESET_MSG: bytes = b"reset"
+# Snapshot mode (see snapshot.py). SNAP_LOOKUP_MSG has LOOKUP_MSG's frames
+# and answers with an encoded `SnapshotLookupInfo`. SNAP_COMMIT_MSG frames:
+# encoded `SnapshotCommitPlan`, hash_len (u16), raw block hashes; it answers
+# with an encoded `SnapshotCommitResult`.
+SNAP_LOOKUP_MSG: bytes = b"snap_lookup"
+SNAP_COMMIT_MSG: bytes = b"snap_commit"
 
 # Single-byte response status codes for admin commands.
 RESP_OK: bytes = b"\x01"

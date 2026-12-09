@@ -5,20 +5,39 @@
 # (vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/).
 """Scheduler-side logic for MooncakeStoreConnector."""
 
+import os
 from collections.abc import Sequence
+from concurrent.futures import Future
+from dataclasses import dataclass
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
+    snapshot_matcher,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
     MooncakeStoreCoordinator,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
     BoundaryPut,
     LoadSpec,
+    MooncakeLookupResult,
     MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
     ReqMeta,
     RequestTracker,
+    SnapshotPutReport,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.snapshot import (  # noqa: E501
+    SNAPSHOT_LOG_ENV,
+    SNAPSHOT_PROBE_ENV,
+    SnapshotCommitPlan,
+    SnapshotCommitResult,
+    SnapshotRequestRecord,
+    SnapshotStats,
+    format_request_record,
+    snapshot_enabled,
+    snapshot_granularity,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
     LookupKeyClient,
@@ -113,8 +132,51 @@ def _partial_tail_non_mamba_puts(
     return puts
 
 
+@dataclass
+class _SnapshotJob:
+    """A snapshot store job awaiting every rank's report."""
+
+    plan: SnapshotCommitPlan
+    block_hashes: list
+    remaining: int
+    report: SnapshotPutReport | None = None
+
+
+class _SnapshotState:
+    """Scheduler-side snapshot-mode bookkeeping."""
+
+    def __init__(self, granularity: int) -> None:
+        self.granularity = granularity
+        self.stats = SnapshotStats()
+        self.log_limit = int(os.environ.get(SNAPSHOT_LOG_ENV, "0") or 0)
+        self.probe = os.environ.get(SNAPSHOT_PROBE_ENV, "1") != "0"
+        self.num_logged_requests = 0
+        self.records: dict[str, SnapshotRequestRecord] = {}
+        # Requests that already planned (or gave up on) their snapshot.
+        self.done: set[str] = set()
+        self.jobs: dict[int, _SnapshotJob] = {}
+        # Plans built this step, keyed by request, until their job id is known.
+        self.pending_plans: dict[str, SnapshotCommitPlan] = {}
+        self.commits: list[tuple[str, Future[SnapshotCommitResult]]] = []
+
+    def record(self, req_id: str) -> SnapshotRequestRecord | None:
+        return self.records.get(req_id)
+
+    def maybe_emit(self, rec: SnapshotRequestRecord) -> None:
+        if not rec.finished or rec.commit_pending:
+            return
+        self.records.pop(rec.req_id, None)
+        if rec.log and not rec.logged:
+            rec.logged = True
+            logger.info("Mooncake snapshot req: %s", format_request_record(rec))
+
+
 class MooncakeStoreScheduler:
     """Scheduler-side component for MooncakeStoreConnector."""
+
+    # Snapshot mode (`VLLM_MOONCAKE_STORE_SNAPSHOT=1`); see snapshot.py.
+    snapshot_mode: bool = False
+    _snap: _SnapshotState | None = None
 
     def __init__(
         self,
@@ -198,6 +260,26 @@ class MooncakeStoreScheduler:
         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
         self._finished_lookahead_metas: dict[str, ReqMeta] = {}
 
+        self.snapshot_mode = snapshot_enabled()
+        if self.snapshot_mode:
+            if not self._boundary_state_group_ids:
+                raise ValueError(
+                    "Mooncake snapshot mode needs a model with Mamba-style state groups"
+                )
+            if self._store_coord is None:
+                raise ValueError("Mooncake snapshot mode needs lookups or saves")
+            self._snap = _SnapshotState(
+                snapshot_granularity(
+                    kv_cache_config.cache_hit_alignment_tokens,
+                    self._block_size,
+                    self._hash_block_size,
+                )
+            )
+            logger.info(
+                "Mooncake snapshot mode on (granularity=%d tokens)",
+                self._snap.granularity,
+            )
+
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         self._gpu_block_pool = gpu_block_pool
 
@@ -211,6 +293,8 @@ class MooncakeStoreScheduler:
     def start_lookup_prefetch(self, request: Request) -> None:
         """Start an async lookup as soon as the request is added, so it can
         complete while the request waits to be scheduled."""
+        if self._snap is not None:
+            self._snapshot_on_arrival(request)
         if (
             not self.enable_lookup
             or not self.lookup_async
@@ -249,6 +333,8 @@ class MooncakeStoreScheduler:
             # Lookup not ready yet; scheduler will retry on a later step.
             return None, False
         num_external_hit_tokens = lookup_result.hit_length
+        if self._snap is not None:
+            self._snapshot_on_lookup(request, num_computed_tokens, lookup_result)
 
         if num_external_hit_tokens < num_computed_tokens:
             need_to_allocate = 0
@@ -314,6 +400,13 @@ class MooncakeStoreScheduler:
         )
 
         self.load_specs[request.request_id].can_load = True
+        if self._snap is not None:
+            self._snap.stats.add("loads")
+            self._snap.stats.add("tokens_loaded", num_external_tokens)
+            rec = self._snap.record(request.request_id)
+            if rec is not None:
+                rec.load = "issued"
+                rec.tokens_loaded = num_external_tokens
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -323,6 +416,8 @@ class MooncakeStoreScheduler:
         can_process_cached = not is_consumer or self.save_decode_cache
 
         for finished_req_id in scheduler_output.finished_req_ids:
+            if self._snap is not None:
+                self._snapshot_on_finished(finished_req_id)
             self.load_specs.pop(finished_req_id, None)
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
@@ -384,7 +479,8 @@ class MooncakeStoreScheduler:
                 load_spec=load_spec,
                 # A consumer may write decode KV without becoming a prefill
                 # producer. Loads are still carried by the same metadata.
-                skip_save=is_consumer,
+                # Snapshot mode writes only snapshot jobs (planned below).
+                skip_save=is_consumer or self.snapshot_mode,
                 block_hashes=request_real.block_hashes,
                 num_prompt_tokens=request_real.num_prompt_tokens,
                 save_partial_tail=self.enable_partial_hash_hits,
@@ -438,7 +534,7 @@ class MooncakeStoreScheduler:
                     self._block_size,
                     self._hash_block_size,
                     load_spec=None,
-                    skip_save=False,
+                    skip_save=self.snapshot_mode,
                     block_hashes=unfinished_req.block_hashes,
                     num_prompt_tokens=unfinished_req.num_prompt_tokens,
                     save_partial_tail=self.enable_partial_hash_hits,
@@ -482,7 +578,10 @@ class MooncakeStoreScheduler:
                     meta.add_request(req_meta)
 
         block_state = getattr(scheduler_output, "kv_connector_block_state", None)
-        if (
+        if self._snap is not None:
+            if block_state is not None and not is_consumer:
+                self._plan_snapshots(scheduler_output, block_state, meta)
+        elif (
             block_state is not None
             and block_state.boundary_state_offloads
             and can_process_cached
@@ -505,6 +604,10 @@ class MooncakeStoreScheduler:
 
         if not self._capacity_only:
             self._reference_save_blocks(meta.requests)
+        if self._snap is not None:
+            self._register_snapshot_jobs(meta)
+            self._poll_snapshot_commits()
+            self._snap.stats.maybe_log()
         return meta
 
     def _apply_current_save_block_ids(
@@ -550,7 +653,9 @@ class MooncakeStoreScheduler:
             if req_meta.store_job_id is not None:
                 assert req_meta.store_job_id in self._pinned_saves
                 continue
-            if tail := _partial_tail_non_mamba_puts(coord, req_meta, block_sizes):
+            if req_meta.snapshot_m is None and (
+                tail := _partial_tail_non_mamba_puts(coord, req_meta, block_sizes)
+            ):
                 req_meta.boundary_puts = [*tail, *(req_meta.boundary_puts or [])]
             if (
                 req_meta.max_offload_tokens is not None
@@ -598,6 +703,8 @@ class MooncakeStoreScheduler:
         block_ids: tuple[list[int], ...],
     ) -> None:
         """Pin and queue KV newly eligible for saving after the final hash update."""
+        if self.snapshot_mode:
+            return
         if self.kv_role == "kv_consumer" and not self.save_decode_cache:
             return
         coord = self._store_coord
@@ -641,7 +748,11 @@ class MooncakeStoreScheduler:
         partial_tail_offloads: list[tuple[int, int, int]],
     ) -> bool:
         """Queue and pin a finish-time tail for the next connector step."""
-        if self.kv_role == "kv_consumer" or not partial_tail_offloads:
+        if (
+            self.snapshot_mode
+            or self.kv_role == "kv_consumer"
+            or not partial_tail_offloads
+        ):
             return False
         tracker = self._request_trackers.get(request.request_id)
         if tracker is None or not any(block_ids):
@@ -785,6 +896,8 @@ class MooncakeStoreScheduler:
         )
 
         meta = connector_output.kv_connector_worker_meta
+        if self._snap is not None:
+            self._snapshot_on_output(connector_output, meta)
         if not isinstance(meta, MooncakeStoreWorkerMetadata):
             return
         pool = self._gpu_block_pool
@@ -814,7 +927,381 @@ class MooncakeStoreScheduler:
         held indefinitely. Nothing else keeps it alive now that a finishing
         request no longer defers its own free.
         """
+        if self._snap is not None and self._snap.commits:
+            return True
         return bool(self._pinned_saves)
+
+    # ------------------------------------------------------------------
+    # Snapshot mode
+    # ------------------------------------------------------------------
+
+    def _snapshot_on_arrival(self, request: Request) -> None:
+        snap = self._snap
+        assert snap is not None
+        rec = SnapshotRequestRecord(request.request_id, request.num_prompt_tokens)
+        if snap.num_logged_requests < snap.log_limit:
+            snap.num_logged_requests += 1
+            rec.log = True
+        snap.records[request.request_id] = rec
+        if (
+            snap.probe
+            and self.enable_lookup
+            and not request.skip_reading_external_kv
+            and request.block_hashes
+            and request.num_tokens > snap.granularity
+        ):
+            try:
+                rec.sidecar_future = self.client.snapshot_probe(
+                    request.num_tokens, request.block_hashes
+                )
+            except RuntimeError:
+                rec.sidecar_future = None
+
+    def _snapshot_on_lookup(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        lookup_result: MooncakeLookupResult,
+    ) -> None:
+        snap = self._snap
+        assert snap is not None
+        info = lookup_result.snapshot
+        if info is None:
+            # Breaker open, timeout or RPC error: a miss.
+            snap.stats.add("lookups")
+            snap.stats.add("lookup_errors")
+        else:
+            snap.stats.record_lookup(info)
+        rec = snap.record(request.request_id)
+        if rec is None:
+            return
+        rec.local_hit = num_computed_tokens
+        rec.used_hit = lookup_result.hit_length
+        rec.lookup = info
+        future = rec.sidecar_future
+        if future is not None:
+            rec.sidecar_future = None
+            sidecar: int | None = None
+            if future.done():
+                try:
+                    probe = future.result(timeout=0)
+                    if probe.snapshot is not None and not probe.snapshot.error:
+                        sidecar = probe.hit_length
+                except Exception:
+                    sidecar = None
+            rec.sidecar_hit = sidecar
+            if sidecar is not None:
+                snap.stats.add(
+                    "sidecar_match"
+                    if sidecar == lookup_result.hit_length
+                    else "sidecar_mismatch"
+                )
+
+    def _snapshot_on_finished(self, req_id: str) -> None:
+        snap = self._snap
+        assert snap is not None
+        snap.done.discard(req_id)
+        snap.pending_plans.pop(req_id, None)
+        rec = snap.record(req_id)
+        if rec is not None:
+            rec.finished = True
+            snap.maybe_emit(rec)
+
+    def _snapshot_state_blocks(
+        self,
+        tables: tuple[list[int], ...],
+        target: int,
+        allow_shallower: bool,
+    ) -> tuple[int, list[tuple[int, int]]] | None:
+        """Find the snapshot position and the state block of every Mamba group.
+
+        The core keeps a checkpoint state in a block whose prefix-cache entry
+        ends exactly at the checkpoint, so a request's own table names the
+        block holding its state at `target`. With `allow_shallower` the
+        deepest earlier checkpoint every Mamba group still holds is taken.
+        """
+        snap = self._snap
+        pool = self._gpu_block_pool
+        assert snap is not None and pool is not None
+        by_group: list[dict[int, int]] = []
+        for group_id in sorted(self._boundary_state_group_ids):
+            found: dict[int, int] = {}
+            for block_id in tables[group_id]:
+                if block_id == NULL_BLOCK_ID:
+                    continue
+                block = pool.blocks[block_id]
+                num_tokens = block.block_hash_num_tokens
+                if (
+                    block.block_hash is None
+                    or num_tokens is None
+                    or num_tokens > target
+                    or num_tokens % snap.granularity
+                ):
+                    continue
+                found[num_tokens] = block_id
+            by_group.append(found)
+        common = set.intersection(*(set(f) for f in by_group)) if by_group else set()
+        if target in common:
+            m = target
+        elif allow_shallower and common:
+            m = max(common)
+        else:
+            return None
+        groups = sorted(self._boundary_state_group_ids)
+        return m, [(g, f[m]) for g, f in zip(groups, by_group, strict=True)]
+
+    def _plan_snapshots(
+        self,
+        scheduler_output: SchedulerOutput,
+        block_state,
+        meta: MooncakeStoreConnectorMetadata,
+    ) -> None:
+        scheduled: list[tuple[str, int]] = [
+            (req.req_id, req.num_computed_tokens)
+            for req in scheduler_output.scheduled_new_reqs
+        ]
+        cached = scheduler_output.scheduled_cached_reqs
+        scheduled.extend(zip(cached.req_ids, cached.num_computed_tokens))
+        for req_id, num_computed in scheduled:
+            num_new = scheduler_output.num_scheduled_tokens.get(req_id, 0)
+            self._plan_snapshot(req_id, num_computed + num_new, block_state, meta)
+
+    def _plan_snapshot(
+        self,
+        req_id: str,
+        computed_after: int,
+        block_state,
+        meta: MooncakeStoreConnectorMetadata,
+    ) -> None:
+        snap = self._snap
+        coord = self._store_coord
+        assert snap is not None and coord is not None
+        if req_id in snap.done:
+            return
+        tracker = self._request_trackers.get(req_id)
+        entry = self._unfinished_requests.get(req_id)
+        if tracker is None or entry is None:
+            return
+        request = entry[0]
+        rec = snap.record(req_id)
+        num_prompt = request.num_prompt_tokens
+        hashes = request.block_hashes
+        target = snapshot_matcher.max_snapshot_position(
+            num_prompt,
+            len(hashes) * self._hash_block_size,
+            snap.granularity,
+            coord.num_hash_lookahead_tokens,
+        )
+        if tracker.max_offload_tokens is not None:
+            target = min(
+                target,
+                tracker.max_offload_tokens // snap.granularity * snap.granularity,
+            )
+
+        def give_up(reason: str) -> None:
+            snap.done.add(req_id)
+            snap.stats.add_reason(snap.stats.no_save, reason)
+            if rec is not None:
+                rec.save_note = reason
+
+        if target <= 0:
+            give_up("short")
+            return
+        if computed_after < target:
+            return
+        tables = block_state.get_block_ids(req_id)
+        if tables is None:
+            return
+        tables = tuple(tables[g] for g in self._store_group_ids)
+        prompt_done = computed_after >= num_prompt
+        found = self._snapshot_state_blocks(tables, target, prompt_done)
+        if found is None:
+            if prompt_done:
+                give_up("no_state")
+            return
+        m, state_blocks = found
+        snap.done.add(req_id)
+
+        info = rec.lookup if rec is not None else None
+        status_at_m = info.statuses.get(m, 0) if info is not None else 0
+        parent_m = info.parent_below(m) if info is not None else 0
+        if rec is not None:
+            rec.save_m = m
+            rec.parent_m = parent_m
+        if status_at_m >= snapshot_matcher.SNAP_LOADABLE:
+            give_up("exists")
+            return
+
+        masks = coord.load_mask(hashes, m)
+        kv_entries: list[tuple[int, int]] = []
+        puts: list[BoundaryPut] = []
+        for group_id, mask in enumerate(masks):
+            group = coord.kv_cache_groups[group_id]
+            if group_id in self._boundary_state_group_ids or not group.prefix_cacheable:
+                continue
+            block_size = group.block_size
+            group_blocks = tables[group_id]
+            for block_idx, needed in enumerate(mask):
+                if not needed:
+                    continue
+                num_tokens = min((block_idx + 1) * block_size, m)
+                kv_entries.append((group_id, num_tokens))
+                if status_at_m or num_tokens <= parent_m:
+                    continue
+                block_id = (
+                    group_blocks[block_idx]
+                    if block_idx < len(group_blocks)
+                    else NULL_BLOCK_ID
+                )
+                if block_id == NULL_BLOCK_ID:
+                    give_up("missing_block")
+                    return
+                puts.append(BoundaryPut(group_id, block_id, num_tokens))
+        puts.extend(BoundaryPut(g, block_id, m) for g, block_id in state_blocks)
+
+        snap.pending_plans[req_id] = SnapshotCommitPlan(
+            req_id=req_id,
+            m=m,
+            parent_m=parent_m,
+            status_at_m=status_at_m,
+            kv=kv_entries,
+            state=[(g, m) for g, _ in state_blocks],
+        )
+        snap.stats.add("snapshots_planned")
+        if rec is not None:
+            rec.save_note = "planned"
+            rec.commit_pending = True
+        meta.add_request(
+            ReqMeta(
+                req_id=req_id,
+                token_len_chunk=0,
+                block_ids=tuple(list(t) for t in tables),
+                block_hashes=hashes,
+                can_save=True,
+                num_prompt_tokens=num_prompt,
+                prefill_end_tokens=tracker.prefill_end_tokens,
+                boundary_puts=puts,
+                completed_token_len=computed_after,
+                snapshot_m=m,
+            )
+        )
+
+    def _register_snapshot_jobs(self, meta: MooncakeStoreConnectorMetadata) -> None:
+        snap = self._snap
+        assert snap is not None
+        for req_meta in meta.requests:
+            if req_meta.snapshot_m is None:
+                continue
+            plan = snap.pending_plans.pop(req_meta.req_id, None)
+            if plan is None:
+                continue
+            if not req_meta.can_save or req_meta.store_job_id is None:
+                continue
+            num_hashes = plan.m // self._hash_block_size
+            snap.jobs[req_meta.store_job_id] = _SnapshotJob(
+                plan,
+                list(req_meta.block_hashes[:num_hashes]),
+                self._num_workers,
+            )
+        snap.pending_plans.clear()
+
+    def _snapshot_on_output(
+        self, connector_output: KVConnectorOutput, worker_meta
+    ) -> None:
+        snap = self._snap
+        assert snap is not None
+        for req_id in connector_output.failed_recving or ():
+            snap.stats.add("load_failures")
+            rec = snap.record(req_id)
+            if rec is not None:
+                rec.load = "fail"
+        for req_id in connector_output.finished_recving or ():
+            rec = snap.record(req_id)
+            if rec is not None and rec.load == "issued":
+                rec.load = "ok"
+        if not isinstance(worker_meta, MooncakeStoreWorkerMetadata):
+            return
+        for job_id, report in worker_meta.snapshot_reports.items():
+            job = snap.jobs.get(job_id)
+            if job is None:
+                continue
+            if job.report is None:
+                job.report = SnapshotPutReport(ok=report.ok, ranks=0)
+            job.report.merge(report)
+            job.remaining -= report.ranks
+            if job.remaining > 0:
+                continue
+            del snap.jobs[job_id]
+            self._finish_snapshot_job(job)
+
+    def _finish_snapshot_job(self, job: _SnapshotJob) -> None:
+        snap = self._snap
+        assert snap is not None and job.report is not None
+        report = job.report
+        stats = snap.stats
+        stats.add("kv_puts", report.kv_written)
+        stats.add("kv_bytes", report.kv_bytes)
+        stats.add("state_puts", report.state_written)
+        stats.add("state_bytes", report.state_bytes)
+        stats.add("skipped_existing", report.skipped)
+        plan = job.plan
+        plan.written = list(dict.fromkeys(report.written))
+        plan.commit = report.ok
+        rec = snap.record(plan.req_id)
+        if rec is not None:
+            rec.keys_written = report.kv_written
+            rec.keys_skipped = report.skipped
+            rec.state_written = report.state_written
+        if not report.ok:
+            stats.add("put_failed")
+            if rec is not None:
+                rec.commit = "put_failed"
+        if report.ok or plan.written:
+            try:
+                future = self.client.snapshot_commit_async(plan, job.block_hashes)
+            except RuntimeError as e:
+                logger.warning("Mooncake snapshot commit not submitted: %s", e)
+            else:
+                snap.commits.append((plan.req_id, future))
+                return
+        if rec is not None:
+            rec.commit_pending = False
+            snap.maybe_emit(rec)
+
+    def _poll_snapshot_commits(self) -> None:
+        snap = self._snap
+        assert snap is not None
+        pending: list[tuple[str, Future[SnapshotCommitResult]]] = []
+        for req_id, future in snap.commits:
+            if not future.done():
+                pending.append((req_id, future))
+                continue
+            try:
+                result = future.result()
+            except Exception as e:
+                result = SnapshotCommitResult("error", type(e).__name__)
+            stats = snap.stats
+            stats.add("cleanup_removes", result.removed)
+            if result.result == "ok":
+                stats.add("commits_ok")
+            elif result.result == "ok_retry":
+                stats.add("commits_retry_ok")
+                stats.add_reason(stats.commit_rejects, f"retried:{result.reason}")
+            elif result.result == "exists":
+                stats.add("commits_exists")
+            elif result.result != "put_failed":
+                stats.add("commits_rejected")
+                stats.add_reason(stats.commit_rejects, result.reason or result.result)
+            rec = snap.record(req_id)
+            if rec is not None:
+                rec.commit_pending = False
+                if result.result != "put_failed":
+                    rec.commit = result.result + (
+                        f":{result.reason}" if result.reason else ""
+                    )
+                    rec.parent_m = result.parent_m
+                snap.maybe_emit(rec)
+        snap.commits = pending
 
     def reset_store(self) -> bool:
         """Trigger a global `remove_all(force=True)` on the Mooncake master.

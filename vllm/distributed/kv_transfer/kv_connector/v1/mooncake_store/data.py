@@ -7,7 +7,7 @@
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import NamedTuple, cast
+from typing import Any, NamedTuple, cast
 
 import torch
 
@@ -216,6 +216,8 @@ class MooncakeLookupResult:
 
     hit_length: int
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    # Snapshot mode only: rank 0's `SnapshotLookupInfo` for this lookup.
+    snapshot: Any = None
 
 
 @dataclass(slots=True)
@@ -309,6 +311,9 @@ class ReqMeta:
     # Set on the save that first covers the whole prompt, so the scheduler
     # publishes the prompt's partial tail once rather than on every save.
     publish_partial_tail: bool = False
+    # Snapshot mode: this job writes the snapshot at this position (its
+    # boundary puts are the snapshot's delta KV blocks and state).
+    snapshot_m: int | None = None
 
     @staticmethod
     def from_request_tracker(
@@ -401,10 +406,36 @@ class ReqMeta:
 
 
 @dataclass
+class SnapshotPutReport:
+    """One or more ranks' outcome of a snapshot store job."""
+
+    ok: bool = True
+    ranks: int = 1
+    written: list[str] = field(default_factory=list)
+    kv_written: int = 0
+    state_written: int = 0
+    skipped: int = 0
+    kv_bytes: int = 0
+    state_bytes: int = 0
+
+    def merge(self, other: "SnapshotPutReport") -> None:
+        self.ok = self.ok and other.ok
+        self.ranks += other.ranks
+        self.written.extend(other.written)
+        self.kv_written += other.kv_written
+        self.state_written += other.state_written
+        self.skipped += other.skipped
+        self.kv_bytes += other.kv_bytes
+        self.state_bytes += other.state_bytes
+
+
+@dataclass
 class MooncakeStoreWorkerMetadata(KVConnectorWorkerMetadata):
     """Maps `ReqMeta.store_job_id` to the number of ranks done with that job."""
 
     completed_saves: dict[int, int] = field(default_factory=dict)
+    # Snapshot mode: store_job_id -> merged per-rank put outcome.
+    snapshot_reports: dict[int, SnapshotPutReport] = field(default_factory=dict)
 
     def aggregate(
         self, other: "KVConnectorWorkerMetadata"
@@ -414,6 +445,12 @@ class MooncakeStoreWorkerMetadata(KVConnectorWorkerMetadata):
             self.completed_saves[store_job_id] = (
                 self.completed_saves.get(store_job_id, 0) + count
             )
+        for store_job_id, report in other.snapshot_reports.items():
+            mine = self.snapshot_reports.get(store_job_id)
+            if mine is None:
+                self.snapshot_reports[store_job_id] = report
+            else:
+                mine.merge(report)
         return self
 
 
