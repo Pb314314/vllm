@@ -53,7 +53,9 @@ SNAPSHOT_PROBE_ENV = "VLLM_MC_SNAP_ARRIVAL_PROBE"
 # Soft-pin TTL (ms) for snapshot puts, so an uncommitted object is not
 # evicted as unreferenced before its snapshot commits. 0 disables.
 SNAPSHOT_PENDING_PIN_ENV = "VLLM_MC_SNAP_PENDING_PIN_MS"
-SNAPSHOT_PENDING_PIN_DEFAULT_MS = 60_000
+# Soft pin on snapshot puts is off unless asked for: the master keeps
+# uncommitted snapshot objects from eviction itself (registered key prefixes).
+SNAPSHOT_PENDING_PIN_DEFAULT_MS = 0
 
 SNAPSHOT_API = (
     "snapshot_commit",
@@ -192,9 +194,12 @@ def register_snapshot_namespace(
     hash_block_size: int,
     num_hash_lookahead_tokens: int,
     hash_algo: str,
+    key_prefixes: Sequence[str] = (),
 ) -> bool:
-    """Register `namespace` under `model_key` for router matches. Failures
-    are logged, never raised: the engine's own lookups do not depend on it."""
+    """Register `namespace` under `model_key` for router matches, with the
+    prefixes of the object keys the engine writes (the master keeps an object
+    under one from eviction until a commit references it). Failures are
+    logged, never raised: the engine's own lookups do not depend on it."""
     register = getattr(store, "snapshot_register", None)
     if register is None:
         logger.warning(
@@ -223,6 +228,7 @@ def register_snapshot_namespace(
                 layout.resume,
                 hash_algo=hash_algo,
                 none_hash=none_hash,
+                key_prefixes=list(key_prefixes),
             )
         )
     except Exception as e:
@@ -381,10 +387,13 @@ class SnapshotCommitPlan:
     state: list[tuple[int, int]]
     written: list[str] = field(default_factory=list)
     commit: bool = True
+    # Wall time the last rank's puts finished (SnapshotPutReport).
+    put_done_at: float = 0.0
 
     def encode(self) -> bytes:
         return json.dumps(
             {
+                "pd": self.put_done_at,
                 "req": self.req_id,
                 "m": self.m,
                 "p": self.parent_m,
@@ -408,6 +417,7 @@ class SnapshotCommitPlan:
             state=[(int(g), int(n)) for g, n in d["state"]],
             written=list(d["w"]),
             commit=bool(d["c"]),
+            put_done_at=float(d.get("pd", 0.0)),
         )
 
 
@@ -420,6 +430,8 @@ class SnapshotCommitResult:
     num_keys: int = 0
     num_state_keys: int = 0
     removed: int = 0
+    # Last put done -> commit sent to the master; -1 if unknown.
+    put_to_commit_ms: float = -1.0
 
     @property
     def committed(self) -> bool:
@@ -434,13 +446,14 @@ class SnapshotCommitResult:
                 self.num_keys,
                 self.num_state_keys,
                 self.removed,
+                self.put_to_commit_ms,
             ]
         ).encode()
 
     @classmethod
     def decode(cls, payload: bytes) -> "SnapshotCommitResult":
-        r, reason, parent_m, nk, ns, removed = json.loads(bytes(payload))
-        return cls(r, reason, int(parent_m), int(nk), int(ns), int(removed))
+        r, reason, parent_m, nk, ns, removed, ptc = json.loads(bytes(payload))
+        return cls(r, reason, int(parent_m), int(nk), int(ns), int(removed), float(ptc))
 
 
 # ----------------------------------------------------------------------------
@@ -470,6 +483,34 @@ def run_snapshot_commit(
     namespace: str,
     expand: KeyExpander,
     layout: SnapshotLayout | None = None,
+) -> SnapshotCommitResult:
+    """Commit `plan` on the Mooncake master (see `_run_snapshot_commit`),
+    timing the last put done -> commit sent."""
+    sent_at = time.time()
+    result = _run_snapshot_commit(
+        store,
+        plan,
+        block_hashes,
+        hash_block_size,
+        granularity,
+        namespace,
+        expand,
+        layout,
+    )
+    if plan.put_done_at > 0:
+        result.put_to_commit_ms = round((sent_at - plan.put_done_at) * 1e3, 3)
+    return result
+
+
+def _run_snapshot_commit(
+    store: Any,
+    plan: SnapshotCommitPlan,
+    block_hashes: Sequence[bytes],
+    hash_block_size: int,
+    granularity: int,
+    namespace: str,
+    expand: KeyExpander,
+    layout: SnapshotLayout | None,
 ) -> SnapshotCommitResult:
     """Commit `plan` on the Mooncake master.
 
@@ -609,6 +650,7 @@ class SnapshotRequestRecord:
     keys_skipped: int = 0
     state_written: int = 0
     commit: str = "-"
+    put_to_commit_ms: float = -1.0
     commit_pending: bool = False
     finished: bool = False
     logged: bool = False
@@ -765,7 +807,8 @@ def format_request_record(rec: SnapshotRequestRecord) -> str:
         f"tokens_loaded={rec.tokens_loaded} load={rec.load} "
         f"save_m={rec.save_m} parent_m={rec.parent_m} save={rec.save_note} "
         f"keys_written={rec.keys_written} keys_skipped={rec.keys_skipped} "
-        f"state_written={rec.state_written} commit={rec.commit}"
+        f"state_written={rec.state_written} commit={rec.commit} "
+        f"put_to_commit_ms={rec.put_to_commit_ms:g}"
         + (
             f" probe={rec.probe_outcome} probe_final={rec.probe.outcome or '-'}"
             f"{'/' + rec.probe.error if rec.probe.error else ''} "

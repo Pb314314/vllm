@@ -419,9 +419,12 @@ class SnapshotPutReport:
     skipped_state: int = 0
     kv_bytes: int = 0
     state_bytes: int = 0
+    # Wall time this rank's puts finished (the latest across merged ranks).
+    put_done_at: float = 0.0
 
     def merge(self, other: "SnapshotPutReport") -> None:
         self.ok = self.ok and other.ok
+        self.put_done_at = max(self.put_done_at, other.put_done_at)
         self.ranks += other.ranks
         self.written.extend(other.written)
         self.kv_written += other.kv_written

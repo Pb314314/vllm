@@ -1295,10 +1295,10 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 # Every rank reports every snapshot job exactly once, so the
                 # scheduler commits only after all of them succeeded.
                 assert req_meta.store_job_id is not None
+                report = snapshot_report or SnapshotPutReport(ok=False)
+                report.put_done_at = time.time()
                 with self.done_task_lock:
-                    self._snapshot_reports[req_meta.store_job_id] = (
-                        snapshot_report or SnapshotPutReport(ok=False)
-                    )
+                    self._snapshot_reports[req_meta.store_job_id] = report
             if save_completed:
                 self._record_saved_offset(req_meta, checkpoint_len)
             if self.enable_kv_event and available_token_len:
@@ -2686,6 +2686,12 @@ class MooncakeStoreWorker:
                 self.hash_block_size,
                 self.coord.num_hash_lookahead_tokens,
                 hash_algo,
+                # Every object key is `PoolKey.build_key_string(prefix, hash)`.
+                [
+                    PoolKey.build_key_string(prefix, "")
+                    for prefixes in self._lookup_key_prefixes
+                    for prefix in prefixes
+                ],
             )
         pin_ms = int(
             os.environ.get(SNAPSHOT_PENDING_PIN_ENV, SNAPSHOT_PENDING_PIN_DEFAULT_MS)

@@ -1318,6 +1318,7 @@ class MooncakeStoreScheduler:
         plan = job.plan
         plan.written = list(dict.fromkeys(report.written))
         plan.commit = report.ok
+        plan.put_done_at = report.put_done_at
         rec = snap.record(plan.req_id)
         if rec is not None:
             rec.keys_written = report.kv_written
@@ -1385,6 +1386,7 @@ class MooncakeStoreScheduler:
                         f":{result.reason}" if result.reason else ""
                     )
                     rec.parent_m = result.parent_m
+                    rec.put_to_commit_ms = result.put_to_commit_ms
                 snap.maybe_emit(rec)
         snap.commits = pending
 

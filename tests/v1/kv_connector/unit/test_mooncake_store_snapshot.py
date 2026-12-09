@@ -154,6 +154,7 @@ class FakeSnapshotStore:
         *,
         hash_algo,
         none_hash,
+        key_prefixes=(),
     ):
         self.registrations.append(
             (
@@ -165,6 +166,7 @@ class FakeSnapshotStore:
                 resume,
                 hash_algo,
                 none_hash,
+                list(key_prefixes),
             )
         )
         return self.register_rc
@@ -252,6 +254,33 @@ def _plan(m, parent_m, kv_until, **kw) -> SnapshotCommitPlan:
 
 def _commit(store, plan, hs):
     return run_snapshot_commit(store, plan, hs, 16, 16, NS, _expander())
+
+
+def test_commit_reports_put_to_commit_time():
+    """put_to_commit_ms (last put done -> commit sent) justifies the master's
+    --snapshot_pending_timeout_ms; it survives the wire to the scheduler."""
+    import time
+
+    store = FakeSnapshotStore()
+    hs = _hashes(1)
+    store.objects.update(_key(0, 16, hs) + _key(1, 16, hs))
+    report = SnapshotPutReport(put_done_at=100.0)
+    report.merge(SnapshotPutReport(put_done_at=time.time() - 0.25))
+    plan = SnapshotCommitPlan.decode(
+        _plan(16, 0, 16, put_done_at=report.put_done_at).encode()
+    )
+    result = SnapshotCommitResult.decode(_commit(store, plan, hs).encode())
+    assert result.result == "ok"
+    assert 250 <= result.put_to_commit_ms < 10_000
+    assert _commit(store, _plan(16, 0, 16), hs).put_to_commit_ms == -1
+
+
+def test_snapshot_puts_request_no_soft_pin_by_default():
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
+        snapshot,
+    )
+
+    assert snapshot.SNAPSHOT_PENDING_PIN_DEFAULT_MS == 0
 
 
 def test_commit_sends_only_delta_since_parent():
@@ -962,7 +991,7 @@ def test_register_snapshot_namespace_passes_layout_and_never_raises(monkeypatch)
     monkeypatch.delenv("PYTHONHASHSEED", raising=False)
     store = FakeSnapshotStore()
     layout = SnapshotLayout(64, matcher.RESUME_KV_PREFIX, has_state=False)
-    args = ("glm", "mcsnap-x", layout, 16, 2, "sha256_cbor")
+    args = ("glm", "mcsnap-x", layout, 16, 2, "sha256_cbor", ["glm@tp_rank:0@"])
     assert register_snapshot_namespace(store, *args)
     assert store.registrations == [
         (
@@ -974,6 +1003,7 @@ def test_register_snapshot_namespace_passes_layout_and_never_raises(monkeypatch)
             "kv_prefix",
             "sha256_cbor",
             SHA256_CBOR_NONE_HASH,
+            ["glm@tp_rank:0@"],
         )
     ]
     store.register_rc = -1802
@@ -1212,6 +1242,7 @@ def test_real_master_match_ids_equal_matcher_candidates(
             "hash_block_size": hash_block_size,
             "hash_algo": "sha256_cbor",
             "none_hash": REAL_NONE_HASH.hex(),
+            "key_prefixes": [],
             "lookahead": lookahead,
             "resume": "state",
         }
