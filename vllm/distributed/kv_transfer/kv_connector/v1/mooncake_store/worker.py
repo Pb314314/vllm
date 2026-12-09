@@ -97,6 +97,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.snapshot import
     SNAPSHOT_NAMESPACE_ENV,
     SNAPSHOT_PENDING_PIN_DEFAULT_MS,
     SNAPSHOT_PENDING_PIN_ENV,
+    ProbeTiming,
     SnapshotCommitPlan,
     SnapshotCommitResult,
     SnapshotLookupInfo,
@@ -3032,10 +3033,13 @@ class LookupKeyServer:
 
         self.store_worker = store_worker
         self.running = True
+        # The arrival probe server stamps its receive/answer times.
+        stamp = path_suffix == SNAP_PROBE_PATH_SUFFIX
 
         def process_request():
             while self.running:
                 all_frames = self.socket.recv_multipart(copy=False)
+                recv_at = time.monotonic()
                 msg_type = bytes(all_frames[0])
 
                 if msg_type == LOOKUP_MSG:
@@ -3065,6 +3069,8 @@ class LookupKeyServer:
                     except Exception:
                         logger.exception("Mooncake snapshot lookup failed")
                         info = SnapshotLookupInfo(error=True)
+                    if stamp:
+                        info.srv_recv, info.srv_done = recv_at, time.monotonic()
                     self.socket.send(info.encode())
 
                 elif msg_type == SNAP_COMMIT_MSG:
@@ -3235,10 +3241,14 @@ class LookupKeyClient:
         return decode_lookup_response(payload)
 
     def snapshot_probe(
-        self, num_tokens: int, block_hashes: list[BlockHash]
+        self,
+        num_tokens: int,
+        block_hashes: list[BlockHash],
+        timing: ProbeTiming | None = None,
     ) -> Future[SnapshotLookupInfo] | None:
         """Droppable snapshot lookup (the router sidecar's view at arrival)
-        on its own connection; None when dropped because probes back up."""
+        on its own connection; None when dropped because probes back up.
+        `timing` gets the probe's phase times."""
         if self._probe_channel is None:
             self._probe_channel = _SnapshotRpcChannel(
                 self._rpc_path + SNAP_PROBE_PATH_SUFFIX, max_pending=4
@@ -3250,9 +3260,12 @@ class LookupKeyClient:
             hash_len.to_bytes(2, byteorder="big"),
             b"".join(block_hashes),
         )
-        return self._probe_channel.submit(
-            frames, self._lookup_timeout_s, SnapshotLookupInfo.decode
+        future = self._probe_channel.submit(
+            frames, self._lookup_timeout_s, SnapshotLookupInfo.decode, timing
         )
+        if future is not None and timing is not None:
+            future.add_done_callback(timing.on_done)
+        return future
 
     def snapshot_commit_async(
         self, plan: SnapshotCommitPlan, block_hashes: list[BlockHash]
@@ -3423,19 +3436,27 @@ class _SnapshotRpcChannel:
         if remaining_ms <= 0 or not self.socket.poll(remaining_ms, event):
             raise TimeoutError("Mooncake snapshot RPC timed out")
 
-    def _call(self, frames: Sequence[bytes], timeout_s: float, decode):
+    def _call(self, frames: Sequence[bytes], timeout_s: float, decode, timing=None):
+        # The timeout runs from when the call starts, not when it was queued.
         deadline = time.monotonic() + timeout_s
+        if timing is not None:
+            timing.start = time.monotonic()
         self._wait(zmq.POLLOUT, deadline)
         self.socket.send_multipart(frames, copy=False, flags=zmq.NOBLOCK)
+        if timing is not None:
+            timing.sent = time.monotonic()
         self._wait(zmq.POLLIN, deadline)
-        return decode(self.socket.recv(flags=zmq.NOBLOCK))
+        payload = self.socket.recv(flags=zmq.NOBLOCK)
+        if timing is not None:
+            timing.recv = time.monotonic()
+        return decode(payload)
 
-    def submit(self, frames: Sequence[bytes], timeout_s: float, decode):
+    def submit(self, frames: Sequence[bytes], timeout_s: float, decode, timing=None):
         slots = self._slots
         if slots is not None and not slots.acquire(blocking=False):
             return None
         try:
-            future = self.executor.submit(self._call, frames, timeout_s, decode)
+            future = self.executor.submit(self._call, frames, timeout_s, decode, timing)
         except RuntimeError:
             if slots is not None:
                 slots.release()

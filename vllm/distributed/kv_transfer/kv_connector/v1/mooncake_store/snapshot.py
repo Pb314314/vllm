@@ -105,20 +105,26 @@ class SnapshotLookupInfo:
     ids_checked: int = 0
     latency_us: int = 0
     error: bool = False
+    # Probe server only: when it received the request and sent the answer
+    # (`time.monotonic()`, comparable across processes on the host).
+    srv_recv: float = 0.0
+    srv_done: float = 0.0
 
     def parent_below(self, m: int) -> int:
         return max((p for p, s in self.statuses.items() if p < m and s >= 1), default=0)
 
     def encode(self) -> bytes:
-        return json.dumps(
-            {
-                "hit": self.hit,
-                "st": sorted(self.statuses.items()),
-                "n": self.ids_checked,
-                "us": self.latency_us,
-                "err": self.error,
-            }
-        ).encode()
+        d: dict[str, Any] = {
+            "hit": self.hit,
+            "st": sorted(self.statuses.items()),
+            "n": self.ids_checked,
+            "us": self.latency_us,
+            "err": self.error,
+        }
+        if self.srv_recv:
+            d["rt"] = self.srv_recv
+            d["dt"] = self.srv_done
+        return json.dumps(d).encode()
 
     @classmethod
     def decode(cls, payload: bytes) -> "SnapshotLookupInfo":
@@ -129,7 +135,64 @@ class SnapshotLookupInfo:
             ids_checked=int(d["n"]),
             latency_us=int(d["us"]),
             error=bool(d["err"]),
+            srv_recv=float(d.get("rt", 0.0)),
+            srv_done=float(d.get("dt", 0.0)),
         )
+
+
+@dataclass(slots=True)
+class ProbeTiming:
+    """Times of one arrival probe (`time.monotonic()` seconds; one clock for
+    every process on the host). 0 means the step was not reached."""
+
+    submit: float
+    start: float = 0.0  # the probe channel's thread picked it up
+    sent: float = 0.0
+    srv_recv: float = 0.0  # the rank 0 probe server received it
+    srv_done: float = 0.0  # ... and answered
+    rpc_us: int = -1  # master `snapshot_lookup` time inside the server
+    recv: float = 0.0  # the channel received the answer
+    done: float = 0.0  # the future completed
+    # ok | timeout | rpc_error | dropped, once known.
+    outcome: str = ""
+    error: str = ""
+
+    def on_done(self, future: Any) -> None:
+        self.done = time.monotonic()
+        self.outcome, self.error = probe_outcome(future)
+        if self.outcome == "ok" or self.error == "master":
+            info = future.result()
+            self.srv_recv, self.srv_done = info.srv_recv, info.srv_done
+            self.rpc_us = info.latency_us
+
+    def format(self, lookup_at: float | None) -> str:
+        def ms(a: float, b: float) -> str:
+            return f"{(b - a) * 1e3:.2f}" if a and b else "-"
+
+        return (
+            f"probe_done_ms={ms(self.submit, self.done)} "
+            f"lookup_at_ms={ms(self.submit, lookup_at or 0.0)} "
+            f"probe_q_ms={ms(self.submit, self.start)} "
+            f"probe_to_srv_ms={ms(self.sent, self.srv_recv)} "
+            f"probe_srv_ms={ms(self.srv_recv, self.srv_done)} "
+            f"probe_rpc_ms={self.rpc_us / 1e3 if self.rpc_us >= 0 else '-'} "
+            f"probe_from_srv_ms={ms(self.srv_done, self.recv)} "
+            f"probe_cb_ms={ms(self.recv, self.done)}"
+        )
+
+
+def probe_outcome(future: Any) -> tuple[str, str]:
+    """`(outcome, error)` of a finished probe future."""
+    if future.cancelled():
+        return "rpc_error", "cancelled"
+    exc = future.exception()
+    if isinstance(exc, TimeoutError):
+        return "timeout", ""
+    if exc is not None:
+        return "rpc_error", type(exc).__name__
+    if future.result().error:
+        return "rpc_error", "master"
+    return "ok", ""
 
 
 @dataclass(slots=True)
@@ -344,6 +407,10 @@ class SnapshotRequestRecord:
     log: bool = False
     sidecar_hit: int | None = None
     sidecar_future: Any = None
+    probe: ProbeTiming | None = None
+    # ok | timeout | rpc_error | dropped | not_done_at_lookup, at the lookup.
+    probe_outcome: str = "-"
+    lookup_at: float | None = None
     local_hit: int | None = None
     used_hit: int | None = None
     lookup: SnapshotLookupInfo | None = None
@@ -382,6 +449,8 @@ class SnapshotStats:
         self.no_save: dict[str, int] = {}
         self.lookup_us: list[float] = []
         self.ids_per_lookup: list[int] = []
+        # Arrival probe phase times (ms), per finished request.
+        self.probe_ms: dict[str, list[float]] = {}
         self._lock = threading.Lock()
         self.interval_s = float(_env_int(SNAPSHOT_STATS_INTERVAL_ENV, 60))
         self._last_log = time.monotonic()
@@ -408,6 +477,29 @@ class SnapshotStats:
             self.lookup_us.append(info.latency_us)
             self.ids_per_lookup.append(info.ids_checked)
 
+    def record_probe(self, t: ProbeTiming, lookup_at: float | None) -> None:
+        phases = {
+            "done": (t.submit, t.done),
+            "queue": (t.submit, t.start),
+            "to_srv": (t.sent, t.srv_recv),
+            "srv": (t.srv_recv, t.srv_done),
+            "from_srv": (t.srv_done, t.recv),
+            # How long after the engine's lookup a late probe finished.
+            "late": (lookup_at or 0.0, t.done if t.done > (lookup_at or 0) else 0),
+        }
+        with self._lock:
+            for name, (a, b) in phases.items():
+                if a and b:
+                    self._append(name, (b - a) * 1e3)
+            if t.rpc_us >= 0:
+                self._append("rpc", t.rpc_us / 1e3)
+
+    def _append(self, name: str, value: float) -> None:
+        values = self.probe_ms.setdefault(name, [])
+        if len(values) >= self._MAX_SAMPLES:
+            del values[: self._MAX_SAMPLES // 2]
+        values.append(value)
+
     def format(self) -> str:
         """One line of cumulative counters.
 
@@ -417,6 +509,10 @@ class SnapshotStats:
         `tokens_loaded` counts tokens of loads that completed without error.
         `sidecar_*` compare the arrival probe's m* with the m* used at
         schedule time (deeper/shallower: the used one is deeper/shallower).
+        `probe_errors` = `probe_timeout` + `probe_rpc_error` +
+        `probe_not_done_at_lookup` (probe outcome when the engine's own lookup
+        result arrived); `probe_*_ms` are the probe's phases (see
+        `ProbeTiming.format`).
         """
         with self._lock:
             c = dict(self.counters)
@@ -424,7 +520,15 @@ class SnapshotStats:
             ids = list(self.ids_per_lookup)
             rejects = dict(self.commit_rejects)
             no_save = dict(self.no_save)
+            probe_ms = {k: list(v) for k, v in self.probe_ms.items()}
         g = c.get
+        probe_lat = " ".join(
+            f"probe_{k}_ms_p50={_percentile(v, 0.5):.2f} "
+            f"probe_{k}_ms_p99={_percentile(v, 0.99):.2f} "
+            f"probe_{k}_ms_max={max(v):.2f}"
+            for k, v in sorted(probe_ms.items())
+            if v
+        )
         return (
             f"commits_ok={g('commits_ok', 0)} commits_retry_ok="
             f"{g('commits_retry_ok', 0)} commits_exists={g('commits_exists', 0)} "
@@ -449,10 +553,15 @@ class SnapshotStats:
             f"tokens_loaded={g('tokens_loaded', 0)} "
             f"probes={g('probes', 0)} probe_dropped={g('probe_dropped', 0)} "
             f"probe_errors={g('probe_errors', 0)} "
+            f"probe_ok={g('probe_ok', 0)} probe_timeout={g('probe_timeout', 0)} "
+            f"probe_rpc_error={g('probe_rpc_error', 0)} "
+            f"probe_not_done_at_lookup={g('probe_not_done_at_lookup', 0)} "
+            f"probe_submit_error={g('probe_submit_error', 0)} "
             f"sidecar_match={g('sidecar_match', 0)} "
             f"sidecar_mismatch={g('sidecar_mismatch', 0)} "
             f"sidecar_used_deeper={g('sidecar_used_deeper', 0)} "
             f"sidecar_used_shallower={g('sidecar_used_shallower', 0)}"
+            + (f" {probe_lat}" if probe_lat else "")
         )
 
     def maybe_log(self, force: bool = False) -> None:
@@ -473,4 +582,11 @@ def format_request_record(rec: SnapshotRequestRecord) -> str:
         f"save_m={rec.save_m} parent_m={rec.parent_m} save={rec.save_note} "
         f"keys_written={rec.keys_written} keys_skipped={rec.keys_skipped} "
         f"state_written={rec.state_written} commit={rec.commit}"
+        + (
+            f" probe={rec.probe_outcome} probe_final={rec.probe.outcome or '-'}"
+            f"{'/' + rec.probe.error if rec.probe.error else ''} "
+            f"{rec.probe.format(rec.lookup_at)}"
+            if rec.probe is not None
+            else ""
+        )
     )

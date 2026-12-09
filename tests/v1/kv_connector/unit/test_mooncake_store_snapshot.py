@@ -5,6 +5,7 @@ against an in-memory fake of the Mooncake snapshot-tree API."""
 
 import subprocess
 import sys
+import time
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,9 +35,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler impor
     _SnapshotState,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.snapshot import (
+    ProbeTiming,
     SnapshotCommitPlan,
     SnapshotCommitResult,
     SnapshotLookupInfo,
+    format_request_record,
     run_snapshot_commit,
 )
 from vllm.v1.core.kv_cache_utils import BlockHash
@@ -287,7 +290,7 @@ class _SnapClient:
         info = self.info or SnapshotLookupInfo()
         return MooncakeLookupResult(info.hit, snapshot=info)
 
-    def snapshot_probe(self, num_tokens, block_hashes):
+    def snapshot_probe(self, num_tokens, block_hashes, timing=None):
         future: Future = Future()
         future.set_result(self.info or SnapshotLookupInfo())
         return future
@@ -507,6 +510,161 @@ def test_lookup_hit_loads_from_local_hit_to_snapshot():
     scheduler.get_num_new_matched_tokens(request, 16)
     scheduler.get_num_new_matched_tokens(request, 16)
     assert scheduler._snap.stats.counters["lookups"] == 2
+
+
+def _probe_future(kind: str) -> Future | None:
+    if kind == "dropped":
+        return None
+    future: Future = Future()
+    if kind == "ok":
+        future.set_result(SnapshotLookupInfo(hit=32, statuses={32: 2}))
+    elif kind == "timeout":
+        future.set_exception(TimeoutError("Mooncake snapshot RPC timed out"))
+    elif kind == "zmq_error":
+        future.set_exception(RuntimeError("socket closed"))
+    elif kind == "master_error":
+        future.set_result(SnapshotLookupInfo(error=True))
+    return future  # "pending": never completes before the lookup
+
+
+@pytest.mark.parametrize(
+    "kind,outcome,counter",
+    [
+        ("ok", "ok", "probe_ok"),
+        ("timeout", "timeout", "probe_timeout"),
+        ("zmq_error", "rpc_error", "probe_rpc_error"),
+        ("master_error", "rpc_error", "probe_rpc_error"),
+        ("pending", "not_done_at_lookup", "probe_not_done_at_lookup"),
+        ("dropped", "dropped", "probe_dropped"),
+    ],
+)
+def test_arrival_probe_outcome_is_split_by_cause(kind, outcome, counter):
+    """An unanswered probe says why: timed out, failed, dropped, or simply not
+    finished when the engine's own lookup arrived."""
+    info = SnapshotLookupInfo(hit=32, statuses={32: 2}, ids_checked=3)
+    scheduler = _snapshot_scheduler(info=info)
+    future = _probe_future(kind)
+
+    def probe(num_tokens, block_hashes, timing):
+        if future is not None:
+            future.add_done_callback(timing.on_done)
+        return future
+
+    scheduler.client.snapshot_probe = probe
+    scheduler._snap.probe = True
+    request = SimpleNamespace(
+        request_id="req-0",
+        num_tokens=50,
+        num_prompt_tokens=50,
+        block_hashes=_hashes(3),
+        skip_reading_external_kv=False,
+    )
+    scheduler._snapshot_on_arrival(request)
+    scheduler.get_num_new_matched_tokens(request, 0)
+    rec = scheduler._snap.records["req-0"]
+    counters = scheduler._snap.stats.counters
+    assert rec.probe_outcome == outcome
+    assert counters[counter] == 1
+    assert counters.get("probe_errors", 0) == (
+        1 if outcome in ("timeout", "rpc_error", "not_done_at_lookup") else 0
+    )
+    assert rec.sidecar_hit == (32 if outcome == "ok" else None)
+    line = format_request_record(rec)
+    assert f"probe={outcome} " in line
+    if kind == "pending":
+        # The late answer still reaches the record for the log line.
+        assert "probe_final=- " in line
+        future.set_result(info)
+        assert rec.probe.outcome == "ok" and rec.probe.done >= rec.lookup_at
+        assert "probe_final=ok " in format_request_record(rec)
+
+
+def test_probe_channel_times_each_phase(tmp_path):
+    """The probe server stamps receive/answer times, so a late probe can be
+    split into channel queueing, the trip to rank 0, the master RPC, and the
+    way back."""
+    import threading
+
+    import zmq
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
+        worker as worker_mod,
+    )
+
+    path = f"ipc://{tmp_path}/lookup"
+    release = threading.Event()
+
+    class _Worker:
+        def snapshot_lookup(self, num_tokens, block_hashes):
+            release.wait(5)
+            return SnapshotLookupInfo(hit=16, statuses={16: 2}, latency_us=1500)
+
+    cfg = SimpleNamespace()
+    orig = worker_mod.get_zmq_rpc_path_lookup
+    worker_mod.get_zmq_rpc_path_lookup = lambda _: path
+    try:
+        servers = [
+            worker_mod.LookupKeyServer(_Worker(), cfg, suffix)
+            for suffix in ("", worker_mod.SNAP_PROBE_PATH_SUFFIX)
+        ]
+    finally:
+        worker_mod.get_zmq_rpc_path_lookup = orig
+    client = object.__new__(worker_mod.LookupKeyClient)
+    client._probe_channel = None
+    client._rpc_path = path
+    client._lookup_timeout_s = 5.0
+    try:
+        timings = [ProbeTiming(time.monotonic()) for _ in range(5)]
+        futures = [client.snapshot_probe(20, _hashes(1), t) for t in timings]
+        # One channel thread, at most 4 pending: the fifth is dropped.
+        assert futures[4] is None
+        release.set()
+        for f in futures[:4]:
+            assert f.result(5).hit == 16
+        for t in timings[:4]:
+            assert t.outcome == "ok" and t.rpc_us == 1500
+            assert t.submit <= t.start <= t.sent <= t.srv_recv <= t.srv_done
+            assert t.srv_done <= t.recv <= t.done
+        # Probes queue behind each other in the channel thread.
+        assert timings[3].start >= timings[0].recv
+        # Only the probe server stamps its answers.
+        main = zmq.Context.instance().socket(zmq.REQ)
+        main.connect(path)
+        main.send_multipart(
+            [
+                worker_mod.SNAP_LOOKUP_MSG,
+                (20).to_bytes(4, "big"),
+                (4).to_bytes(2, "big"),
+                b"".join(_hashes(1)),
+            ]
+        )
+        assert main.poll(5000)
+        assert SnapshotLookupInfo.decode(main.recv()).srv_recv == 0.0
+        main.close(linger=0)
+    finally:
+        client._probe_channel.close()
+        for server in servers:
+            server.running = False
+            server.close()
+
+
+def test_probe_channel_timeout_is_reported_as_timeout(tmp_path):
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
+        worker as worker_mod,
+    )
+
+    # Nothing serves the socket: the call times out.
+    channel = worker_mod._SnapshotRpcChannel(f"ipc://{tmp_path}/none", max_pending=4)
+    timing = ProbeTiming(time.monotonic())
+    future = channel.submit(
+        [worker_mod.SNAP_LOOKUP_MSG], 0.05, SnapshotLookupInfo.decode, timing
+    )
+    future.add_done_callback(timing.on_done)
+    with pytest.raises(TimeoutError):
+        future.result(5)
+    assert (timing.outcome, timing.recv) == ("timeout", 0.0)
+    assert timing.sent > 0 and timing.done - timing.start >= 0.04
+    channel.close()
 
 
 # ----------------------------------------------------------------------------

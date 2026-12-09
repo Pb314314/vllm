@@ -7,6 +7,7 @@
 
 import contextlib
 import os
+import time
 from collections.abc import Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -32,11 +33,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.snapshot import (  # noqa: E501
     SNAPSHOT_LOG_ENV,
     SNAPSHOT_PROBE_ENV,
+    ProbeTiming,
     SnapshotCommitPlan,
     SnapshotCommitResult,
     SnapshotRequestRecord,
     SnapshotStats,
     format_request_record,
+    probe_outcome,
     snapshot_enabled,
     snapshot_granularity,
 )
@@ -168,6 +171,8 @@ class _SnapshotState:
         if not rec.finished or rec.commit_pending:
             return
         self.records.pop(rec.req_id, None)
+        if rec.probe is not None:
+            self.stats.record_probe(rec.probe, rec.lookup_at)
         if rec.log and not rec.logged:
             rec.logged = True
             logger.info("Mooncake snapshot req: %s", format_request_record(rec))
@@ -952,12 +957,19 @@ class MooncakeStoreScheduler:
             and request.block_hashes
             and request.num_tokens > snap.granularity
         ):
+            rec.probe = timing = ProbeTiming(time.monotonic())
             try:
                 rec.sidecar_future = self.client.snapshot_probe(
-                    request.num_tokens, request.block_hashes
+                    request.num_tokens, request.block_hashes, timing
                 )
-            except Exception:
+                if rec.sidecar_future is None:
+                    timing.outcome = "dropped"
+            except Exception as e:
                 rec.sidecar_future = None
+                timing.outcome, timing.error = "rpc_error", type(e).__name__
+                snap.stats.add("probe_submit_error")
+            if rec.sidecar_future is None:
+                rec.probe_outcome = timing.outcome
             snap.stats.add("probes" if rec.sidecar_future else "probe_dropped")
 
     def _snapshot_on_lookup(
@@ -988,21 +1000,26 @@ class MooncakeStoreScheduler:
         future = rec.sidecar_future
         if future is not None:
             rec.sidecar_future = None
+            rec.lookup_at = time.monotonic()
             sidecar: int | None = None
-            if future.done():
-                try:
-                    probe = future.result(timeout=0)
-                    if not probe.error:
-                        sidecar = probe.hit
-                except Exception:
-                    sidecar = None
+            if not future.done():
+                outcome = "not_done_at_lookup"
+            else:
+                # Not from the timing: its done callback may not have run yet.
+                outcome, _ = probe_outcome(future)
+                if outcome == "ok":
+                    sidecar = future.result().hit
+            rec.probe_outcome = outcome
             rec.sidecar_hit = sidecar
             used = lookup_result.hit_length
             if sidecar is None:
                 snap.stats.add("probe_errors")
+                snap.stats.add(f"probe_{outcome}")
             elif sidecar == used:
+                snap.stats.add("probe_ok")
                 snap.stats.add("sidecar_match")
             else:
+                snap.stats.add("probe_ok")
                 snap.stats.add("sidecar_mismatch")
                 snap.stats.add(
                     "sidecar_used_deeper"
