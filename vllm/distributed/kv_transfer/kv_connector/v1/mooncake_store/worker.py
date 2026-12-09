@@ -101,9 +101,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.snapshot import
     SnapshotCommitPlan,
     SnapshotCommitResult,
     SnapshotLookupInfo,
+    register_snapshot_namespace,
     run_snapshot_commit,
     snapshot_enabled,
-    snapshot_granularity,
+    snapshot_layout,
+    snapshot_model_key,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service import (
     MooncakeStoreService,
@@ -1869,7 +1871,7 @@ class MooncakeStoreWorker:
         self.snapshot_mode = snapshot_enabled()
         self._snapshot_servers: list[LookupKeyServer] = []
         if self.snapshot_mode:
-            self._init_snapshot_mode()
+            self._init_snapshot_mode(snapshot_model_key(extra_config, model_config))
             if vllm_config.parallel_config.rank == 0:
                 # Commits and arrival probes get their own sockets and server
                 # threads so they never queue in front of a real lookup.
@@ -2621,23 +2623,30 @@ class MooncakeStoreWorker:
     # Snapshot mode (rank 0 serves these for the scheduler)
     # ------------------------------------------------------------------
 
-    def _init_snapshot_mode(self) -> None:
+    def _init_snapshot_mode(self, model_key: str) -> None:
         missing = [name for name in SNAPSHOT_API if not hasattr(self.store, name)]
         if missing:
             raise RuntimeError(
                 "VLLM_MOONCAKE_STORE_SNAPSHOT=1 needs a Mooncake build with the "
                 f"snapshot API; this MooncakeDistributedStore lacks {missing}"
             )
-        if not self.coord.mamba_group_ids:
-            raise ValueError(
-                "Mooncake snapshot mode needs a model with Mamba-style state "
-                "groups (a snapshot is a state plus its KV prefix)"
-            )
-        self.snapshot_granularity = snapshot_granularity(
+        self.snapshot_layout = snapshot_layout(
+            [g.block_size for g in self.coord.kv_cache_groups],
+            bool(self.coord.mamba_group_ids),
+            self.coord.all_full_attention,
             self._kv_cache_config.cache_hit_alignment_tokens,
             self.block_size,
             self.hash_block_size,
         )
+        if self.snapshot_layout.kv_prefix and not hasattr(
+            self.store, "snapshot_register"
+        ):
+            raise RuntimeError(
+                "Mooncake snapshot mode for a full-attention model needs a "
+                "Mooncake build with snapshot_register and commit aliases"
+            )
+        self.snapshot_granularity = self.snapshot_layout.granularity
+        self.snapshot_model_key = model_key
         override = os.environ.get(SNAPSHOT_NAMESPACE_ENV)
         if override:
             self.snapshot_namespace = override
@@ -2657,9 +2666,20 @@ class MooncakeStoreWorker:
         if self.tp_rank == 0 and self.pp_rank == 0:
             logger.info(
                 "Mooncake snapshot mode: namespace=%s granularity=%d "
-                "hash_block_size=%d num_hash_lookahead_tokens=%d",
+                "hash_block_size=%d num_hash_lookahead_tokens=%d resume=%s "
+                "model_key=%s",
                 self.snapshot_namespace,
                 self.snapshot_granularity,
+                self.hash_block_size,
+                self.coord.num_hash_lookahead_tokens,
+                self.snapshot_layout.resume,
+                model_key,
+            )
+            register_snapshot_namespace(
+                self.store,
+                model_key,
+                self.snapshot_namespace,
+                self.snapshot_layout,
                 self.hash_block_size,
                 self.coord.num_hash_lookahead_tokens,
             )
@@ -2714,7 +2734,9 @@ class MooncakeStoreWorker:
                 ids_checked=len(cands), latency_us=latency_us, error=True
             )
         return SnapshotLookupInfo(
-            hit=snapshot_matcher.deepest(cands, statuses),
+            hit=snapshot_matcher.deepest(
+                cands, statuses, min_status=self.snapshot_layout.min_status
+            ),
             statuses=snapshot_matcher.statuses_by_position(cands, statuses),
             ids_checked=len(cands),
             latency_us=latency_us,
@@ -2749,6 +2771,7 @@ class MooncakeStoreWorker:
             self.snapshot_granularity,
             self.snapshot_namespace,
             self._snapshot_keys,
+            self.snapshot_layout,
         )
 
     def lookup(

@@ -11,12 +11,24 @@ lists only the KV keys added since its parent (its delta) and its state keys.
   rank reports success the scheduler commits the node through worker rank 0.
 - Lookup: one `snapshot_lookup` over the request's candidate ids, deepest
   first (`snapshot_matcher`); the first loadable id is the hit.
+- Router: at startup the engine registers its namespace under a model key
+  (`snapshot_model_key`, default the served model name), so a router can ask
+  the master `snapshot_match(model_key, block_hashes, num_tokens)`.
+
+Resume rule (`SnapshotLayout`): models with Mamba state are `state` (nodes
+carry state objects). Models with only full-attention groups are `kv_prefix`:
+nodes carry delta KV only, list the checkpoints they cover as aliases, and
+checkpoints are block-aligned in every group. Models with sliding-window (or
+other non-full-attention) groups but no Mamba state are `state` with no state
+objects: a resume point needs the window blocks right before it, which are
+held only at committed positions.
 
 This module holds what the scheduler and worker rank 0 share: wire payloads,
 key expansion, the commit/retry/cleanup procedure, and the counters.
 """
 
 import json
+import math
 import os
 import threading
 import time
@@ -55,6 +67,11 @@ _COMMIT_REASONS = {
     -704: "key_missing",
     -600: "invalid_params",
 }
+_REGISTER_REASONS = {
+    -1802: "namespace registered with other parameters, or another "
+    "hash_block_size under this model key",
+    -600: "invalid parameters or registry full",
+}
 
 
 def snapshot_enabled() -> bool:
@@ -88,6 +105,120 @@ def snapshot_granularity(
 
 def commit_reason(rc: int) -> str:
     return _COMMIT_REASONS.get(rc, f"rc{rc}")
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotLayout:
+    """Checkpoint spacing and resume rule of an engine's snapshots."""
+
+    granularity: int
+    resume: str = matcher.RESUME_STATE
+    # Whether nodes carry state objects (Mamba groups).
+    has_state: bool = True
+
+    @property
+    def kv_prefix(self) -> bool:
+        return self.resume == matcher.RESUME_KV_PREFIX
+
+    @property
+    def min_status(self) -> int:
+        return matcher.min_resume_status(self.resume)
+
+
+def snapshot_layout(
+    group_block_sizes: Sequence[int],
+    has_mamba: bool,
+    all_full_attention: bool,
+    cache_hit_alignment_tokens: int | None,
+    scheduler_block_size: int,
+    hash_block_size: int,
+) -> SnapshotLayout:
+    """The layout both the scheduler and the workers derive.
+
+    `group_block_sizes` are the prefix-cacheable groups' block sizes. A
+    kv_prefix checkpoint is aligned to every group's block so that each one is
+    a full-block boundary (a mid-block position would need a partial-block key
+    only a node at that very position writes).
+    """
+    gran = snapshot_granularity(
+        cache_hit_alignment_tokens, scheduler_block_size, hash_block_size
+    )
+    if has_mamba:
+        return SnapshotLayout(gran)
+    if all_full_attention:
+        return SnapshotLayout(
+            math.lcm(gran, *group_block_sizes),
+            matcher.RESUME_KV_PREFIX,
+            has_state=False,
+        )
+    return SnapshotLayout(gran, has_state=False)
+
+
+def snapshot_model_key(extra_config: dict[str, Any], model_config: Any) -> str:
+    """The key routers match this engine's snapshots under:
+    `kv_connector_extra_config["snapshot_model_key"]`, else the served model
+    name."""
+    key = extra_config.get("snapshot_model_key")
+    if key:
+        return str(key)
+    served = model_config.served_model_name or model_config.model
+    return str(served[0] if isinstance(served, (list, tuple)) else served)
+
+
+def register_snapshot_namespace(
+    store: Any,
+    model_key: str,
+    namespace: str,
+    layout: SnapshotLayout,
+    hash_block_size: int,
+    num_hash_lookahead_tokens: int,
+) -> bool:
+    """Register `namespace` under `model_key` for router matches. Failures
+    are logged, never raised: the engine's own lookups do not depend on it."""
+    register = getattr(store, "snapshot_register", None)
+    if register is None:
+        logger.warning(
+            "Mooncake snapshot: this Mooncake build has no snapshot_register; "
+            "routers cannot snapshot_match model_key=%s",
+            model_key,
+        )
+        return False
+    try:
+        rc = int(
+            register(
+                model_key,
+                namespace,
+                layout.granularity,
+                hash_block_size,
+                num_hash_lookahead_tokens,
+                layout.resume,
+            )
+        )
+    except Exception as e:
+        logger.warning("Mooncake snapshot_register failed: %s", e)
+        return False
+    if rc != 0:
+        logger.error(
+            "Mooncake snapshot_register(model_key=%s, namespace=%s, "
+            "granularity=%d, hash_block_size=%d, lookahead=%d, resume=%s) "
+            "returned %d (%s); routers cannot snapshot_match this engine",
+            model_key,
+            namespace,
+            layout.granularity,
+            hash_block_size,
+            num_hash_lookahead_tokens,
+            layout.resume,
+            rc,
+            _REGISTER_REASONS.get(rc, "error"),
+        )
+        return False
+    logger.info(
+        "Mooncake snapshot namespace registered: model_key=%s namespace=%s resume=%s",
+        model_key,
+        namespace,
+        layout.resume,
+    )
+    return True
 
 
 # ----------------------------------------------------------------------------
@@ -301,13 +432,18 @@ def run_snapshot_commit(
     granularity: int,
     namespace: str,
     expand: KeyExpander,
+    layout: SnapshotLayout | None = None,
 ) -> SnapshotCommitResult:
     """Commit `plan` on the Mooncake master.
 
     On a reject, look the candidates up once more, re-pick the parent (and
     notice a node that appeared at `m`), and retry once. If that fails too, or
     the plan is a cleanup, best-effort remove the keys this request wrote.
+    A kv_prefix node lists the checkpoints its delta covers as aliases.
     """
+    if layout is None:
+        layout = SnapshotLayout(granularity)
+    loadable = layout.min_status
 
     def node_id(pos: int) -> str:
         return matcher.snapshot_id(namespace, block_hashes[pos // hash_block_size - 1])
@@ -316,7 +452,7 @@ def run_snapshot_commit(
     state_keys = _expand(plan.state, block_hashes, expand)
 
     def attempt(parent_m: int, status_at_m: int) -> tuple[int, list[str], str]:
-        if status_at_m >= matcher.SNAP_LOADABLE:
+        if status_at_m >= loadable:
             return 0, [], ""
         if status_at_m == matcher.SNAP_KV_ONLY:
             # The node exists without state: only the state is attached.
@@ -327,11 +463,22 @@ def run_snapshot_commit(
                 [(g, n) for g, n in plan.kv if n > parent_m], block_hashes, expand
             )
             parent = node_id(parent_m) if parent_m > 0 else ""
-        rc = int(store.snapshot_commit(sid, parent, keys, state_keys, ""))
+        if layout.kv_prefix:
+            aliases = [
+                node_id(p)
+                for p in matcher.alias_positions(parent_m, plan.m, granularity)
+            ]
+            rc = int(
+                store.snapshot_commit(
+                    sid, parent, keys, state_keys, "", aliases=aliases
+                )
+            )
+        else:
+            rc = int(store.snapshot_commit(sid, parent, keys, state_keys, ""))
         return rc, keys, parent
 
     result = SnapshotCommitResult("put_failed", "put_failed", plan.parent_m)
-    if plan.commit and not state_keys:
+    if plan.commit and layout.has_state and not state_keys:
         # The master marks a node with no state keys loadable; a hybrid
         # snapshot without its state must never become one.
         result = SnapshotCommitResult("rejected", "no_state_keys", plan.parent_m)
@@ -339,7 +486,7 @@ def run_snapshot_commit(
         rc, keys, _ = attempt(plan.parent_m, plan.status_at_m)
         if rc == 0:
             return SnapshotCommitResult(
-                "exists" if plan.status_at_m >= matcher.SNAP_LOADABLE else "ok",
+                "exists" if plan.status_at_m >= loadable else "ok",
                 "",
                 plan.parent_m,
                 len(keys),
@@ -363,7 +510,7 @@ def run_snapshot_commit(
             rc2, keys2, _ = attempt(parent_m, status_at_m)
             if rc2 == 0:
                 return SnapshotCommitResult(
-                    "exists" if status_at_m >= matcher.SNAP_LOADABLE else "ok_retry",
+                    "exists" if status_at_m >= loadable else "ok_retry",
                     first_reason,
                     parent_m,
                     len(keys2),

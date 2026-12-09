@@ -144,6 +144,15 @@ class MooncakeStoreCoordinator:
             ),
         )
 
+    @property
+    def all_full_attention(self) -> bool:
+        """Whether every prefix-cacheable group is full attention (no Mamba,
+        sliding-window or chunked-local group)."""
+        return all(
+            issubclass(g.manager_cls, FullAttentionManager)
+            for g in self.kv_cache_groups
+        )
+
     def align_lookup_length(self, length: int) -> int:
         alignment = (
             self.hash_block_size

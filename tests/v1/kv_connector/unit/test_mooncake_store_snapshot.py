@@ -38,9 +38,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.snapshot import
     ProbeTiming,
     SnapshotCommitPlan,
     SnapshotCommitResult,
+    SnapshotLayout,
     SnapshotLookupInfo,
     format_request_record,
+    register_snapshot_namespace,
     run_snapshot_commit,
+    snapshot_layout,
+    snapshot_model_key,
 )
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import KVConnectorBlockState
@@ -61,6 +65,11 @@ class FakeSnapshotStore:
         self.commits: list[tuple[str, str, list[str], list[str]]] = []
         self.lookups: list[list[str]] = []
         self.removed: list[str] = []
+        # kv_prefix aliases: alias id -> node id; per-node alias lists.
+        self.aliases: dict[str, str] = {}
+        self.commit_aliases: dict[str, list[str]] = {}
+        self.registrations: list[tuple] = []
+        self.register_rc = 0
 
     # Object API
     def batch_is_exist(self, keys):
@@ -79,8 +88,13 @@ class FakeSnapshotStore:
         return out
 
     # Snapshot API
-    def snapshot_commit(self, id, parent, keys, state_keys, meta=""):
+    def snapshot_commit(self, id, parent, keys, state_keys, meta="", aliases=()):
         self.commits.append((id, parent, list(keys), list(state_keys)))
+        if aliases:
+            self.commit_aliases[id] = list(aliases)
+        parent = (
+            self.aliases.get(parent, parent) if parent not in self.nodes else parent
+        )
         node = self.nodes.get(id)
         if node is not None:
             if node[2] is None:
@@ -93,6 +107,8 @@ class FakeSnapshotStore:
         if any(k not in self.objects for k in [*keys, *state_keys]):
             return KEY_MISSING
         self.nodes[id] = (parent, list(keys), list(state_keys))
+        for alias in aliases:
+            self.aliases.setdefault(alias, id)
         return 0
 
     def _loadable(self, node_id: str) -> bool:
@@ -110,6 +126,7 @@ class FakeSnapshotStore:
         self.lookups.append(list(ids))
         out = []
         for node_id in ids:
+            node_id = self.aliases.get(node_id, node_id)
             if node_id not in self.nodes:
                 out.append(0)
             else:
@@ -124,6 +141,14 @@ class FakeSnapshotStore:
 
     def snapshot_stats(self):
         return {"nodes": len(self.nodes)}
+
+    def snapshot_register(
+        self, model_key, namespace, granularity, hash_block_size, lookahead, resume
+    ):
+        self.registrations.append(
+            (model_key, namespace, granularity, hash_block_size, lookahead, resume)
+        )
+        return self.register_rc
 
     def drop_state(self, node_id: str) -> None:
         parent, keys, _ = self.nodes[node_id]
@@ -861,3 +886,274 @@ def test_real_master_commit_lookup_retry_cleanup(real_store):
     # A plan without state keys is never committed (it would be loadable).
     empty = SnapshotCommitPlan("r", 16, 0, 0, [(0, 16)], [], [])
     assert commit(empty, hs2).reason == "no_state_keys"
+
+
+# ----------------------------------------------------------------------------
+# Router registration and the kv_prefix (full attention) resume rule
+# ----------------------------------------------------------------------------
+
+
+def test_snapshot_layout_resume_rules():
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (  # noqa: E501
+        MooncakeStoreCoordinator,
+    )
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+        SlidingWindowManager,
+    )
+
+    def coord(*managers):
+        c = object.__new__(MooncakeStoreCoordinator)
+        c.kv_cache_groups = [SimpleNamespace(manager_cls=m) for m in managers]
+        return c
+
+    assert coord(FullAttentionManager, FullAttentionManager).all_full_attention
+    assert not coord(FullAttentionManager, MambaManager).all_full_attention
+    assert not coord(FullAttentionManager, SlidingWindowManager).all_full_attention
+
+    # Hybrid (Mamba), also with a prefix match unit below the block: unchanged.
+    assert snapshot_layout([16, 16], True, False, None, 16, 16) == SnapshotLayout(16)
+    assert snapshot_layout([16, 16], True, False, 4, 16, 4) == SnapshotLayout(4)
+    # Full attention: kv_prefix, checkpoints on every group's block boundary.
+    dense = snapshot_layout([16], False, True, None, 16, 16)
+    assert (dense.granularity, dense.resume, dense.has_state) == (
+        16,
+        matcher.RESUME_KV_PREFIX,
+        False,
+    )
+    assert dense.min_status == matcher.SNAP_KV_ONLY
+    assert snapshot_layout([16], False, True, 8, 16, 8).granularity == 16
+    # Sliding window without Mamba: state-style points, no state objects.
+    swa = snapshot_layout([16, 16], False, False, None, 16, 16)
+    assert (swa.resume, swa.has_state, swa.min_status) == (
+        matcher.RESUME_STATE,
+        False,
+        matcher.SNAP_LOADABLE,
+    )
+
+
+def test_register_snapshot_namespace_passes_layout_and_never_raises():
+    store = FakeSnapshotStore()
+    layout = SnapshotLayout(64, matcher.RESUME_KV_PREFIX, has_state=False)
+    assert register_snapshot_namespace(store, "glm", "mcsnap-x", layout, 16, 2)
+    assert store.registrations == [("glm", "mcsnap-x", 64, 16, 2, "kv_prefix")]
+    store.register_rc = -1802
+    assert not register_snapshot_namespace(store, "glm", "mcsnap-x", layout, 16, 2)
+    assert not register_snapshot_namespace(object(), "glm", "ns", layout, 16, 0)
+
+    class Broken:
+        def snapshot_register(self, *args):
+            raise RuntimeError("rpc down")
+
+    assert not register_snapshot_namespace(Broken(), "glm", "ns", layout, 16, 0)
+
+
+def test_snapshot_model_key_defaults_to_served_model_name():
+    mc = SimpleNamespace(served_model_name="glm-5", model="/models/GLM")
+    assert snapshot_model_key({}, mc) == "glm-5"
+    assert snapshot_model_key({"snapshot_model_key": "pool-a"}, mc) == "pool-a"
+    mc = SimpleNamespace(served_model_name=["a", "b"], model="/m")
+    assert snapshot_model_key({}, mc) == "a"
+    mc = SimpleNamespace(served_model_name=None, model="/models/GLM")
+    assert snapshot_model_key({}, mc) == "/models/GLM"
+
+
+KV_PREFIX = SnapshotLayout(16, matcher.RESUME_KV_PREFIX, has_state=False)
+
+
+def _kv_plan(m, parent_m, **kw) -> SnapshotCommitPlan:
+    return SnapshotCommitPlan(
+        req_id="r",
+        m=m,
+        parent_m=parent_m,
+        status_at_m=kw.pop("status_at_m", 0),
+        kv=[(0, n) for n in range(16, m + 1, 16)],
+        state=[],
+        **kw,
+    )
+
+
+def test_kv_prefix_commit_lists_covered_checkpoints_as_aliases():
+    store = FakeSnapshotStore()
+    hs = _hashes(6)
+    expand = _expander()
+    for n in range(16, 97, 16):
+        store.objects.update(expand(0, n, hs))
+
+    def commit(plan, layout=KV_PREFIX):
+        return run_snapshot_commit(store, plan, hs, 16, 16, NS, expand, layout)
+
+    root = matcher.snapshot_id(NS, hs[0])
+    assert commit(_kv_plan(16, 0)).result == "ok"
+    res = commit(_kv_plan(64, 16))
+    assert (res.result, res.num_keys, res.num_state_keys) == ("ok", 3, 0)
+    sid = matcher.snapshot_id(NS, hs[3])
+    assert store.commits[-1] == (
+        sid,
+        root,
+        expand(0, 32, hs) + expand(0, 48, hs) + expand(0, 64, hs),
+        [],
+    )
+    assert store.commit_aliases[sid] == [
+        matcher.snapshot_id(NS, hs[1]),
+        matcher.snapshot_id(NS, hs[2]),
+    ]
+    # Every covered checkpoint is a resume point, KV-only nodes included.
+    cands = matcher.candidates(hs, 16, 16, NS, num_tokens=97)
+    statuses = matcher.lookup_statuses(store, cands)
+    assert matcher.deepest(cands, statuses, min_status=KV_PREFIX.min_status) == 64
+    store.drop_state(sid)
+    statuses = matcher.lookup_statuses(store, cands)
+    assert matcher.deepest(cands, statuses, min_status=KV_PREFIX.min_status) == 64
+    # A KV-only node at m already is a full resume point: nothing to commit.
+    n = len(store.commits)
+    assert commit(_kv_plan(64, 48, status_at_m=1)).result == "exists"
+    assert len(store.commits) == n
+    # Without state groups an empty state is the node; with them it is refused.
+    assert commit(_kv_plan(96, 64)).result == "ok"
+    hybrid = SnapshotLayout(16)
+    assert commit(_kv_plan(80, 64), hybrid).reason == "no_state_keys"
+
+
+def _kv_prefix_scheduler(info=None):
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (  # noqa: E501
+        MooncakeStoreCoordinator,
+    )
+
+    scheduler = _snapshot_scheduler(info=info)
+    scheduler._snap = _SnapshotState(16, KV_PREFIX)
+    scheduler._boundary_state_group_ids = frozenset()
+    scheduler._store_group_ids = (0,)
+    attention = scheduler._store_coord.kv_cache_groups[0]
+    scheduler._store_coord = MooncakeStoreCoordinator([attention], 16, 16)
+    assert scheduler._store_coord.all_full_attention
+    return scheduler
+
+
+def test_kv_prefix_save_writes_delta_kv_without_state():
+    """Full attention: the node at the prompt checkpoint holds only the KV past
+    the deepest existing node (here a KV-only one at 32); no state block."""
+    info = SnapshotLookupInfo(statuses={32: 1, 16: 2})
+    scheduler = _kv_prefix_scheduler(info)
+    _add_request(scheduler, prompt_len=70, hashes=_hashes(4), info=info)
+    tables = ([1, 2, 3, 4, 5],)
+    assert not _step(scheduler, computed=32, scheduled=16, tables=tables).requests
+    meta = _step(scheduler, computed=48, scheduled=22, tables=tables)
+    (req_meta,) = meta.requests
+    assert req_meta.snapshot_m == 64
+    assert req_meta.boundary_puts == [BoundaryPut(0, 3, 48), BoundaryPut(0, 4, 64)]
+    (job,) = scheduler._snap.jobs.values()
+    assert (job.plan.parent_m, job.plan.state) == (32, [])
+    assert job.plan.kv == [(0, 16), (0, 32), (0, 48), (0, 64)]
+
+
+def test_kv_prefix_kv_only_node_at_m_is_not_rewritten():
+    info = SnapshotLookupInfo(hit=64, statuses={64: 1})
+    scheduler = _kv_prefix_scheduler(info)
+    _add_request(scheduler, prompt_len=70, hashes=_hashes(4), info=info)
+    meta = _step(scheduler, computed=64, scheduled=6, tables=([1] * 5,))
+    assert not meta.requests
+    assert scheduler._snap.stats.no_save == {"exists": 1}
+
+
+# ----------------------------------------------------------------------------
+# Router match against a real master: the master builds exactly the ids of
+# `snapshot_matcher.candidates` (VLLM_TEST_MC_SNAP_MASTER, fork on PYTHONPATH).
+# ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "hash_block_size,granularity,lookahead",
+    [(16, 16, 0), (4, 8, 3), (16, 64, 1)],
+)
+def test_real_master_match_ids_equal_matcher_candidates(
+    real_store, hash_block_size, granularity, lookahead
+):
+    import random
+    import uuid
+
+    if not hasattr(real_store, "snapshot_match"):
+        pytest.skip("Mooncake build without snapshot_match")
+    tag = uuid.uuid4().hex[:8]
+    ns, model = f"ns-{tag}", f"model-{tag}"
+    assert (
+        real_store.snapshot_register(
+            model, ns, granularity, hash_block_size, lookahead, "state"
+        )
+        == 0
+    )
+    rng = random.Random(0)
+    hs = [rng.randbytes(32) for _ in range(12 * granularity // hash_block_size)]
+    num_hashed = len(hs) * hash_block_size
+    with_state = set(range(granularity, num_hashed + 1, 2 * granularity))
+    for pos in with_state:
+        key = f"{ns}/state@{pos}"
+        assert real_store.put(key, b"s" * 1024) == 0
+        sid = matcher.snapshot_id(ns, hs[pos // hash_block_size - 1])
+        assert real_store.snapshot_commit(sid, "", [], [key], "") == 0
+    for num_tokens in range(0, num_hashed + 2 * granularity):
+        cands = matcher.candidates(
+            hs,
+            hash_block_size,
+            granularity,
+            ns,
+            num_tokens=num_tokens,
+            num_hash_lookahead_tokens=lookahead,
+        )
+        expected = next((p for p, _ in cands if p in with_state), 0)
+        r = real_store.snapshot_match(model, hs, num_tokens)
+        assert r["error"] == 0
+        assert r["m_tokens"] == expected, num_tokens
+        if expected:
+            assert r["snapshot_id"] == dict(cands)[expected]
+            assert r["namespace"] == ns
+        assert r["checked"] == len([p for p, _ in cands if p >= expected])
+    miss = real_store.snapshot_match(f"unknown-{tag}", hs, 100)
+    assert miss["error"] == real_store.SNAPSHOT_MODEL_NOT_REGISTERED
+    assert real_store.snapshot_registry(model) == [
+        {
+            "model_key": model,
+            "namespace": ns,
+            "granularity": granularity,
+            "hash_block_size": hash_block_size,
+            "lookahead": lookahead,
+            "resume": "state",
+        }
+    ]
+
+
+def test_real_master_kv_prefix_commit_and_match(real_store):
+    import uuid
+
+    if not hasattr(real_store, "snapshot_match"):
+        pytest.skip("Mooncake build without snapshot_match")
+    tag = uuid.uuid4().hex[:8]
+    ns, model = f"kv-{tag}", f"model-{tag}"
+    assert real_store.snapshot_register(model, ns, 16, 16, 0, "kv_prefix") == 0
+
+    def expand(group_id, num_tokens, hashes):
+        return [f"{ns}/g{group_id}@{bytes(hashes[num_tokens // 16 - 1]).hex()}"]
+
+    hs = [uuid.uuid4().bytes for _ in range(8)]
+    other = hs[:2] + [uuid.uuid4().bytes for _ in range(6)]  # shares 32 tokens
+    for h in (hs, other):
+        for n in range(16, 129, 16):
+            assert real_store.put(expand(0, n, h)[0], b"x" * 1024) == 0
+
+    def commit(plan, h):
+        return run_snapshot_commit(real_store, plan, h, 16, 16, ns, expand, KV_PREFIX)
+
+    assert commit(_kv_plan(96, 0), hs).result == "ok"
+    assert real_store.snapshot_match(model, hs, 1000)["m_tokens"] == 96
+    r = real_store.snapshot_match(model, other, 1000)
+    assert (r["m_tokens"], r["snapshot_id"]) == (32, matcher.snapshot_id(ns, hs[1]))
+    # The engine's own lookup agrees, and parents a new node on the alias.
+    cands = matcher.candidates(other, 16, 16, ns, num_tokens=129)
+    statuses = matcher.lookup_statuses(real_store, cands)
+    assert matcher.deepest(cands, statuses, min_status=KV_PREFIX.min_status) == 32
+    assert commit(_kv_plan(128, 32), other).result == "ok"
+    assert real_store.snapshot_match(model, other, 1000)["m_tokens"] == 128
+    assert real_store.snapshot_get(matcher.snapshot_id(ns, other[7]))["parent"] == (
+        matcher.snapshot_id(ns, hs[5])
+    )

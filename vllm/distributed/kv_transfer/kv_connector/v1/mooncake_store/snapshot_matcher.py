@@ -11,7 +11,17 @@ A snapshot node at position `m` holds the state at `m` plus the KV of tokens
 the chained prefix hash covering exactly the first `m` tokens, which already
 includes the cache salt, LoRA and multimodal extra keys. The namespace covers
 everything else that makes stored objects layout-specific (model, key prefix,
-store TP layout); the engine logs it at startup.
+store TP layout); the engine logs it at startup and registers it with the
+master under its model key, so a router can call `snapshot_match(model_key,
+block_hashes, num_tokens)` without knowing namespaces or granularity.
+
+Resume rules (`resume` of the registration):
+
+- `state` (hybrid models): only nodes with state are resume points.
+- `kv_prefix` (full attention): every checkpoint a live node's KV chain covers
+  is one; a node lists the ids of the checkpoints its delta KV covers below
+  its own position as aliases (`alias_positions`), and any existing node or
+  alias counts (status >= 1).
 """
 
 from collections.abc import Callable, Sequence
@@ -21,6 +31,9 @@ from typing import Protocol
 SNAP_NONE = 0
 SNAP_KV_ONLY = 1
 SNAP_LOADABLE = 2
+
+RESUME_STATE = "state"
+RESUME_KV_PREFIX = "kv_prefix"
 
 
 class SnapshotLookupStore(Protocol):
@@ -91,6 +104,17 @@ def candidates(
         (pos, snapshot_id(namespace, block_hashes[pos // hash_block_size - 1]))
         for pos in range(top, 0, -granularity)
     ]
+
+
+def alias_positions(parent_m: int, m: int, granularity: int) -> list[int]:
+    """Checkpoints a kv_prefix node at `m` covers below `m`: its delta KV
+    `[parent_m, m)` reaches each of them, the parent's chain the rest."""
+    return list(range(parent_m + granularity, m, granularity))
+
+
+def min_resume_status(resume: str) -> int:
+    """Lowest `snapshot_lookup` status that is a resume point."""
+    return SNAP_KV_ONLY if resume == RESUME_KV_PREFIX else SNAP_LOADABLE
 
 
 def lookup_statuses(

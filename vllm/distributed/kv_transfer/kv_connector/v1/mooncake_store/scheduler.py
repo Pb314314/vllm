@@ -36,12 +36,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.snapshot import
     ProbeTiming,
     SnapshotCommitPlan,
     SnapshotCommitResult,
+    SnapshotLayout,
     SnapshotRequestRecord,
     SnapshotStats,
     format_request_record,
     probe_outcome,
     snapshot_enabled,
-    snapshot_granularity,
+    snapshot_layout,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
     LookupKeyClient,
@@ -149,8 +150,9 @@ class _SnapshotJob:
 class _SnapshotState:
     """Scheduler-side snapshot-mode bookkeeping."""
 
-    def __init__(self, granularity: int) -> None:
+    def __init__(self, granularity: int, layout: SnapshotLayout | None = None) -> None:
         self.granularity = granularity
+        self.layout = layout or SnapshotLayout(granularity)
         self.stats = SnapshotStats()
         self.log_limit = int(os.environ.get(SNAPSHOT_LOG_ENV, "0") or 0)
         # The arrival probe measures sidecar accuracy; off unless asked for.
@@ -269,22 +271,22 @@ class MooncakeStoreScheduler:
 
         self.snapshot_mode = snapshot_enabled()
         if self.snapshot_mode:
-            if not self._boundary_state_group_ids:
-                raise ValueError(
-                    "Mooncake snapshot mode needs a model with Mamba-style state groups"
-                )
-            if self._store_coord is None:
+            coord = self._store_coord
+            if coord is None:
                 raise ValueError("Mooncake snapshot mode needs lookups or saves")
-            self._snap = _SnapshotState(
-                snapshot_granularity(
-                    kv_cache_config.cache_hit_alignment_tokens,
-                    self._block_size,
-                    self._hash_block_size,
-                )
+            layout = snapshot_layout(
+                [g.block_size for g in coord.kv_cache_groups],
+                bool(self._boundary_state_group_ids),
+                coord.all_full_attention,
+                kv_cache_config.cache_hit_alignment_tokens,
+                self._block_size,
+                self._hash_block_size,
             )
+            self._snap = _SnapshotState(layout.granularity, layout)
             logger.info(
-                "Mooncake snapshot mode on (granularity=%d tokens)",
-                self._snap.granularity,
+                "Mooncake snapshot mode on (granularity=%d tokens, resume=%s)",
+                layout.granularity,
+                layout.resume,
             )
 
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
@@ -1173,15 +1175,19 @@ class MooncakeStoreScheduler:
             return
         tables = tuple(tables[g] for g in self._store_group_ids)
         prompt_done = computed_after >= num_prompt
-        handoffs = (block_state.boundary_state_offloads or {}).get(req_id, ())
-        found = self._snapshot_state_blocks(
-            tables, target, prompt_done, computed_after, handoffs
-        )
-        if found is None:
-            if prompt_done:
-                give_up("no_state")
-            return
-        m, state_blocks = found
+        if snap.layout.has_state:
+            handoffs = (block_state.boundary_state_offloads or {}).get(req_id, ())
+            found = self._snapshot_state_blocks(
+                tables, target, prompt_done, computed_after, handoffs
+            )
+            if found is None:
+                if prompt_done:
+                    give_up("no_state")
+                return
+            m, state_blocks = found
+        else:
+            # No state objects: the computed KV up to the target is the node.
+            m, state_blocks = target, []
         snap.done.add(req_id)
 
         info = rec.lookup if rec is not None else None
@@ -1190,7 +1196,7 @@ class MooncakeStoreScheduler:
         if rec is not None:
             rec.save_m = m
             rec.parent_m = parent_m
-        if status_at_m >= snapshot_matcher.SNAP_LOADABLE:
+        if status_at_m >= snap.layout.min_status:
             give_up("exists")
             return
 
