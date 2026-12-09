@@ -414,7 +414,9 @@ class SnapshotPutReport:
     written: list[str] = field(default_factory=list)
     kv_written: int = 0
     state_written: int = 0
-    skipped: int = 0
+    # Keys found already present (not written), across this rank's shards.
+    skipped_kv: int = 0
+    skipped_state: int = 0
     kv_bytes: int = 0
     state_bytes: int = 0
 
@@ -424,7 +426,8 @@ class SnapshotPutReport:
         self.written.extend(other.written)
         self.kv_written += other.kv_written
         self.state_written += other.state_written
-        self.skipped += other.skipped
+        self.skipped_kv += other.skipped_kv
+        self.skipped_state += other.skipped_state
         self.kv_bytes += other.kv_bytes
         self.state_bytes += other.state_bytes
 

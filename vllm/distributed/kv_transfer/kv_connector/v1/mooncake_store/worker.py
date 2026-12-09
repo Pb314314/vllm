@@ -83,7 +83,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import
     RESP_ERR,
     RESP_OK,
     SNAP_COMMIT_MSG,
+    SNAP_COMMIT_PATH_SUFFIX,
     SNAP_LOOKUP_MSG,
+    SNAP_PROBE_PATH_SUFFIX,
     decode_lookup_response,
     encode_lookup_response,
 )
@@ -855,7 +857,14 @@ class KVCacheStoreSendingThread(KVTransferThread):
             return False
         missing = [i for i, e in enumerate(exists) if e != 1]
         if report is not None:
-            report.skipped += len(keys) - len(missing)
+            missing_set = set(missing)
+            for i, state in enumerate(is_state):
+                if i in missing_set:
+                    continue
+                if state:
+                    report.skipped_state += 1
+                else:
+                    report.skipped_kv += 1
         if not missing:
             return True
         keys = [keys[i] for i in missing]
@@ -1855,8 +1864,16 @@ class MooncakeStoreWorker:
         self.token_dbs = self._build_token_databases(metadata, store_group_plans)
         self._init_lookup_key_prefixes()
         self.snapshot_mode = snapshot_enabled()
+        self._snapshot_servers: list[LookupKeyServer] = []
         if self.snapshot_mode:
             self._init_snapshot_mode()
+            if vllm_config.parallel_config.rank == 0:
+                # Commits and arrival probes get their own sockets and server
+                # threads so they never queue in front of a real lookup.
+                self._snapshot_servers = [
+                    LookupKeyServer(self, vllm_config, suffix)
+                    for suffix in (SNAP_COMMIT_PATH_SUFFIX, SNAP_PROBE_PATH_SUFFIX)
+                ]
         if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE:
             self._selective_lease = SelectiveLookupLease(
                 self.store,
@@ -2989,9 +3006,10 @@ class LookupKeyServer:
         self,
         store_worker: MooncakeStoreWorker,
         vllm_config: VllmConfig,
+        path_suffix: str = "",
     ):
         self.ctx = zmq.Context()  # type: ignore[attr-defined]
-        socket_path = get_zmq_rpc_path_lookup(vllm_config)
+        socket_path = get_zmq_rpc_path_lookup(vllm_config) + path_suffix
         self._ipc_path = socket_path.removeprefix("ipc://")
         if os.path.exists(self._ipc_path):
             os.unlink(self._ipc_path)
@@ -3173,6 +3191,9 @@ class LookupKeyClient:
         self._snapshot_commit_timeout_s = float(
             extra_config.get("snapshot_commit_timeout_s", 10.0)
         )
+        self._rpc_path = get_zmq_rpc_path_lookup(vllm_config)
+        self._commit_channel: _SnapshotRpcChannel | None = None
+        self._probe_channel: _SnapshotRpcChannel | None = None
 
     def _wait_for_socket(self, event: int, deadline: float) -> None:
         remaining_ms = int((deadline - time.monotonic()) * 1000)
@@ -3205,17 +3226,33 @@ class LookupKeyClient:
 
     def snapshot_probe(
         self, num_tokens: int, block_hashes: list[BlockHash]
-    ) -> Future[MooncakeLookupResult]:
-        """Fire-and-forget snapshot lookup (the router sidecar's view at
-        arrival); does not populate the per-request lookup cache."""
-        deadline = time.monotonic() + self._lookup_timeout_s
-        return self.executor.submit(
-            self._lookup, num_tokens, list(block_hashes), deadline
+    ) -> Future[SnapshotLookupInfo] | None:
+        """Droppable snapshot lookup (the router sidecar's view at arrival)
+        on its own connection; None when dropped because probes back up."""
+        if self._probe_channel is None:
+            self._probe_channel = _SnapshotRpcChannel(
+                self._rpc_path + SNAP_PROBE_PATH_SUFFIX, max_pending=4
+            )
+        hash_len = len(block_hashes[0]) if block_hashes else 0
+        frames = (
+            SNAP_LOOKUP_MSG,
+            num_tokens.to_bytes(4, byteorder="big"),
+            hash_len.to_bytes(2, byteorder="big"),
+            b"".join(block_hashes),
+        )
+        return self._probe_channel.submit(
+            frames, self._lookup_timeout_s, SnapshotLookupInfo.decode
         )
 
-    def _snapshot_commit(
+    def snapshot_commit_async(
         self, plan: SnapshotCommitPlan, block_hashes: list[BlockHash]
-    ) -> SnapshotCommitResult:
+    ) -> Future[SnapshotCommitResult]:
+        """Commit (or clean up) on a connection of its own, so a slow commit
+        never delays a lookup."""
+        if self._commit_channel is None:
+            self._commit_channel = _SnapshotRpcChannel(
+                self._rpc_path + SNAP_COMMIT_PATH_SUFFIX
+            )
         hash_len = len(block_hashes[0]) if block_hashes else 0
         frames = (
             SNAP_COMMIT_MSG,
@@ -3223,13 +3260,11 @@ class LookupKeyClient:
             hash_len.to_bytes(2, byteorder="big"),
             b"".join(block_hashes),
         )
-        deadline = time.monotonic() + self._snapshot_commit_timeout_s
-        return SnapshotCommitResult.decode(self._request(frames, deadline))
-
-    def snapshot_commit_async(
-        self, plan: SnapshotCommitPlan, block_hashes: list[BlockHash]
-    ) -> Future[SnapshotCommitResult]:
-        return self.executor.submit(self._snapshot_commit, plan, list(block_hashes))
+        future = self._commit_channel.submit(
+            frames, self._snapshot_commit_timeout_s, SnapshotCommitResult.decode
+        )
+        assert future is not None
+        return future
 
     def lookup(
         self,
@@ -3346,6 +3381,60 @@ class LookupKeyClient:
     def close(self):
         for req_id in list(self._lookups):
             self.discard(req_id)
+        self.executor.shutdown(wait=False, cancel_futures=True)
+        self.socket.close(linger=0)
+        for channel in (self._commit_channel, self._probe_channel):
+            if channel is not None:
+                channel.close()
+
+
+class _SnapshotRpcChannel:
+    """A REQ connection with its own thread, for snapshot RPCs that must not
+    share the lookup connection. With `max_pending`, submissions beyond that
+    many queued or running calls are dropped (None)."""
+
+    def __init__(self, socket_path: str, max_pending: int | None = None) -> None:
+        self.ctx = zmq.Context()  # type: ignore[attr-defined]
+        self.socket = make_zmq_socket(
+            self.ctx,
+            socket_path,
+            zmq.REQ,  # type: ignore[attr-defined]
+            bind=False,
+        )
+        self.socket.setsockopt(zmq.REQ_RELAXED, 1)
+        self.socket.setsockopt(zmq.REQ_CORRELATE, 1)
+        self.executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="MooncakeSnapshotRpc"
+        )
+        self._slots = threading.BoundedSemaphore(max_pending) if max_pending else None
+
+    def _wait(self, event: int, deadline: float) -> None:
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0 or not self.socket.poll(remaining_ms, event):
+            raise TimeoutError("Mooncake snapshot RPC timed out")
+
+    def _call(self, frames: Sequence[bytes], timeout_s: float, decode):
+        deadline = time.monotonic() + timeout_s
+        self._wait(zmq.POLLOUT, deadline)
+        self.socket.send_multipart(frames, copy=False, flags=zmq.NOBLOCK)
+        self._wait(zmq.POLLIN, deadline)
+        return decode(self.socket.recv(flags=zmq.NOBLOCK))
+
+    def submit(self, frames: Sequence[bytes], timeout_s: float, decode):
+        slots = self._slots
+        if slots is not None and not slots.acquire(blocking=False):
+            return None
+        try:
+            future = self.executor.submit(self._call, frames, timeout_s, decode)
+        except RuntimeError:
+            if slots is not None:
+                slots.release()
+            raise
+        if slots is not None:
+            future.add_done_callback(lambda _: slots.release())
+        return future
+
+    def close(self) -> None:
         self.executor.shutdown(wait=False, cancel_futures=True)
         self.socket.close(linger=0)
 

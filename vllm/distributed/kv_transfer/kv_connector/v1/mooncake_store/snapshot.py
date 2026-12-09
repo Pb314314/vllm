@@ -264,7 +264,11 @@ def run_snapshot_commit(
         return rc, keys, parent
 
     result = SnapshotCommitResult("put_failed", "put_failed", plan.parent_m)
-    if plan.commit:
+    if plan.commit and not state_keys:
+        # The master marks a node with no state keys loadable; a hybrid
+        # snapshot without its state must never become one.
+        result = SnapshotCommitResult("rejected", "no_state_keys", plan.parent_m)
+    elif plan.commit:
         rc, keys, _ = attempt(plan.parent_m, plan.status_at_m)
         if rc == 0:
             return SnapshotCommitResult(
@@ -292,7 +296,11 @@ def run_snapshot_commit(
             rc2, keys2, _ = attempt(parent_m, status_at_m)
             if rc2 == 0:
                 return SnapshotCommitResult(
-                    "ok_retry", first_reason, parent_m, len(keys2), len(state_keys)
+                    "exists" if status_at_m >= matcher.SNAP_LOADABLE else "ok_retry",
+                    first_reason,
+                    parent_m,
+                    len(keys2),
+                    len(state_keys),
                 )
             result = SnapshotCommitResult(
                 "rejected", f"{first_reason}+{commit_reason(rc2)}", parent_m
@@ -302,9 +310,9 @@ def run_snapshot_commit(
                 "rejected", f"{first_reason}+lookup_error", plan.parent_m
             )
 
-    # Best-effort cleanup of the objects this request wrote itself. They are
-    # unreferenced unless another node committed over them in the meantime;
-    # the master keeps referenced objects (refcounted records).
+    # Best-effort cleanup of the objects this request wrote itself. The master
+    # refuses an ordinary removal of an object some node references, so an
+    # object another request committed over in the meantime survives.
     removed = 0
     if plan.written:
         try:
@@ -335,6 +343,8 @@ class SnapshotRequestRecord:
     local_hit: int | None = None
     used_hit: int | None = None
     lookup: SnapshotLookupInfo | None = None
+    # The MooncakeLookupResult last counted, so re-polls are not recounted.
+    last_lookup: Any = None
     tokens_loaded: int = 0
     load: str = "-"  # - | issued | ok | fail
     save_m: int = 0
@@ -395,6 +405,15 @@ class SnapshotStats:
             self.ids_per_lookup.append(info.ids_checked)
 
     def format(self) -> str:
+        """One line of cumulative counters.
+
+        `kv_keys_put`/`state_keys_put` and the `skipped_*` counters count
+        Mooncake keys summed over all ranks and store shards (one logical
+        block is one key per shard); bytes are summed the same way.
+        `tokens_loaded` counts tokens of loads that completed without error.
+        `sidecar_*` compare the arrival probe's m* with the m* used at
+        schedule time (deeper/shallower: the used one is deeper/shallower).
+        """
         with self._lock:
             c = dict(self.counters)
             lat = list(self.lookup_us)
@@ -406,21 +425,30 @@ class SnapshotStats:
             f"commits_ok={g('commits_ok', 0)} commits_retry_ok="
             f"{g('commits_retry_ok', 0)} commits_exists={g('commits_exists', 0)} "
             f"commits_rejected={g('commits_rejected', 0)} reject_reasons={rejects} "
+            f"commit_timeout={g('commit_timeout', 0)} "
+            f"commit_errors={g('commit_errors', 0)} "
             f"put_failed={g('put_failed', 0)} cleanup_removes="
             f"{g('cleanup_removes', 0)} snapshots_planned="
             f"{g('snapshots_planned', 0)} no_save={no_save} "
-            f"kv_puts={g('kv_puts', 0)} kv_bytes={g('kv_bytes', 0)} "
-            f"state_puts={g('state_puts', 0)} state_bytes={g('state_bytes', 0)} "
-            f"skipped_existing={g('skipped_existing', 0)} "
+            f"kv_keys_put={g('kv_keys_put', 0)} kv_bytes={g('kv_bytes', 0)} "
+            f"state_keys_put={g('state_keys_put', 0)} "
+            f"state_bytes={g('state_bytes', 0)} "
+            f"skipped_kv={g('skipped_kv', 0)} "
+            f"skipped_state={g('skipped_state', 0)} "
             f"lookups={g('lookups', 0)} lookup_errors={g('lookup_errors', 0)} "
             f"ids_per_lookup_mean={sum(ids) / len(ids) if ids else 0:.1f} "
             f"ids_per_lookup_max={max(ids, default=0)} "
             f"lookup_p50_ms={_percentile(lat, 0.5) / 1e3:.3f} "
             f"lookup_p99_ms={_percentile(lat, 0.99) / 1e3:.3f} "
             f"loads={g('loads', 0)} load_failures={g('load_failures', 0)} "
+            f"tokens_load_issued={g('tokens_load_issued', 0)} "
             f"tokens_loaded={g('tokens_loaded', 0)} "
+            f"probes={g('probes', 0)} probe_dropped={g('probe_dropped', 0)} "
+            f"probe_errors={g('probe_errors', 0)} "
             f"sidecar_match={g('sidecar_match', 0)} "
-            f"sidecar_mismatch={g('sidecar_mismatch', 0)}"
+            f"sidecar_mismatch={g('sidecar_mismatch', 0)} "
+            f"sidecar_used_deeper={g('sidecar_used_deeper', 0)} "
+            f"sidecar_used_shallower={g('sidecar_used_shallower', 0)}"
         )
 
     def maybe_log(self, force: bool = False) -> None:

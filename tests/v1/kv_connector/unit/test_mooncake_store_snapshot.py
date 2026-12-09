@@ -289,7 +289,7 @@ class _SnapClient:
 
     def snapshot_probe(self, num_tokens, block_hashes):
         future: Future = Future()
-        future.set_result(self.lookup("probe", num_tokens, block_hashes))
+        future.set_result(self.info or SnapshotLookupInfo())
         return future
 
     def snapshot_commit_async(self, plan, block_hashes):
@@ -352,7 +352,7 @@ def _add_request(scheduler, *, prompt_len, hashes, info=None):
         scheduler._snap.records["req-0"].lookup = info
 
 
-def _step(scheduler, *, computed, scheduled, tables):
+def _step(scheduler, *, computed, scheduled, tables, handoffs=()):
     output = SimpleNamespace(
         finished_req_ids=set(),
         preempted_req_ids=set(),
@@ -367,7 +367,7 @@ def _step(scheduler, *, computed, scheduled, tables):
         kv_connector_block_state=KVConnectorBlockState(
             req_ids={"req-0"},
             resolve_block_ids={"req-0": tables}.__getitem__,
-            boundary_state_offloads={"req-0": [(1, 9, 64)]},
+            boundary_state_offloads={"req-0": list(handoffs)},
         ),
     )
     scheduler._request_trackers["req-0"].token_len = computed
@@ -406,7 +406,13 @@ def test_snapshot_mode_suppresses_normal_and_handoff_saves():
     _add_request(scheduler, prompt_len=70, hashes=_hashes(4))
     # No state block at 64 yet and the prompt is not done: nothing is saved,
     # although the core offered a hand-off and 32 tokens fill two blocks.
-    meta = _step(scheduler, computed=0, scheduled=32, tables=([1, 2, 3, 4, 5], [0, 9]))
+    meta = _step(
+        scheduler,
+        computed=0,
+        scheduled=32,
+        tables=([1, 2, 3, 4, 5], [0, 9]),
+        handoffs=[(1, 9, 64)],
+    )
     assert not meta.requests
 
 
@@ -487,6 +493,7 @@ def test_lookup_hit_loads_from_local_hit_to_snapshot():
         block_hashes=_hashes(4),
         skip_reading_external_kv=False,
     )
+    scheduler._snap.probe = True
     scheduler._snapshot_on_arrival(request)
     assert scheduler.get_num_new_matched_tokens(request, 16) == (32, True)
     spec = scheduler.load_specs["req-0"]
@@ -494,6 +501,12 @@ def test_lookup_hit_loads_from_local_hit_to_snapshot():
     rec = scheduler._snap.records["req-0"]
     assert (rec.local_hit, rec.used_hit, rec.sidecar_hit) == (16, 48, 48)
     assert scheduler._snap.stats.counters["sidecar_match"] == 1
+    # A re-poll that returns the same cached result is not a second lookup.
+    result = MooncakeLookupResult(48, snapshot=info)
+    scheduler.client.lookup = lambda *a, **k: result
+    scheduler.get_num_new_matched_tokens(request, 16)
+    scheduler.get_num_new_matched_tokens(request, 16)
+    assert scheduler._snap.stats.counters["lookups"] == 2
 
 
 # ----------------------------------------------------------------------------
@@ -531,7 +544,8 @@ def test_worker_snapshot_job_reports_and_pmu_partial_key_differs():
     req.store_job_id = None
     _run_store_req(thread, req)
     (report,) = thread.take_snapshot_reports().values()
-    assert report.ok and report.skipped == 2 and not report.written
+    assert report.ok and not report.written
+    assert (report.skipped_kv, report.skipped_state) == (1, 1)
 
 
 def test_worker_meta_aggregates_snapshot_reports():
@@ -570,3 +584,122 @@ def test_snapshot_mode_is_off_by_default(monkeypatch, value):
         ),
         MooncakeStoreConnectorMetadata,
     )
+
+
+# ----------------------------------------------------------------------------
+# Prefix match unit: never snapshot a state block the request still writes
+# ----------------------------------------------------------------------------
+
+
+def _pmu_scheduler():
+    scheduler = _snapshot_scheduler(hash_block_size=4, granularity=4)
+    # 62-token prompt: the prompt checkpoint is at 60, inside block 3.
+    _add_request(scheduler, prompt_len=62, hashes=_hashes(15))
+    return scheduler
+
+
+def test_pmu_running_block_is_not_snapshotted():
+    """The core ends a chunk at the tail 60 and keys the running state block
+    (block 3) at 60; the next forward [60, 62) overwrites it in place. The
+    plan must take the core's private copy, never the running block."""
+    scheduler = _pmu_scheduler()
+    _set_state_block(scheduler, 9, 60)
+    tables = ([1, 2, 3, 4], [0, 0, 0, 9])
+    assert not _step(scheduler, computed=48, scheduled=12, tables=tables).requests
+    # The final chunk: the core copied the state at 60 into block 11.
+    meta = _step(
+        scheduler, computed=60, scheduled=2, tables=tables, handoffs=[(1, 11, 60)]
+    )
+    (req_meta,) = meta.requests
+    assert req_meta.snapshot_m == 60
+    state_puts = [p for p in req_meta.boundary_puts if p.group_id == 1]
+    assert state_puts == [BoundaryPut(1, 11, 60)]
+    assert 9 not in [p.block_id for p in req_meta.boundary_puts]
+
+
+def test_pmu_running_block_without_copy_is_skipped():
+    scheduler = _pmu_scheduler()
+    _set_state_block(scheduler, 9, 60)
+    tables = ([1, 2, 3, 4], [0, 0, 0, 9])
+    _step(scheduler, computed=48, scheduled=12, tables=tables)
+    assert not _step(scheduler, computed=60, scheduled=2, tables=tables).requests
+    assert scheduler._snap.stats.no_save == {"no_state": 1}
+
+
+def test_pmu_internal_checkpoint_below_running_block_is_taken():
+    """An internal checkpoint lands in the column below the running block;
+    no later forward writes it, so it is final even mid-block."""
+    scheduler = _snapshot_scheduler(hash_block_size=4, granularity=4)
+    _add_request(scheduler, prompt_len=70, hashes=_hashes(17))
+    _set_state_block(scheduler, 9, 68)
+    tables = ([1, 2, 3, 4, 5], [0, 0, 0, 9, 10])
+    meta = _step(scheduler, computed=32, scheduled=38, tables=tables)
+    (req_meta,) = meta.requests
+    assert req_meta.snapshot_m == 68
+    assert BoundaryPut(1, 9, 68) in req_meta.boundary_puts
+
+
+# ----------------------------------------------------------------------------
+# Same commit paths against a real Mooncake master with the snapshot API.
+# Run with VLLM_TEST_MC_SNAP_MASTER=host:port and the fork on PYTHONPATH.
+# ----------------------------------------------------------------------------
+
+
+@pytest.fixture
+def real_store():
+    import os
+
+    master = os.environ.get("VLLM_TEST_MC_SNAP_MASTER")
+    if not master:
+        pytest.skip("VLLM_TEST_MC_SNAP_MASTER not set")
+    store_mod = pytest.importorskip("mooncake.store")
+    store = store_mod.MooncakeDistributedStore()
+    rc = store.setup("127.0.0.1", "P2PHANDSHAKE", 64 << 20, 16 << 20, "tcp", "", master)
+    assert rc == 0
+    yield store
+    if hasattr(store, "close"):
+        store.close()
+
+
+def test_real_master_commit_lookup_retry_cleanup(real_store):
+    import uuid
+
+    ns = f"t{uuid.uuid4().hex[:8]}"
+
+    def expand(group_id, num_tokens, hashes):
+        return [f"{ns}/g{group_id}@{bytes(hashes[num_tokens // 16 - 1]).hex()}"]
+
+    def put(keys):
+        for key in keys:
+            assert real_store.put(key, b"x" * 4096) == 0
+
+    def commit(plan, hs):
+        return run_snapshot_commit(real_store, plan, hs, 16, 16, ns, expand)
+
+    hs = [uuid.uuid4().bytes for _ in range(4)]
+    put(expand(0, 16, hs) + expand(0, 32, hs) + expand(1, 16, hs))
+    assert commit(_plan(16, 0, 16), hs).result == "ok"
+    put(expand(0, 48, hs) + expand(1, 48, hs))
+    res = commit(_plan(48, 16, 48), hs)
+    assert (res.result, res.num_keys) == ("ok", 2)
+    cands = matcher.candidates(hs, 16, 16, ns, num_tokens=65)
+    assert matcher.find_deepest(real_store, cands) == (48, 4)
+
+    # Rejected twice (KV block 64 missing): the request's own state object is
+    # removed, KV referenced by committed nodes survives the removal attempt.
+    put(expand(1, 64, hs))
+    written = expand(1, 64, hs) + expand(0, 16, hs)
+    res = commit(_plan(64, 48, 64, written=written), hs)
+    assert res.result == "rejected" and res.reason == "key_missing+key_missing"
+    assert real_store.is_exist(expand(1, 64, hs)[0]) == 0
+    assert real_store.is_exist(expand(0, 16, hs)[0]) == 1
+
+    # Retry: the parent the scheduler saw is gone; it re-roots with full delta.
+    hs2 = [uuid.uuid4().bytes for _ in range(2)]
+    put(expand(0, 16, hs2) + expand(0, 32, hs2) + expand(1, 32, hs2))
+    res = commit(_plan(32, 16, 32), hs2)
+    assert (res.result, res.reason, res.parent_m) == ("ok_retry", "parent_missing", 0)
+
+    # A plan without state keys is never committed (it would be loadable).
+    empty = SnapshotCommitPlan("r", 16, 0, 0, [(0, 16)], [], [])
+    assert commit(empty, hs2).reason == "no_state_keys"

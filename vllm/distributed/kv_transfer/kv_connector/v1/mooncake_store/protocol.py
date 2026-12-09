@@ -47,6 +47,10 @@ RESET_MSG: bytes = b"reset"
 # with an encoded `SnapshotCommitResult`.
 SNAP_LOOKUP_MSG: bytes = b"snap_lookup"
 SNAP_COMMIT_MSG: bytes = b"snap_commit"
+# Commits and arrival probes use their own sockets (lookup path + suffix),
+# each served by its own rank-0 thread, so they never delay a lookup.
+SNAP_COMMIT_PATH_SUFFIX: str = "_snapcommit"
+SNAP_PROBE_PATH_SUFFIX: str = "_snapprobe"
 
 # Single-byte response status codes for admin commands.
 RESP_OK: bytes = b"\x01"
