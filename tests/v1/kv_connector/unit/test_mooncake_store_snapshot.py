@@ -40,6 +40,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.snapshot import
     SnapshotCommitResult,
     SnapshotLayout,
     SnapshotLookupInfo,
+    engine_none_hash,
     format_request_record,
     register_snapshot_namespace,
     run_snapshot_commit,
@@ -143,10 +144,28 @@ class FakeSnapshotStore:
         return {"nodes": len(self.nodes)}
 
     def snapshot_register(
-        self, model_key, namespace, granularity, hash_block_size, lookahead, resume
+        self,
+        model_key,
+        namespace,
+        granularity,
+        hash_block_size,
+        lookahead,
+        resume,
+        *,
+        hash_algo,
+        none_hash,
     ):
         self.registrations.append(
-            (model_key, namespace, granularity, hash_block_size, lookahead, resume)
+            (
+                model_key,
+                namespace,
+                granularity,
+                hash_block_size,
+                lookahead,
+                resume,
+                hash_algo,
+                none_hash,
+            )
         )
         return self.register_rc
 
@@ -933,20 +952,69 @@ def test_snapshot_layout_resume_rules():
     )
 
 
-def test_register_snapshot_namespace_passes_layout_and_never_raises():
+# The engine's default-seed NONE_HASH, as the Rust PromptBlockHasher tests pin.
+SHA256_CBOR_NONE_HASH = bytes.fromhex(
+    "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0"
+)
+
+
+def test_register_snapshot_namespace_passes_layout_and_never_raises(monkeypatch):
+    monkeypatch.delenv("PYTHONHASHSEED", raising=False)
     store = FakeSnapshotStore()
     layout = SnapshotLayout(64, matcher.RESUME_KV_PREFIX, has_state=False)
-    assert register_snapshot_namespace(store, "glm", "mcsnap-x", layout, 16, 2)
-    assert store.registrations == [("glm", "mcsnap-x", 64, 16, 2, "kv_prefix")]
+    args = ("glm", "mcsnap-x", layout, 16, 2, "sha256_cbor")
+    assert register_snapshot_namespace(store, *args)
+    assert store.registrations == [
+        (
+            "glm",
+            "mcsnap-x",
+            64,
+            16,
+            2,
+            "kv_prefix",
+            "sha256_cbor",
+            SHA256_CBOR_NONE_HASH,
+        )
+    ]
     store.register_rc = -1802
-    assert not register_snapshot_namespace(store, "glm", "mcsnap-x", layout, 16, 2)
-    assert not register_snapshot_namespace(object(), "glm", "ns", layout, 16, 0)
+    assert not register_snapshot_namespace(store, *args)
+    assert not register_snapshot_namespace(object(), *args)
 
     class Broken:
-        def snapshot_register(self, *args):
+        def snapshot_register(self, *args, **kwargs):
             raise RuntimeError("rpc down")
 
-    assert not register_snapshot_namespace(Broken(), "glm", "ns", layout, 16, 0)
+    assert not register_snapshot_namespace(Broken(), *args)
+    # A randomly seeded NONE_HASH cannot be reproduced by a router.
+    store = FakeSnapshotStore()
+    assert not register_snapshot_namespace(
+        store, "glm", "ns", layout, 16, 0, "xxhash_cbor"
+    )
+    assert store.registrations == []
+
+
+@pytest.mark.parametrize("hash_algo", ["sha256", "sha256_cbor", "xxhash_cbor"])
+@pytest.mark.parametrize("seed", [None, "7"])
+def test_engine_none_hash_is_the_engine_cores(monkeypatch, hash_algo, seed):
+    """Workers register the NONE_HASH the engine core derives in its own
+    process (`init_none_hash`), so a router's hashes can be checked."""
+    from vllm.utils.hashing import get_hash_fn_by_name
+    from vllm.v1.core import kv_cache_utils
+
+    if seed is None:
+        monkeypatch.delenv("PYTHONHASHSEED", raising=False)
+    else:
+        monkeypatch.setenv("PYTHONHASHSEED", seed)
+    monkeypatch.setattr(kv_cache_utils, "NONE_HASH", None, raising=False)
+    monkeypatch.setattr(kv_cache_utils, "_NONE_HASH_SEED", None)
+    kv_cache_utils.init_none_hash(get_hash_fn_by_name(hash_algo))
+    got = engine_none_hash(hash_algo)
+    if seed is None and hash_algo == "xxhash_cbor":
+        assert got is None
+    else:
+        assert got == bytes(kv_cache_utils.NONE_HASH)
+    if seed is None and hash_algo == "sha256_cbor":
+        assert got == SHA256_CBOR_NONE_HASH
 
 
 def test_snapshot_model_key_defaults_to_served_model_name():
@@ -1063,6 +1131,31 @@ def test_kv_prefix_kv_only_node_at_m_is_not_rewritten():
 # ----------------------------------------------------------------------------
 
 
+REAL_NONE_HASH = bytes(range(32))
+
+
+def _real_register(store, model, ns, granularity, hbs, lookahead, resume):
+    return store.snapshot_register(
+        model,
+        ns,
+        granularity,
+        hbs,
+        lookahead,
+        resume,
+        hash_algo="sha256_cbor",
+        none_hash=REAL_NONE_HASH,
+    )
+
+
+def _real_match(store, model, hashes, num_tokens, hbs=16, **identity):
+    identity = {
+        "hash_algo": "sha256_cbor",
+        "hash_block_size": hbs,
+        "none_hash": REAL_NONE_HASH,
+    } | identity
+    return store.snapshot_match(model, hashes, num_tokens, **identity)
+
+
 @pytest.mark.parametrize(
     "hash_block_size,granularity,lookahead",
     [(16, 16, 0), (4, 8, 3), (16, 64, 1)],
@@ -1078,8 +1171,8 @@ def test_real_master_match_ids_equal_matcher_candidates(
     tag = uuid.uuid4().hex[:8]
     ns, model = f"ns-{tag}", f"model-{tag}"
     assert (
-        real_store.snapshot_register(
-            model, ns, granularity, hash_block_size, lookahead, "state"
+        _real_register(
+            real_store, model, ns, granularity, hash_block_size, lookahead, "state"
         )
         == 0
     )
@@ -1102,14 +1195,14 @@ def test_real_master_match_ids_equal_matcher_candidates(
             num_hash_lookahead_tokens=lookahead,
         )
         expected = next((p for p, _ in cands if p in with_state), 0)
-        r = real_store.snapshot_match(model, hs, num_tokens)
+        r = _real_match(real_store, model, hs, num_tokens, hash_block_size)
         assert r["error"] == 0
         assert r["m_tokens"] == expected, num_tokens
         if expected:
             assert r["snapshot_id"] == dict(cands)[expected]
             assert r["namespace"] == ns
         assert r["checked"] == len([p for p, _ in cands if p >= expected])
-    miss = real_store.snapshot_match(f"unknown-{tag}", hs, 100)
+    miss = _real_match(real_store, f"unknown-{tag}", hs, 100, hash_block_size)
     assert miss["error"] == real_store.SNAPSHOT_MODEL_NOT_REGISTERED
     assert real_store.snapshot_registry(model) == [
         {
@@ -1117,6 +1210,8 @@ def test_real_master_match_ids_equal_matcher_candidates(
             "namespace": ns,
             "granularity": granularity,
             "hash_block_size": hash_block_size,
+            "hash_algo": "sha256_cbor",
+            "none_hash": REAL_NONE_HASH.hex(),
             "lookahead": lookahead,
             "resume": "state",
         }
@@ -1130,13 +1225,13 @@ def test_real_master_kv_prefix_commit_and_match(real_store):
         pytest.skip("Mooncake build without snapshot_match")
     tag = uuid.uuid4().hex[:8]
     ns, model = f"kv-{tag}", f"model-{tag}"
-    assert real_store.snapshot_register(model, ns, 16, 16, 0, "kv_prefix") == 0
+    assert _real_register(real_store, model, ns, 16, 16, 0, "kv_prefix") == 0
 
     def expand(group_id, num_tokens, hashes):
         return [f"{ns}/g{group_id}@{bytes(hashes[num_tokens // 16 - 1]).hex()}"]
 
-    hs = [uuid.uuid4().bytes for _ in range(8)]
-    other = hs[:2] + [uuid.uuid4().bytes for _ in range(6)]  # shares 32 tokens
+    hs = [uuid.uuid4().bytes * 2 for _ in range(8)]
+    other = hs[:2] + [uuid.uuid4().bytes * 2 for _ in range(6)]  # 32 tokens
     for h in (hs, other):
         for n in range(16, 129, 16):
             assert real_store.put(expand(0, n, h)[0], b"x" * 1024) == 0
@@ -1145,15 +1240,90 @@ def test_real_master_kv_prefix_commit_and_match(real_store):
         return run_snapshot_commit(real_store, plan, h, 16, 16, ns, expand, KV_PREFIX)
 
     assert commit(_kv_plan(96, 0), hs).result == "ok"
-    assert real_store.snapshot_match(model, hs, 1000)["m_tokens"] == 96
-    r = real_store.snapshot_match(model, other, 1000)
+    assert _real_match(real_store, model, hs, 1000)["m_tokens"] == 96
+    r = _real_match(real_store, model, other, 1000)
     assert (r["m_tokens"], r["snapshot_id"]) == (32, matcher.snapshot_id(ns, hs[1]))
     # The engine's own lookup agrees, and parents a new node on the alias.
     cands = matcher.candidates(other, 16, 16, ns, num_tokens=129)
     statuses = matcher.lookup_statuses(real_store, cands)
     assert matcher.deepest(cands, statuses, min_status=KV_PREFIX.min_status) == 32
     assert commit(_kv_plan(128, 32), other).result == "ok"
-    assert real_store.snapshot_match(model, other, 1000)["m_tokens"] == 128
+    assert _real_match(real_store, model, other, 1000)["m_tokens"] == 128
     assert real_store.snapshot_get(matcher.snapshot_id(ns, other[7]))["parent"] == (
         matcher.snapshot_id(ns, hs[5])
     )
+
+
+def test_real_master_sha256_cbor_engine_hashes_match(real_store, monkeypatch):
+    """Ids from the engine's sha256_cbor block hashes (as a router computes
+    them) hit; another hash identity is an explicit mismatch, not a miss."""
+    import uuid
+
+    from vllm.utils.hashing import sha256_cbor
+    from vllm.v1.core import kv_cache_utils
+
+    if not hasattr(real_store, "snapshot_match"):
+        pytest.skip("Mooncake build without snapshot_match")
+    monkeypatch.delenv("PYTHONHASHSEED", raising=False)
+    monkeypatch.setattr(kv_cache_utils, "NONE_HASH", None, raising=False)
+    monkeypatch.setattr(kv_cache_utils, "_NONE_HASH_SEED", None)
+    kv_cache_utils.init_none_hash(sha256_cbor)
+    none_hash = bytes(kv_cache_utils.NONE_HASH)
+    hbs, g = 16, 32
+    tokens = list(range(1000, 1000 + 10 * hbs))
+    hs, parent = [], kv_cache_utils.NONE_HASH
+    for i in range(0, len(tokens), hbs):
+        parent = kv_cache_utils.hash_block_tokens(
+            sha256_cbor, parent, tokens[i : i + hbs]
+        )
+        hs.append(bytes(parent))
+    assert all(len(h) == 32 for h in hs)
+
+    tag = uuid.uuid4().hex[:8]
+    ns, model = f"cbor-{tag}", f"model-{tag}"
+    layout = SnapshotLayout(g)
+    assert register_snapshot_namespace(
+        real_store, model, ns, layout, hbs, 1, "sha256_cbor"
+    )
+    cands = matcher.candidates(
+        hs, hbs, g, ns, num_tokens=len(tokens), num_hash_lookahead_tokens=1
+    )
+    pos, sid = cands[1]
+    assert sid == f"{ns}/{hs[pos // hbs - 1].hex()}" and len(sid) == len(ns) + 65
+    assert real_store.put(f"{ns}/state", b"s" * 1024) == 0
+    assert real_store.snapshot_commit(sid, "", [], [f"{ns}/state"], "") == 0
+
+    def match(**identity):
+        identity = {
+            "hash_algo": "sha256_cbor",
+            "hash_block_size": hbs,
+            "none_hash": none_hash,
+        } | identity
+        return real_store.snapshot_match(model, hs, len(tokens), **identity)
+
+    r = match()
+    assert (r["error"], r["m_tokens"], r["snapshot_id"]) == (0, pos, sid)
+    assert (r["hash_algo"], r["none_hash"]) == ("sha256_cbor", none_hash.hex())
+    for identity in (
+        {"hash_algo": "sha256"},
+        {"hash_block_size": 2 * hbs},
+        {"none_hash": bytes(32)},
+    ):
+        r = match(**identity)
+        assert r["error"] == real_store.SNAPSHOT_HASH_MISMATCH, identity
+        assert r["m_tokens"] == 0 and r["checked"] == 0
+        assert (r["hash_algo"], r["hash_block_size"], r["none_hash"]) == (
+            "sha256_cbor",
+            hbs,
+            none_hash.hex(),
+        )
+    # Hashes are compared whole: a truncated hash is an error, not a miss.
+    r = real_store.snapshot_match(
+        model,
+        [h[:16] for h in hs],
+        len(tokens),
+        hash_algo="sha256_cbor",
+        hash_block_size=hbs,
+        none_hash=none_hash,
+    )
+    assert r["error"] == -600

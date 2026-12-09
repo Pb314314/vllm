@@ -12,8 +12,10 @@ lists only the KV keys added since its parent (its delta) and its state keys.
 - Lookup: one `snapshot_lookup` over the request's candidate ids, deepest
   first (`snapshot_matcher`); the first loadable id is the hit.
 - Router: at startup the engine registers its namespace under a model key
-  (`snapshot_model_key`, default the served model name), so a router can ask
-  the master `snapshot_match(model_key, block_hashes, num_tokens)`.
+  (`snapshot_model_key`, default the served model name) with its hash
+  identity (hash algorithm, hash block size, `NONE_HASH`), so a router can ask
+  the master `snapshot_match(model_key, block_hashes, num_tokens, ...)`; a
+  router hashing another way gets an explicit hash mismatch, not a miss.
 
 Resume rule (`SnapshotLayout`): models with Mamba state are `state` (nodes
 carry state objects). Models with only full-attention groups are `kv_prefix`:
@@ -68,8 +70,8 @@ _COMMIT_REASONS = {
     -600: "invalid_params",
 }
 _REGISTER_REASONS = {
-    -1802: "namespace registered with other parameters, or another "
-    "hash_block_size under this model key",
+    -1802: "namespace registered with other parameters, or another hash "
+    "identity (hash_algo, hash_block_size, NONE_HASH) under this model key",
     -600: "invalid parameters or registry full",
 }
 
@@ -165,6 +167,23 @@ def snapshot_model_key(extra_config: dict[str, Any], model_config: Any) -> str:
     return str(served[0] if isinstance(served, (list, tuple)) else served)
 
 
+def engine_none_hash(hash_algo: str) -> bytes | None:
+    """The engine core's `NONE_HASH` for `hash_algo`, derived as
+    `init_none_hash` does (this process may not be the engine core's). None
+    if the engine seeds it randomly (a non-cryptographic algorithm without
+    PYTHONHASHSEED): then no other process can reproduce its block hashes."""
+    from vllm.utils.hashing import get_hash_fn_by_name
+    from vllm.v1.core import kv_cache_utils
+
+    hash_fn = get_hash_fn_by_name(hash_algo)
+    if (
+        os.getenv("PYTHONHASHSEED") is None
+        and hash_fn in kv_cache_utils._NON_CRYPTO_HASH_FUNCTIONS
+    ):
+        return None
+    return bytes(hash_fn(kv_cache_utils.resolve_none_hash_seed(hash_fn)))
+
+
 def register_snapshot_namespace(
     store: Any,
     model_key: str,
@@ -172,6 +191,7 @@ def register_snapshot_namespace(
     layout: SnapshotLayout,
     hash_block_size: int,
     num_hash_lookahead_tokens: int,
+    hash_algo: str,
 ) -> bool:
     """Register `namespace` under `model_key` for router matches. Failures
     are logged, never raised: the engine's own lookups do not depend on it."""
@@ -180,6 +200,15 @@ def register_snapshot_namespace(
         logger.warning(
             "Mooncake snapshot: this Mooncake build has no snapshot_register; "
             "routers cannot snapshot_match model_key=%s",
+            model_key,
+        )
+        return False
+    none_hash = engine_none_hash(hash_algo)
+    if none_hash is None:
+        logger.warning(
+            "Mooncake snapshot: %s block hashes are seeded randomly without "
+            "PYTHONHASHSEED; routers cannot snapshot_match model_key=%s",
+            hash_algo,
             model_key,
         )
         return False
@@ -192,6 +221,8 @@ def register_snapshot_namespace(
                 hash_block_size,
                 num_hash_lookahead_tokens,
                 layout.resume,
+                hash_algo=hash_algo,
+                none_hash=none_hash,
             )
         )
     except Exception as e:
@@ -200,23 +231,29 @@ def register_snapshot_namespace(
     if rc != 0:
         logger.error(
             "Mooncake snapshot_register(model_key=%s, namespace=%s, "
-            "granularity=%d, hash_block_size=%d, lookahead=%d, resume=%s) "
-            "returned %d (%s); routers cannot snapshot_match this engine",
+            "granularity=%d, hash_block_size=%d, lookahead=%d, resume=%s, "
+            "hash_algo=%s, none_hash=%s) returned %d (%s); routers cannot "
+            "snapshot_match this engine",
             model_key,
             namespace,
             layout.granularity,
             hash_block_size,
             num_hash_lookahead_tokens,
             layout.resume,
+            hash_algo,
+            none_hash.hex(),
             rc,
             _REGISTER_REASONS.get(rc, "error"),
         )
         return False
     logger.info(
-        "Mooncake snapshot namespace registered: model_key=%s namespace=%s resume=%s",
+        "Mooncake snapshot namespace registered: model_key=%s namespace=%s "
+        "resume=%s hash_algo=%s none_hash=%s",
         model_key,
         namespace,
         layout.resume,
+        hash_algo,
+        none_hash.hex(),
     )
     return True
 

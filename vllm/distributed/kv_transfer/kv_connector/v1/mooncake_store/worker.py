@@ -1871,7 +1871,10 @@ class MooncakeStoreWorker:
         self.snapshot_mode = snapshot_enabled()
         self._snapshot_servers: list[LookupKeyServer] = []
         if self.snapshot_mode:
-            self._init_snapshot_mode(snapshot_model_key(extra_config, model_config))
+            self._init_snapshot_mode(
+                snapshot_model_key(extra_config, model_config),
+                vllm_config.cache_config.prefix_caching_hash_algo,
+            )
             if vllm_config.parallel_config.rank == 0:
                 # Commits and arrival probes get their own sockets and server
                 # threads so they never queue in front of a real lookup.
@@ -2623,7 +2626,7 @@ class MooncakeStoreWorker:
     # Snapshot mode (rank 0 serves these for the scheduler)
     # ------------------------------------------------------------------
 
-    def _init_snapshot_mode(self, model_key: str) -> None:
+    def _init_snapshot_mode(self, model_key: str, hash_algo: str) -> None:
         missing = [name for name in SNAPSHOT_API if not hasattr(self.store, name)]
         if missing:
             raise RuntimeError(
@@ -2682,6 +2685,7 @@ class MooncakeStoreWorker:
                 self.snapshot_layout,
                 self.hash_block_size,
                 self.coord.num_hash_lookahead_tokens,
+                hash_algo,
             )
         pin_ms = int(
             os.environ.get(SNAPSHOT_PENDING_PIN_ENV, SNAPSHOT_PENDING_PIN_DEFAULT_MS)
