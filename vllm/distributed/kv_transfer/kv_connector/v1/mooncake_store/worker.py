@@ -95,6 +95,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.selective_lease
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.snapshot import (  # noqa: E501
     SNAPSHOT_API,
     SNAPSHOT_NAMESPACE_ENV,
+    SNAPSHOT_PENDING_PIN_DEFAULT_MS,
+    SNAPSHOT_PENDING_PIN_ENV,
     SnapshotCommitPlan,
     SnapshotCommitResult,
     SnapshotLookupInfo,
@@ -2660,6 +2662,14 @@ class MooncakeStoreWorker:
                 self.hash_block_size,
                 self.coord.num_hash_lookahead_tokens,
             )
+        pin_ms = int(
+            os.environ.get(SNAPSHOT_PENDING_PIN_ENV, SNAPSHOT_PENDING_PIN_DEFAULT_MS)
+        )
+        if pin_ms > 0:
+            from mooncake.store import SoftPinAction  # type: ignore
+
+            self.store_replicate_config.soft_pin_action = SoftPinAction.ENABLE
+            self.store_replicate_config.soft_pin_ttl_ms = pin_ms
 
     def _snapshot_candidates(
         self, num_tokens: int | None, block_hashes: Sequence[BlockHash], top: int

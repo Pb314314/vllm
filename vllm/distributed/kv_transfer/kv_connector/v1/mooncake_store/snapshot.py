@@ -36,6 +36,10 @@ SNAPSHOT_LOG_ENV = "VLLM_MC_SNAP_LOG"
 SNAPSHOT_NAMESPACE_ENV = "VLLM_MC_SNAP_NAMESPACE"
 SNAPSHOT_STATS_INTERVAL_ENV = "VLLM_MC_SNAP_STATS_INTERVAL_S"
 SNAPSHOT_PROBE_ENV = "VLLM_MC_SNAP_ARRIVAL_PROBE"
+# Soft-pin TTL (ms) for snapshot puts, so an uncommitted object is not
+# evicted as unreferenced before its snapshot commits. 0 disables.
+SNAPSHOT_PENDING_PIN_ENV = "VLLM_MC_SNAP_PENDING_PIN_MS"
+SNAPSHOT_PENDING_PIN_DEFAULT_MS = 60_000
 
 SNAPSHOT_API = (
     "snapshot_commit",
