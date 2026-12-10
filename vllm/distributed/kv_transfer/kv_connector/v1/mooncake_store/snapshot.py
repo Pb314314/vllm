@@ -29,6 +29,7 @@ This module holds what the scheduler and worker rank 0 share: wire payloads,
 key expansion, the commit/retry/cleanup procedure, and the counters.
 """
 
+import inspect
 import json
 import math
 import os
@@ -474,6 +475,23 @@ def _expand(
     return list(dict.fromkeys(keys))
 
 
+_COMMIT_TAKES_POSITION: dict[type, bool] = {}
+
+
+def commit_takes_position(store: Any) -> bool:
+    """Whether `store.snapshot_commit` accepts `position` (Mooncake builds
+    with session-hint support; older ones would reject the keyword)."""
+    kind = type(store)
+    if kind not in _COMMIT_TAKES_POSITION:
+        fn = store.snapshot_commit
+        try:
+            takes = "position" in inspect.signature(fn).parameters
+        except (TypeError, ValueError):  # pybind11 builtins
+            takes = "position" in (getattr(fn, "__doc__", None) or "")
+        _COMMIT_TAKES_POSITION[kind] = takes
+    return _COMMIT_TAKES_POSITION[kind]
+
+
 def run_snapshot_commit(
     store: Any,
     plan: SnapshotCommitPlan,
@@ -541,18 +559,17 @@ def _run_snapshot_commit(
                 [(g, n) for g, n in plan.kv if n > parent_m], block_hashes, expand
             )
             parent = node_id(parent_m) if parent_m > 0 else ""
+        # The node's position lets snapshot_match answer a router's session
+        # hint (the previous answer's id) with it.
+        extra: dict[str, Any] = (
+            {"position": plan.m} if commit_takes_position(store) else {}
+        )
         if layout.kv_prefix:
-            aliases = [
+            extra["aliases"] = [
                 node_id(p)
                 for p in matcher.alias_positions(parent_m, plan.m, granularity)
             ]
-            rc = int(
-                store.snapshot_commit(
-                    sid, parent, keys, state_keys, "", aliases=aliases
-                )
-            )
-        else:
-            rc = int(store.snapshot_commit(sid, parent, keys, state_keys, ""))
+        rc = int(store.snapshot_commit(sid, parent, keys, state_keys, "", **extra))
         return rc, keys, parent
 
     result = SnapshotCommitResult("put_failed", "put_failed", plan.parent_m)

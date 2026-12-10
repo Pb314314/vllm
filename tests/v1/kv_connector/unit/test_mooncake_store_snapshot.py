@@ -69,6 +69,7 @@ class FakeSnapshotStore:
         # kv_prefix aliases: alias id -> node id; per-node alias lists.
         self.aliases: dict[str, str] = {}
         self.commit_aliases: dict[str, list[str]] = {}
+        self.commit_positions: dict[str, int] = {}
         self.registrations: list[tuple] = []
         self.register_rc = 0
 
@@ -89,10 +90,13 @@ class FakeSnapshotStore:
         return out
 
     # Snapshot API
-    def snapshot_commit(self, id, parent, keys, state_keys, meta="", aliases=()):
+    def snapshot_commit(
+        self, id, parent, keys, state_keys, meta="", aliases=(), position=0
+    ):
         self.commits.append((id, parent, list(keys), list(state_keys)))
         if aliases:
             self.commit_aliases[id] = list(aliases)
+        self.commit_positions[id] = position
         parent = (
             self.aliases.get(parent, parent) if parent not in self.nodes else parent
         )
@@ -1072,6 +1076,22 @@ def _kv_plan(m, parent_m, **kw) -> SnapshotCommitPlan:
     )
 
 
+def test_commit_sends_node_position_when_supported():
+    """The node's position (for router session hints) goes with the commit;
+    a binding without the keyword gets the old call."""
+
+    class OldStore(FakeSnapshotStore):
+        def snapshot_commit(self, id, parent, keys, state_keys, meta=""):
+            return super().snapshot_commit(id, parent, keys, state_keys, meta)
+
+    for store, want in ((FakeSnapshotStore(), 48), (OldStore(), 0)):
+        hs = _hashes(4)
+        store.objects.update(k for n in (16, 32, 48) for k in _key(0, n, hs))
+        store.objects.update(_key(1, 48, hs))
+        assert _commit(store, _plan(48, 0, 48), hs).result == "ok"
+        assert store.commit_positions[matcher.snapshot_id(NS, hs[2])] == want
+
+
 def test_kv_prefix_commit_lists_covered_checkpoints_as_aliases():
     store = FakeSnapshotStore()
     hs = _hashes(6)
@@ -1283,6 +1303,49 @@ def test_real_master_kv_prefix_commit_and_match(real_store):
     assert real_store.snapshot_get(matcher.snapshot_id(ns, other[7]))["parent"] == (
         matcher.snapshot_id(ns, hs[5])
     )
+
+
+def test_real_master_match_follows_session_hint(real_store):
+    """A router's session hint (the previous answer's id) answers from the
+    connector's committed positions, and walks up once the node is gone."""
+    import uuid
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.snapshot import (
+        commit_takes_position,
+    )
+
+    if not hasattr(real_store, "snapshot_match") or not commit_takes_position(
+        real_store
+    ):
+        pytest.skip("Mooncake build without session hints")
+    tag = uuid.uuid4().hex[:8]
+    ns, model = f"hint-{tag}", f"model-{tag}"
+    assert _real_register(real_store, model, ns, 16, 16, 0, "state") == 0
+
+    def expand(group_id, num_tokens, hashes):
+        return [f"{ns}/g{group_id}@{bytes(hashes[num_tokens // 16 - 1]).hex()}"]
+
+    hs = [uuid.uuid4().bytes * 2 for _ in range(8)]
+    for g in (0, 1):
+        for n in range(16, 129, 16):
+            assert real_store.put(expand(g, n, hs)[0], b"x" * 1024) == 0
+    for plan in (_plan(32, 0, 32), _plan(64, 32, 64)):
+        assert (
+            run_snapshot_commit(real_store, plan, hs, 16, 16, ns, expand).result == "ok"
+        )
+    first = _real_match(real_store, model, hs, 129)
+    assert first["m_tokens"] == 64 and first["hint_used"] == ""
+    # Next turn: the previous answer and only the new hashes.
+    r = _real_match(
+        real_store, model, hs[4:], 129, hint_id=first["snapshot_id"], hash_offset=4
+    )
+    assert (r["m_tokens"], r["hint_used"], r["checked"]) == (64, "resolved", 4)
+    assert real_store.snapshot_remove([first["snapshot_id"]]) == [0]
+    r = _real_match(
+        real_store, model, hs[4:], 129, hint_id=first["snapshot_id"], hash_offset=4
+    )
+    assert (r["m_tokens"], r["hint_used"], r["walk_steps"]) == (32, "walked", 1)
+    assert r["snapshot_id"] == matcher.snapshot_id(ns, hs[1])
 
 
 def test_real_master_sha256_cbor_engine_hashes_match(real_store, monkeypatch):
