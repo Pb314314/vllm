@@ -450,6 +450,8 @@ steps:
     - tests/v1
     - tests/watermarking
     - examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
+    - examples/features/prefix_snapshots/
+    - tests/distributed/test_prefix_snapshot_router.py
     - rust/src/engine-core-client/src/tests/kv_event_batch_vector.json
     - rust/src/engine-core-client/src/tests/prompt_block_hash_vectors.json
   device: cpu-small
@@ -465,6 +467,7 @@ steps:
     - pytest -v -s -m 'cpu_test' tests/v1/ec_connector/unit
     - pytest -v -s -m 'cpu_test' tests/v1/metrics
     - pytest -v -s tests/watermarking
+    - pytest -v -s tests/distributed/test_prefix_snapshot_router.py
 
 - label: ":nvidia: (H200 MIG 18GB) Extract Hidden States Integration"
   key: extract-hidden-states-integration
