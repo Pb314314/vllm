@@ -67,6 +67,20 @@ class SnapshotLayout:
             "epoch": epoch,
         }
 
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> "tuple[SnapshotLayout, int]":
+        """The layout and epoch of a `GET /snapshot/layout` body."""
+        layout = cls(
+            namespace=data["namespace"],
+            granularity=data["granularity"],
+            hash_block_size=data["hash_block_size"],
+            hash_algo=data["hash_algo"],
+            none_hash=bytes.fromhex(data["none_hash"]),
+            lookahead=data["lookahead"],
+            resume=data["resume"],
+        )
+        return layout, data["epoch"]
+
 
 def get_snapshot_layout(
     vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
