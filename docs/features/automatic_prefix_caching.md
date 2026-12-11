@@ -121,6 +121,46 @@ The replay rings keep the cached inputs in the SSM state dtype, so the rebuilt s
 
 With `--prefix-match-unit`, a request can resume inside a Mamba block, so ReplaySSM also flushes its exact state at every prefix match unit. A unit that is a multiple of the buffer length adds no flushes.
 
+## Snapshot mode
+
+`--prefix-caching-mode snapshot` (default `block`) indexes the prefix cache by snapshot instead of by block. A snapshot is a prefix the engine can resume from: the KV of every token before position `m` and, for hybrid models, the recurrent state saved at `m`. It is the unit that [Prefix Snapshots for Routers](prefix_snapshots.md) names; it is not related to [initialized snapshots](initialized_snapshots.md).
+
+Snapshots sit where block mode already keeps resumable state: at every scheduler block for full attention, and at every saved Mamba state for hybrid models. Snapshot mode changes only how the cache is matched and evicted:
+
+- **Match**: the deepest snapshot on the request's own path, the same hit block mode finds in the same cache. A `snapshot_hint` position in `kv_transfer_params` is probed first; then only deeper snapshots are searched.
+- **Eviction**: least recently used snapshot first. Full attention evicts only snapshots without children, so a cached prefix never has a hole. For hybrid models, evicting a snapshot that has children drops only its state; evicting one without children frees its KV, then each ancestor left with neither a state nor children.
+- **No unresumable KV**: when a request finishes, the blocks no snapshot can resume from are freed at once (for hybrid models, the KV past the last saved state; for both, duplicate copies of the same prefix). Block mode keeps them until LRU eviction reaches them.
+
+Idle snapshot blocks count as free, as in block mode, so the free-block count, admission and `vllm:kv_cache_usage_perc` keep their meaning.
+
+### Hits compared with block mode
+
+- Without memory pressure, a request hits the same number of tokens in both modes, except in the two cases below.
+- Under memory pressure, the two modes evict different blocks, so a hit can be shorter or longer than in block mode, by up to the whole prompt.
+- Hybrid models: when a request shares a finished request's prompt past the last state that request saved, the KV after that state was already freed. Block mode can still find that KV and save a state at the end of the shared part, so later requests on that branch can hit deeper there.
+- A request preempted in the same scheduling step that cached its new blocks: snapshot mode drops those blocks, whose KV was never computed; block mode keeps them cached.
+
+Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemptions` and `vllm:kv_cache_usage_perc` against block mode on your workload before switching.
+
+### Supported setups
+
+| Setup | Snapshot mode |
+| --- | --- |
+| Full attention, including MLA, with one or several KV cache groups (e.g. EAGLE and MTP drafters) | yes |
+| Hybrid full attention + Mamba or Gated DeltaNet (e.g. Qwen3.5, Qwen3-Next) | yes |
+| Speculative decoding; tensor, pipeline and data parallelism | yes |
+| No KV connector; `MooncakeStoreConnector` as `kv_both` or `kv_producer` | yes |
+| Disaggregated prefill, prefill instance: `NixlConnector` as `kv_producer`, or a `MultiConnector` of it and `MooncakeStoreConnector` | yes |
+| Disaggregated prefill, decode instance: `NixlConnector` as `kv_consumer` or `kv_both`, `MooncakeStoreConnector` as `kv_consumer` | no |
+| Other KV connectors (LMCache, offloading, P2P NCCL, ...) | no |
+| Sliding-window, chunked local, sink, cross-attention or sparse attention groups; Mamba-only and attention-free models | no |
+| Hits finer than a block: `--prefix-match-unit`, or a hash block smaller than the Mamba block (so also `--enable-mamba-shared-prefix-checkpoint`) | no |
+| Decode or prefill context parallelism | no |
+
+Unsupported setups fail at startup with a `ValueError` that names the setting.
+
+On a prefill instance, the blocks being sent to the decode instance stay referenced until the transfer finishes, so eviction cannot take them; afterwards they are cached like those of any finished request. A decode instance receives its KV asynchronously and caches the blocks only after the transfer lands; snapshot mode is not validated with that path yet, so run decode instances in block mode. Hints and snapshot reports go to the prefill instance anyway (see [Prefix Snapshots for Routers](prefix_snapshots.md)).
+
 ## Example workloads
 
 We describe two example workloads, where APC can provide huge performance benefit:
