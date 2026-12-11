@@ -1029,11 +1029,18 @@ class _StubLookupClient:
         self.num_tokens: list[int] = []
         self.prefetched: list[tuple[str, int]] = []
         self.discarded: list[str] = []
+        self.hints: list[int] = []
 
     def discard(self, req_id):
         self.discarded.append(req_id)
 
-    def prefetch(self, req_id: str, num_tokens: int, block_hashes: list[bytes]):
+    def prefetch(
+        self,
+        req_id: str,
+        num_tokens: int,
+        block_hashes: list[bytes],
+        hint_position: int = 0,
+    ):
         self.prefetched.append((req_id, num_tokens))
         return True
 
@@ -1043,8 +1050,10 @@ class _StubLookupClient:
         num_tokens: int,
         block_hashes: list[bytes],
         non_block: bool = False,
+        hint_position: int = 0,
     ) -> MooncakeLookupResult:
         self.num_tokens.append(num_tokens)
+        self.hints.append(hint_position)
         return MooncakeLookupResult(self._hit_tokens)
 
 

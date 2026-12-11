@@ -16,9 +16,12 @@ Wire format (REQ/REP over IPC):
                    fixed-size block hash (0 when there are no hashes)
           frame 3: raw block hashes concatenated back-to-back (each hash_len
                    bytes); the server splits on hash_len
+          frame 4: optional snapshot hint position (u32 big-endian), sent
+                   only when nonzero
         Response: hit_length (u32 big-endian, first 4 bytes), followed by zero
                   or more 8-byte tail-key boundaries. Each entry is group_id
-                  (u32), then boundary_tokens (u32).
+                  (u32), then boundary_tokens (u32). An optional second frame
+                  carries the snapshot match's `hint_used` (UTF-8).
 
       msg_type == RESET_MSG:
           (no payload frames)

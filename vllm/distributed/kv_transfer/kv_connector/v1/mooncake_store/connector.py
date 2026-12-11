@@ -45,6 +45,7 @@ from vllm.forward_context import ForwardContext
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.prefix_snapshot import SNAPSHOT_KEY
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
@@ -311,7 +312,16 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         # so a finishing request never has to defer freeing them.
         assert self.connector_scheduler is not None
         self.connector_scheduler.register_finished_lookahead_save(request, block_ids)
-        return False, None
+        if not self.connector_scheduler.snapshot_mode or request.snapshot is None:
+            return False, None
+        manager = self._kv_cache_manager
+        assert manager is not None
+        report = self.connector_scheduler.snapshot_report(
+            request,
+            manager.estimate_cached_tokens(request),
+            manager.prefix_cache_epoch,
+        )
+        return False, {SNAPSHOT_KEY: report}
 
     def register_finished_partial_tail(
         self,
