@@ -1495,8 +1495,10 @@ class VllmConfig:
                         f"{name} with kv_role={role} (supported: no connector, "
                         "MooncakeStoreConnector as kv_both or kv_producer, "
                         "NixlConnector as kv_producer, or a MultiConnector of "
-                        "these; the decode side of disaggregated prefill is not "
-                        "supported yet)"
+                        "these). In disaggregated prefill, start the prefill "
+                        "instance with kv_role=kv_producer and the decode "
+                        "instance in block mode: the decode side is not "
+                        "supported yet"
                     )
                     break
         if unsupported is not None:

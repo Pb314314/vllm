@@ -56,6 +56,7 @@ class SnapshotNode:
         "children",
         "pins",
         "alive",
+        "last_use",
     )
 
     def __init__(
@@ -79,6 +80,8 @@ class SnapshotNode:
         # Running requests whose tip is this node.
         self.pins = 0
         self.alive = True
+        # Clock value of the last touch (release through it, or unpin).
+        self.last_use = 0
 
     def chain(self) -> list["SnapshotNode"]:
         """The nodes from the root to this one."""
@@ -97,13 +100,17 @@ class SnapshotNode:
 
 
 class _ReqState:
-    __slots__ = ("tip", "committing")
+    __slots__ = ("tip", "committing", "num_hit")
 
-    def __init__(self, tip: SnapshotNode | None, committing: bool) -> None:
+    def __init__(
+        self, tip: SnapshotNode | None, committing: bool, num_hit: int = 0
+    ) -> None:
         # The request's deepest snapshot, pinned while the request runs.
         self.tip = tip
         # False once the request can no longer extend its chain.
         self.committing = committing
+        # Tokens of the request's local prefix-cache hit.
+        self.num_hit = num_hit
 
 
 def _queued(block: KVCacheBlock) -> bool:
@@ -135,8 +142,9 @@ class SnapshotIndex:
         self.nodes: dict[BlockHash, SnapshotNode] = {}
         # block_id -> (node, group id) for every block a live node holds.
         self.owner: dict[int, tuple[SnapshotNode, int]] = {}
-        # Eviction candidates, least recently used first.
+        # Eviction candidates, least recently used first (by `last_use`).
         self.lru: OrderedDict[SnapshotNode, None] = OrderedDict()
+        self.clock = 0
         self.reqs: dict[str, _ReqState] = {}
         # (group id, block, position) of state blocks hashed since the last
         # commit, filled by `SnapshotBlockPool._insert_block_hash`.
@@ -208,9 +216,9 @@ class SnapshotIndex:
         if node is None or node.position != position:
             # A hybrid hit truncated below its state: nothing to extend.
             logger.debug("Snapshot hit of %s truncated; not committing", request_id)
-            self.reqs[request_id] = _ReqState(None, False)
+            self.reqs[request_id] = _ReqState(None, False, position)
             return
-        rs = self.reqs[request_id] = _ReqState(None, True)
+        rs = self.reqs[request_id] = _ReqState(None, True, position)
         self._move_pin(rs, node)
 
     def _move_pin(self, rs: _ReqState, node: SnapshotNode) -> None:
@@ -223,11 +231,18 @@ class SnapshotIndex:
         if old is not None:
             self._unpin(old)
 
+    def _touch(self, node: SnapshotNode) -> None:
+        self.clock += 1
+        node.last_use = self.clock
+        if node in self.lru:
+            self.lru.move_to_end(node)
+
     def _unpin(self, node: SnapshotNode) -> None:
         node.pins -= 1
         if not node.alive or node.pins:
             return
         if self.eligible(node):
+            self._touch(node)
             self.lru[node] = None
         elif self.hybrid and node.state is None and not node.children:
             self._remove(node)
@@ -351,10 +366,23 @@ class SnapshotIndex:
         if rs is None or rs.tip is None:
             return
         if rs.tip.alive:
+            # Also the nodes that are not candidates yet (with children, or
+            # pinned), so they keep their recency until they become one.
             for node in rs.tip.chain():
-                if node in self.lru:
-                    self.lru.move_to_end(node)
+                self._touch(node)
         self._unpin(rs.tip)
+
+    def _insert_lru(self, node: SnapshotNode) -> None:
+        """Make `node` a candidate at its place by `last_use`."""
+        older = []
+        for n in self.lru:
+            if n.last_use > node.last_use:
+                break
+            older.append(n)
+        self.lru[node] = None
+        self.lru.move_to_end(node, last=False)
+        for n in reversed(older):
+            self.lru.move_to_end(n, last=False)
 
     # Eviction.
 
@@ -418,10 +446,7 @@ class SnapshotIndex:
             if parent.children or parent.pins:
                 break
             if not self.hybrid:
-                # Every touch of the parent came with a later touch of a
-                # descendant, so it is older than the remaining candidates.
-                self.lru[parent] = None
-                self.lru.move_to_end(parent, last=False)
+                self._insert_lru(parent)
                 break
             if parent.state is not None:
                 self.lru[parent] = None
@@ -502,6 +527,8 @@ class SnapshotIndex:
             assert node.alive and self.nodes[node.key] is node
             assert any(b.block_id == block_id for b in node.all_blocks())
         assert all(node.alive for node in self.lru)
+        uses = [node.last_use for node in self.lru]
+        assert uses == sorted(uses), "LRU out of recency order"
         pins: dict[SnapshotNode, int] = {}
         for rs in self.reqs.values():
             if rs.tip is not None:
@@ -625,6 +652,8 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             resume=snapshot_resume(kv_cache_config.prefix_cacheable_groups),
         )
         self.block_pool.index = self.index
+        # As on `HybridKVCacheCoordinator` (read by the aux output connector).
+        self.full_attention_group_id = kv_group_ids[0]
 
     def _unsupported(self, what: str) -> None:
         layout = ", ".join(
@@ -760,9 +789,13 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
         self._commit(request)
-        # Open tails, duplicate copies and states no snapshot uses.
+        # Open tails, duplicate copies and states no snapshot uses. Not the
+        # blocks of the request's hit: another request hashed them and may
+        # still commit them.
+        rs = index.reqs.get(request.request_id)
+        num_hit = rs.num_hit if rs is not None else 0
         for gid in index.cacheable_group_ids:
-            for block in tables[gid]:
+            for block in tables[gid][num_hit // self.group_block_sizes[gid] :]:
                 if block.block_hash is not None and block.block_id not in index.owner:
                     pool._maybe_evict_cached_block(block)
         index.release(request.request_id)

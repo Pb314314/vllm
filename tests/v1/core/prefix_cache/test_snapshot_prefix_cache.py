@@ -244,6 +244,47 @@ def test_no_dead_kv_after_decode():
     index.check(quiescent=True)
 
 
+@pytest.mark.parametrize("aborted", [True, False])
+def test_hybrid_fork_hits_after_an_open_tail(aborted: bool):
+    """Hits of block vs snapshot mode on one request sequence (the open-tail
+    case of 'Hits compared with block mode'). R1 stops 6 blocks past its last
+    state (none): aborted mid-prefill. Then forks R2, R3, R4 share its first
+    100 tokens. Block mode: R2 finds R1's dead KV and saves a state at the
+    junction 96, which R3 hits. Snapshot mode freed that KV, so R3 saves the
+    junction state from R2's live KV and only R4 hits it: one request hits
+    shallower, by junction - R1's last state. A finished R1 keeps its KV up
+    to its last state (128) in a snapshot and leaves less than a block past
+    it, so R2 saves the junction state in both modes."""
+    shared = list(range(100))
+    hits = {}
+    for mode in ("block", "snapshot"):
+        scheduler = _scheduler(
+            [_fa_group(), _mamba_group()],
+            num_blocks=128,
+            mode=mode,
+            max_num_batched_tokens=48,
+        )
+        r1 = _request(shared + list(range(500, 540)), max_tokens=20)
+        if aborted:
+            scheduler.add_request(r1)
+            _step(scheduler)
+            _step(scheduler)
+            assert r1.num_computed_tokens == 96
+            scheduler.finish_requests(r1.request_id, RequestStatus.FINISHED_ABORTED)
+        else:
+            _run(scheduler, r1)
+        hits[mode] = []
+        for user in range(4):
+            prompt = shared + [1000 + user] * 40
+            hits[mode].append(_hit(scheduler, prompt))
+            _run(scheduler, _request(prompt))
+    if aborted:
+        assert hits["block"] == [0, 96, 96, 96]
+        assert hits["snapshot"] == [0, 0, 96, 96]
+    else:
+        assert hits["block"] == hits["snapshot"] == [0, 96, 96, 96]
+
+
 # 2. Eviction by snapshot.
 
 
@@ -326,6 +367,53 @@ def test_full_attention_evicts_leaves_in_lru_order():
     assert eviction_order() == a_first[3:] + a_first[:3]
     pool.free_blocks(held)
     _index(scheduler).check(quiescent=True)
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+def test_request_ending_inside_the_tree_refreshes_its_prefix(mode: str):
+    """A request that ends on a snapshot with children (`a` plus one token)
+    makes `a` the most recently used prefix, in both modes: under pressure
+    `a`'s child goes, then `b`, and `a` stays."""
+    scheduler = _scheduler([_fa_group()], num_blocks=20, mode=mode)
+    a = list(range(64))
+    b = list(range(5000, 5064))
+    _run(scheduler, _request(a + list(range(1000, 1033))))
+    _run(scheduler, _request(b + [1]))
+    _run(scheduler, _request(a + [2]))
+    _run(scheduler, _request(list(range(9000, 9177))))
+    assert (_hit(scheduler, a + [3]), _hit(scheduler, b + [3])) == (64, 48)
+
+
+def test_shared_prefix_state_is_touched_by_every_session():
+    """Victim order vector (hybrid): a release touches the request's whole
+    chain, so a system prompt state `s` that sessions keep passing through
+    stays more recent than older sessions' snapshots, also when every later
+    turn resumes from the session's own deeper snapshot."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    pool = scheduler.kv_cache_manager.block_pool
+    index = _index(scheduler)
+    system = list(range(32))
+    _run(scheduler, _request(system + [1]))
+    labels = {}
+    for turn in range(2):
+        for name, base in (("a", 1000), ("b", 2000), ("c", 3000)):
+            prompt = system + list(range(base, base + 16 * (turn + 1))) + [0]
+            request = _request(prompt)
+            _run(scheduler, request)
+            labels[index.nodes[request.block_hashes[2 + turn]]] = f"{name}{turn + 1}"
+    (s,) = (n for n in index.nodes.values() if n.parent is None)
+    assert s.position == 32 and len(s.children) == 3
+    labels[s] = "s"
+    assert [labels[n] for n in index.lru] == ["a1", "a2", "b1", "b2", "s", "c1", "c2"]
+    order = []
+    held = _pop_uncached(scheduler)
+    while index.nodes:
+        stateful = {n for n in index.nodes.values() if n.state is not None}
+        held += pool.get_new_blocks(1)
+        index.check()
+        order += sorted(labels[n] for n in stateful if not n.alive or n.state is None)
+    assert order == ["a1", "a2", "b1", "b2", "s", "c1", "c2"]
+    pool.free_blocks(held)
 
 
 # 3. Match = main's finder on the same pool.
@@ -576,6 +664,32 @@ def test_duplicate_copies_and_repair():
     assert set(cached.values()) == {1}
 
 
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+def test_hit_on_a_running_request_s_copy(mode: str):
+    """R1 and R2 prefill the same 32 tokens in one batch; R2 finishes first
+    and its snapshot at 32 owns R2's copy, but the hit of a later R3 takes
+    R1's copy, as main's finder does. R3's release must not uncache it, or
+    R1 (still running) could not index its prompt: a follow-up of R1 hits
+    its whole prompt in both modes."""
+    scheduler = _scheduler(
+        [_fa_group(), _mamba_group()],
+        num_blocks=64,
+        mode=mode,
+        max_num_batched_tokens=64,
+        long_prefill_token_threshold=32,
+    )
+    shared = list(range(32))
+    prompt = shared + list(range(100, 300))
+    scheduler.add_request(_request(prompt))
+    scheduler.add_request(_request(shared + [1]))
+    _step(scheduler)
+    _step(scheduler)
+    assert _hit(scheduler, shared + [2]) == 32
+    scheduler.add_request(_request(shared + [2]))
+    _drain(scheduler)
+    assert _hit(scheduler, prompt + [7, 1]) == 224
+
+
 # 7. Preemption inside the step that cached the blocks.
 
 
@@ -767,7 +881,7 @@ def test_connectors(connectors: list[tuple[str, str]], supported: bool):
     if supported:
         vllm_config._verify_prefix_caching_mode()
     else:
-        with pytest.raises(ValueError, match="does not support .*kv_role"):
+        with pytest.raises(ValueError, match="prefill instance with kv_role=kv_prod"):
             vllm_config._verify_prefix_caching_mode()
 
 

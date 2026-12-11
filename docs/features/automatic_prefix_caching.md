@@ -129,15 +129,17 @@ Snapshots sit where block mode already keeps resumable state: at every scheduler
 
 - **Match**: the deepest snapshot on the request's own path, the same hit block mode finds in the same cache. A `snapshot_hint` position in `kv_transfer_params` is probed first; then only deeper snapshots are searched.
 - **Eviction**: least recently used snapshot first. Full attention evicts only snapshots without children, so a cached prefix never has a hole. For hybrid models, evicting a snapshot that has children drops only its state; evicting one without children frees its KV, then each ancestor left with neither a state nor children.
+- **Recency**: when a request finishes, its deepest snapshot and every ancestor of it become the most recently used, the deepest newest, as block mode refreshes every block a finished request held. A shared prefix (e.g. a system prompt) is therefore refreshed by every request that passes through it. A snapshot that cannot be evicted yet (it has children, or a running request holds it) keeps the time of its last use and is ordered by it when it becomes evictable.
 - **No unresumable KV**: when a request finishes, the blocks no snapshot can resume from are freed at once (for hybrid models, the KV past the last saved state; for both, duplicate copies of the same prefix). Block mode keeps them until LRU eviction reaches them.
 
 Idle snapshot blocks count as free, as in block mode, so the free-block count, admission and `vllm:kv_cache_usage_perc` keep their meaning.
 
 ### Hits compared with block mode
 
-- Without memory pressure, a request hits the same number of tokens in both modes, except in the two cases below.
+- Without memory pressure, a request hits the same number of tokens in both modes, except in the cases below.
 - Under memory pressure, the two modes evict different blocks, so a hit can be shorter or longer than in block mode, by up to the whole prompt.
-- Hybrid models: when a request shares a finished request's prompt past the last state that request saved, the KV after that state was already freed. Block mode can still find that KV and save a state at the end of the shared part, so later requests on that branch can hit deeper there.
+- Hybrid models, a request that stopped at least one block past its last saved state (aborted or preempted during prefill): snapshot mode frees the KV after that state when the request stops. Block mode keeps it, so the next request that shares that part of the prompt saves a state at the end of the shared part, and the request after it hits there. In snapshot mode that state is saved one request later, from the KV of the request in between, so one request on that branch hits shallower, by at most the distance from the stopped request's last state to the end of the shared part. A request that finishes normally leaves less than one block after its last state, so this does not happen.
+- Hybrid models, a request whose local hit is cut below the snapshot it matched (for example, a KV connector loads the end of the hit itself): snapshot mode does not keep that request's later states, so a later request that block mode would resume from one of them hits shallower, by up to that request's prompt.
 - A request preempted in the same scheduling step that cached its new blocks: snapshot mode drops those blocks, whose KV was never computed; block mode keeps them cached.
 
 Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemptions` and `vllm:kv_cache_usage_perc` against block mode on your workload before switching.
