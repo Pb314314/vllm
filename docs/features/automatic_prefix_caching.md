@@ -155,11 +155,11 @@ Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemp
 | Disaggregated prefill, prefill instance: `NixlConnector` as `kv_producer`, or a `MultiConnector` of it and `MooncakeStoreConnector` | yes |
 | Disaggregated prefill, decode instance: `NixlConnector` as `kv_consumer` or `kv_both`, `MooncakeStoreConnector` as `kv_consumer` | no |
 | Other KV connectors (LMCache, offloading, P2P NCCL, ...) | no |
-| Sliding-window, chunked local, sink, cross-attention or sparse attention groups; Mamba-only and attention-free models | no |
+| Sliding-window, chunked local, sink, cross-attention or sparse attention groups; Mamba-only models | no |
 | Hits finer than a block: `--prefix-match-unit`, or a hash block smaller than the Mamba block (so also `--enable-mamba-shared-prefix-checkpoint`) | no |
 | Decode or prefill context parallelism | no |
 
-Unsupported setups fail at startup with a `ValueError` that names the setting.
+Unsupported setups fail at startup with a `ValueError` that names the setting. Models without a KV cache (attention-free) run without prefix caching in either mode.
 
 On a prefill instance, the blocks being sent to the decode instance stay referenced until the transfer finishes, so eviction cannot take them; afterwards they are cached like those of any finished request. KV that a connector loads asynchronously into the prefix cache, as `MooncakeStoreConnector` does colocated or on a prefill instance, is indexed when the load lands; the request keeps its local hit while it waits, and a failed load keeps that hit as block mode does. A decode instance receives the prompt's KV from the prefill instance (`do_remote_prefill`, which a `NixlConnector` with `kv_both` can also receive), and for hybrid models `NixlConnector` takes its local hit by its own rule (the full-attention hit, with the Mamba state always transferred). Snapshot mode has not been validated with that receive path yet, so run decode instances in block mode. Hints and snapshot reports go to the prefill instance anyway (see [Prefix Snapshots for Routers](prefix_snapshots.md)).
 

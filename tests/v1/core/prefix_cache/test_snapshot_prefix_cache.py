@@ -536,9 +536,9 @@ def _hinted_request(tokens: list[int], position: int, **kwargs) -> Request:
     )
 
 
-def _report(scheduler: Scheduler, tokens: list[int], position: int) -> dict:
+def _report(scheduler: Scheduler, tokens: list[int], position: int, **kwargs) -> dict:
     """Run a request with a snapshot hint; return its snapshot report."""
-    scheduler.add_request(_hinted_request(tokens, position))
+    scheduler.add_request(_hinted_request(tokens, position, **kwargs))
     for _ in range(100):
         output = scheduler.schedule()
         req_ids = list(output.num_scheduled_tokens)
@@ -546,7 +546,10 @@ def _report(scheduler: Scheduler, tokens: list[int], position: int) -> dict:
             output,
             ModelRunnerOutput(req_ids=req_ids, sampled_token_ids=[[7]] * len(req_ids)),
         )
-        _index(scheduler).check()
+        if isinstance(
+            scheduler.kv_cache_manager.coordinator, SnapshotKVCacheCoordinator
+        ):
+            _index(scheduler).check()
         for eco in outputs.values():
             for out in eco.outputs:
                 if out.finish_reason is not None:
@@ -577,6 +580,19 @@ def test_report_carries_the_lookup_s_hint_outcome():
         "remote": 0,
         "hint_used": "resolved",
     }
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+def test_deepest_is_the_decode_crossed_state(mode: str):
+    """A hybrid request that decodes past a block boundary leaves that state
+    cached on free; its report names it as `deepest` and the next turn hits
+    it, in both modes."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=64, mode=mode)
+    _enable_reports(scheduler)
+    prompt = list(range(53))
+    report = _report(scheduler, prompt, 0, max_tokens=20)
+    assert report["deepest"]["position"] == 64
+    assert _hit(scheduler, prompt + [7] * 19 + [1]) == 64
 
 
 # 4. The pool's fallback pop reaches a pinned snapshot.
