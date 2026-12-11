@@ -68,29 +68,32 @@ def prompt_block_hashes(
 @dataclass(slots=True)
 class _Snapshot:
     position: int
-    # The id of a shallower snapshot of the same prompt that a dispatch
-    # recording this one was hinted at, `""` if none.
+    # The id one grid step shallower of the same prompt, `""` if none or
+    # not known.
     parent: str
     # Instance -> when it was last recorded as holding the snapshot.
     holders: dict[str, float]
+    # When the snapshot was last added or recorded.
+    last_used: float
 
 
 class DispatchTable:
     """Snapshot id -> the instances believed to hold it, for every session and
     instance a router serves.
 
-    Entries come from dispatch estimates and from the `deepest` snapshot of
-    responses. Recording never replaces other ids, so requests that fork from
-    a common prefix still find their common ancestors; ids leave only by LRU,
-    TTL or `drop_instance`. Each entry keeps the id of a shallower snapshot
-    of the same prompt that its first recording was hinted at (its parent), so
-    parent links form a content-keyed forest; a parent may not be in the
-    table (evicted, or known only to the remote store).
+    `add_chain` adds a prompt's snapshots at every grid position, each linked
+    to the one a grid step shallower (its parent). `record` marks a snapshot
+    and its ancestors as held by an instance, so a prefix shared by several
+    prompts (e.g. a system prompt) is found on every instance that served one
+    of them. Recording never replaces other ids, so requests that fork from a
+    common prefix still find their common ancestors. Ids leave only by LRU or
+    TTL; an ancestor is always more recently used than its descendants, so a
+    prefix is evicted from its end.
 
     Args:
-        max_snapshots: Ids kept; the least recently recorded go first.
+        max_snapshots: Ids kept; the least recently used go first.
         ttl: Seconds after which an instance no longer counts as holding a
-            snapshot it was last recorded with.
+            snapshot it was last recorded with, and an unused id is evicted.
         clock: Time source in seconds.
 
     """
@@ -114,59 +117,69 @@ class DispatchTable:
         return snapshot_id in self._snapshots
 
     def get(self, snapshot_id: str) -> tuple[int, str] | None:
-        """`(position, parent id)` of a recorded snapshot, None if not
-        recorded. The parent is shallower than the snapshot, `""` if none."""
+        """`(position, parent id)` of a known snapshot, None if not known."""
         entry = self._snapshots.get(snapshot_id)
         return None if entry is None else (entry.position, entry.parent)
 
-    def record(
-        self,
-        snapshot_id: str,
-        position: int,
-        instance: str,
-        parent: tuple[int, str] = (0, ""),
-    ) -> None:
-        """Record that `instance` holds the snapshot `snapshot_id` at
-        `position`; refreshes it if already recorded. `parent` is the
-        `(position, snapshot id)` the request was hinted at, kept only if
-        shallower than `position`."""
+    def add_chain(self, chain: Sequence[tuple[int, str]]) -> None:
+        """Add the snapshots of one prompt, without holders.
+
+        Args:
+            chain: `(position, snapshot id)` at positions `g, 2g, ..., m`.
+
+        """
         now = self._clock()
-        parent_id = parent[1] if parent[0] < position else ""
-        entry = self._snapshots.get(snapshot_id)
-        if entry is None:
-            entry = _Snapshot(position, parent_id, {})
-            self._snapshots[snapshot_id] = entry
-        else:
-            self._snapshots.move_to_end(snapshot_id)
-            entry.parent = entry.parent or parent_id
-        entry.holders[instance] = now
-        self._ids_by_instance.setdefault(instance, set()).add(snapshot_id)
+        # Deepest first, so that ancestors end up the most recently used.
+        for i in range(len(chain) - 1, -1, -1):
+            position, sid = chain[i]
+            entry = self._snapshots.pop(sid, None) or _Snapshot(position, "", {}, now)
+            entry.position, entry.parent = position, chain[i - 1][1] if i else ""
+            entry.last_used = now
+            self._snapshots[sid] = entry
+        self._evict(now)
+
+    def record(self, snapshot_id: str, position: int, instance: str) -> None:
+        """Record that `instance` holds the snapshot `snapshot_id` at
+        `position` and every known ancestor of it."""
+        now = self._clock()
+        if snapshot_id not in self._snapshots:
+            self._snapshots[snapshot_id] = _Snapshot(position, "", {}, now)
+        ids = self._ids_by_instance.setdefault(instance, set())
+        sid = snapshot_id
+        while (entry := self._snapshots.get(sid)) is not None:
+            entry.holders[instance] = entry.last_used = now
+            self._snapshots.move_to_end(sid)
+            ids.add(sid)
+            sid = entry.parent
+        self._evict(now)
+
+    def forget(self, snapshot_id: str, instance: str, above: int = 0) -> None:
+        """Record that `instance` does not hold `snapshot_id`, nor its
+        ancestors deeper than `above`."""
+        sid = snapshot_id
+        while (entry := self._snapshots.get(sid)) is not None and (
+            entry.position > above
+        ):
+            if entry.holders.pop(instance, None) is not None:
+                self._ids_by_instance[instance].discard(sid)
+            sid = entry.parent
+
+    def drop_instance(self, instance: str) -> None:
+        """Forget everything `instance` holds, e.g. after its epoch changed."""
+        for sid in self._ids_by_instance.pop(instance, ()):
+            del self._snapshots[sid].holders[instance]
+
+    def _evict(self, now: float) -> None:
         while self._snapshots:
             oldest_id, oldest = next(iter(self._snapshots.items()))
-            if len(self._snapshots) <= self.max_snapshots and (
-                now - max(oldest.holders.values(), default=now) <= self.ttl
+            if (
+                len(self._snapshots) <= self.max_snapshots
+                and now - oldest.last_used <= self.ttl
             ):
                 break
             self._snapshots.popitem(last=False)
             for holder in oldest.holders:
                 self._ids_by_instance[holder].discard(oldest_id)
-
-    def forget(self, snapshot_id: str, instance: str) -> None:
-        """Record that `instance` does not hold `snapshot_id`."""
-        entry = self._snapshots.get(snapshot_id)
-        if entry is None or entry.holders.pop(instance, None) is None:
-            return
-        self._ids_by_instance[instance].discard(snapshot_id)
-        if not entry.holders:
-            del self._snapshots[snapshot_id]
-
-    def drop_instance(self, instance: str) -> None:
-        """Forget everything `instance` holds, e.g. after its epoch changed."""
-        for sid in self._ids_by_instance.pop(instance, ()):
-            entry = self._snapshots[sid]
-            del entry.holders[instance]
-            if not entry.holders:
-                del self._snapshots[sid]
 
     def match(
         self, candidates: Sequence[tuple[int, str]]
@@ -257,9 +270,6 @@ class InstanceAdvice:
     # `kv_transfer_params["snapshot_hint"]` for the request, None if the
     # instance has no snapshots.
     hint: dict[str, int] | None
-    # `(position, snapshot id)` at the hint's position, `(0, "")` if none:
-    # the parent of the snapshots this dispatch records.
-    parent: tuple[int, str]
     # `(position, snapshot id)` the request is expected to leave behind:
     # the prompt's last snapshot position, `(0, "")` if none.
     dispatch: tuple[int, str]
@@ -345,6 +355,10 @@ class SnapshotDispatcher:
     ) -> list[InstanceAdvice]:
         """Score the instances that can prefill a prompt, cheapest first.
 
+        With a `kv_prefix` layout, also adds the prompt's snapshots to the
+        table (`DispatchTable.add_chain`), so that recording the dispatch or
+        the report marks every shallower snapshot as held too.
+
         Args:
             token_ids: The prompt as the engines tokenize it.
             cache_salt: The request's `cache_salt`.
@@ -362,14 +376,29 @@ class SnapshotDispatcher:
         ]
         hits: dict[str, tuple[int, str]] = {}
         remote: dict[str, tuple[int, str]] = {}
-        hashes: dict[str, list[BlockHash]] = {}
+        dispatches: dict[str, tuple[int, str]] = {}
         for layout in {i.layout for i in chosen if i.layout is not None}:
-            hashes[layout.namespace] = prompt_block_hashes(
+            block_hashes = prompt_block_hashes(
                 token_ids, layout, cache_salt=cache_salt, lora=lora
             )
-            matched = self.table.match(
-                snapshot_candidates(hashes[layout.namespace], n, layout)
-            )
+            candidates = snapshot_candidates(block_hashes, n, layout)
+            matched = self.table.match(candidates)
+            g = layout.granularity
+            position = len(block_hashes) * layout.hash_block_size // g * g
+            # What the request leaves behind: the last candidate, or a grid
+            # step deeper if the prompt ends on the grid.
+            chain = candidates
+            if not candidates or candidates[-1][0] != position:
+                sid = snapshot_id(
+                    layout.namespace, block_hashes, position, layout.hash_block_size
+                )
+                chain = [*candidates, (position, sid)]
+            dispatches[layout.namespace] = chain[-1]
+            # A KV prefix resumes at every grid position up to its end. A
+            # state resumes only where the engine saved one, which a router
+            # learns only from dispatches and reports.
+            if layout.resume == "kv_prefix" and position > 0:
+                self.table.add_chain(chain)
             # An instance may still be recorded with ids of a layout it had
             # before (reports that were in flight across a change).
             layout_hits = {
@@ -380,18 +409,14 @@ class SnapshotDispatcher:
             hits.update(layout_hits)
             if self.remote is not None:
                 hint = max((m for m, _ in layout_hits.values()), default=0)
-                remote_hit = await self.remote.match(
-                    layout, hashes[layout.namespace], n, hint
-                )
+                remote_hit = await self.remote.match(layout, block_hashes, n, hint)
                 if remote_hit is not None:
                     remote[layout.namespace] = remote_hit
         advice = []
         for instance in chosen:
             layout = instance.layout
-            m_hbm, hbm_id = hits.get(instance.url, (0, ""))
-            m_remote, remote_id = (
-                (0, "") if layout is None else remote.get(layout.namespace, (0, ""))
-            )
+            m_hbm = hits.get(instance.url, (0,))[0]
+            m_remote = 0 if layout is None else remote.get(layout.namespace, (0,))[0]
             hint: dict[str, int] | None = None
             dispatch = (0, "")
             if layout is not None:
@@ -400,15 +425,7 @@ class SnapshotDispatcher:
                 hint = {"position": max(m_hbm, m_remote)}
                 if instance.epoch is not None:
                     hint["epoch"] = instance.epoch
-                block_hashes = hashes[layout.namespace]
-                g = layout.granularity
-                position = len(block_hashes) * layout.hash_block_size // g * g
-                dispatch = (
-                    position,
-                    snapshot_id(
-                        layout.namespace, block_hashes, position, layout.hash_block_size
-                    ),
-                )
+                dispatch = dispatches[layout.namespace]
             advice.append(
                 InstanceAdvice(
                     instance=instance.url,
@@ -416,33 +433,23 @@ class SnapshotDispatcher:
                     m_remote=m_remote,
                     cost=score(n, m_hbm, m_remote, instance.load, self.score_config),
                     hint=hint,
-                    parent=(m_hbm, hbm_id)
-                    if m_hbm >= m_remote
-                    else (m_remote, remote_id),
                     dispatch=dispatch,
                 )
             )
         advice.sort(key=lambda a: a.cost)
         return advice
 
-    def record_dispatch(
-        self,
-        instance: str,
-        position: int,
-        snapshot_id: str,
-        parent: tuple[int, str] = (0, ""),
-    ) -> None:
+    def record_dispatch(self, instance: str, position: int, snapshot_id: str) -> None:
         """Record that a request expected to leave `snapshot_id` behind was
         sent to `instance` (`InstanceAdvice.dispatch`)."""
         if position > 0:
-            self.table.record(snapshot_id, position, instance, parent)
+            self.table.record(snapshot_id, position, instance)
 
     def record_response(
         self,
         instance: str,
         report: Mapping[str, Any],
         *,
-        parent: tuple[int, str] = (0, ""),
         dispatch: tuple[int, str] = (0, ""),
     ) -> bool:
         """Record a response's `kv_transfer_params["snapshot"]`.
@@ -450,9 +457,8 @@ class SnapshotDispatcher:
         Args:
             instance: The instance that prefilled the request.
             report: The snapshot report.
-            parent: `InstanceAdvice.parent` of the request.
-            dispatch: `InstanceAdvice.dispatch` of the request; dropped if
-                deeper than the reported `deepest`.
+            dispatch: `InstanceAdvice.dispatch` of the request; it and its
+                ancestors deeper than the reported `deepest` are dropped.
 
         Returns:
             Whether the instance's epoch changed, so its layout may have too:
@@ -466,9 +472,7 @@ class SnapshotDispatcher:
             state.epoch = report["epoch"]
         deepest = report["deepest"]
         if deepest["position"] > 0:
-            self.table.record(
-                deepest["snapshot_id"], deepest["position"], instance, parent
-            )
+            self.table.record(deepest["snapshot_id"], deepest["position"], instance)
         if dispatch[0] > deepest["position"]:
-            self.table.forget(dispatch[1], instance)
+            self.table.forget(dispatch[1], instance, above=deepest["position"])
         return changed

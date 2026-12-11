@@ -138,7 +138,7 @@ async def handle(request: web.Request) -> web.StreamResponse:
     kv_transfer_params = dict(body.get("kv_transfer_params") or {})
     if advice is not None and advice.hint is not None:
         kv_transfer_params["snapshot_hint"] = advice.hint
-        dispatcher.record_dispatch(target.url, *advice.dispatch, advice.parent)
+        dispatcher.record_dispatch(target.url, *advice.dispatch)
     if kv_transfer_params:
         body = {**body, "kv_transfer_params": kv_transfer_params}
 
@@ -187,7 +187,6 @@ async def handle(request: web.Request) -> web.StreamResponse:
         changed = dispatcher.record_response(
             prefill_url,
             report,
-            parent=advice.parent if advice else (0, ""),
             dispatch=advice.dispatch if advice else (0, ""),
         )
         if changed:

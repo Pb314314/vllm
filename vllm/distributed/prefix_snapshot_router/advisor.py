@@ -92,25 +92,22 @@ async def _advise(request: web.Request) -> web.Response:
         instances=body.get("instances"),
     )
     if body.get("record") and advice:
-        dispatcher.record_dispatch(
-            advice[0].instance, *advice[0].dispatch, advice[0].parent
-        )
+        dispatcher.record_dispatch(advice[0].instance, *advice[0].dispatch)
     return web.json_response({"instances": [asdict(a) for a in advice]})
 
 
 async def _record(request: web.Request) -> web.Response:
-    """Record a dispatch `{instance, dispatch: [position, snapshot_id],
-    parent?}` or a response `{instance, snapshot, parent?, dispatch?}`, with
-    the fields of the instance's advice."""
+    """Record a dispatch `{instance, dispatch: [position, snapshot_id]}` or a
+    response `{instance, snapshot, dispatch?}`, with `dispatch` from the
+    instance's advice."""
     body = await request.json()
     dispatcher = request.app[DISPATCHER_KEY]
     dispatch = tuple(body.get("dispatch") or (0, ""))
-    parent = tuple(body.get("parent") or (0, ""))
     if "snapshot" not in body:
-        dispatcher.record_dispatch(body["instance"], *dispatch, parent)
+        dispatcher.record_dispatch(body["instance"], *dispatch)
         return web.json_response({})
     changed = dispatcher.record_response(
-        body["instance"], body["snapshot"], parent=parent, dispatch=dispatch
+        body["instance"], body["snapshot"], dispatch=dispatch
     )
     if changed:
         layout = await fetch_layout(request.app[SESSION_KEY], body["instance"])
@@ -138,7 +135,12 @@ def build_app(dispatcher: SnapshotDispatcher) -> web.Application:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Address to bind. The service has no authentication and fetches "
+        "the URLs registered with it: expose it only to trusted routers.",
+    )
     parser.add_argument("--port", type=int, default=8300)
     parser.add_argument(
         "--instance",

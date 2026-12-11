@@ -6,6 +6,7 @@ import asyncio
 import importlib.util
 import json
 import os
+import sys
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -20,6 +21,7 @@ from vllm.distributed.prefix_snapshot_router import (
     DispatchTable,
     ScoreConfig,
     SnapshotDispatcher,
+    advisor,
     prompt_block_hashes,
     score,
 )
@@ -74,22 +76,36 @@ TURN2 = TURN1 + list(range(3000, 3080))
 def test_fork_still_hits_common_ancestor():
     table = DispatchTable()
     table.record(_id(TURN1, 96), 96, "a")
-    table.record(_id(TURN2, 176), 176, "a", parent=(96, _id(TURN1, 96)))
+    table.add_chain(_candidates(TURN2 + [1]))
+    table.record(_id(TURN2, 176), 176, "a")
     fork = TURN1 + list(range(4000, 4050))
     assert table.match(_candidates(TURN2 + [1] * 20)) == {"a": (176, _id(TURN2, 176))}
     # The deeper id of the other branch did not replace the shared one.
     assert table.match(_candidates(fork)) == {"a": (96, _id(TURN1, 96))}
-    assert table.get(_id(TURN2, 176)) == (176, _id(TURN1, 96))
+    assert table.get(_id(TURN2, 176)) == (176, _id(TURN2, 160))
+    assert table.get(_id(TURN2, 16)) == (16, "")
 
 
-def test_parent_is_always_shallower():
-    """Parent links never loop: a re-sent prompt is hinted at its own id, and
-    a stale hint can be deeper than what the engine reports."""
-    table = DispatchTable()
-    table.record(_id(TURN1, 96), 96, "a", parent=(96, _id(TURN1, 96)))
-    table.record(_id(TURN1, 32), 32, "b", parent=(96, _id(TURN1, 96)))
-    assert table.get(_id(TURN1, 96)) == (96, "")
-    assert table.get(_id(TURN1, 32)) == (32, "")
+@pytest.mark.parametrize("resume, m_hbm", [("kv_prefix", 64), ("state", 0)])
+def test_shared_system_prompt_found_on_every_instance(resume: str, m_hbm: int):
+    """Two sessions that share only a system prompt ran on a and b: a third
+    finds the system prompt on both. A KV prefix resumes at every grid
+    position; a state only where the engine saved one, so for a state layout
+    the router assumes none at the system prompt's end."""
+    layout = replace(LAYOUT, resume=resume)
+    system = list(range(7000, 7070))
+    dispatcher = SnapshotDispatcher()
+    for url in ("a", "b"):
+        dispatcher.set_instance(url, layout=layout.to_json(epoch=1))
+    prompt_a = system + list(range(8000, 8100))
+    (a,) = asyncio.run(dispatcher.advise(prompt_a, instances=["a"]))
+    dispatcher.record_dispatch("a", *a.dispatch)
+    prompt_b = system + list(range(9000, 9100))
+    (b,) = asyncio.run(dispatcher.advise(prompt_b, instances=["b"]))
+    report = {"deepest": {"position": 160, "snapshot_id": _id(prompt_b, 160)}}
+    dispatcher.record_response("b", {**report, "epoch": 1}, dispatch=b.dispatch)
+    advice = asyncio.run(dispatcher.advise(system + list(range(10000, 10050))))
+    assert {a.instance: a.m_hbm for a in advice} == {"a": m_hbm, "b": m_hbm}
 
 
 def test_shared_prefix_across_sessions_and_instances():
@@ -129,7 +145,6 @@ def test_epoch_drop_forgets_only_that_instance():
     table.record(_id(TURN2, 176), 176, "a")
     table.drop_instance("a")
     assert table.match(_candidates(TURN2 + [1])) == {"b": (96, _id(TURN1, 96))}
-    assert _id(TURN2, 176) not in table
 
 
 def test_lru_bound_evicts_least_recently_recorded():
@@ -140,8 +155,16 @@ def test_lru_bound_evicts_least_recently_recorded():
     table.record(ids[0], 16, "a")  # refresh: ids[1] is now the oldest
     table.record(ids[2], 48, "a")
     assert ids[1] not in table and ids[0] in table and ids[2] in table
-    table.drop_instance("a")
-    assert len(table) == 0
+
+
+def test_lru_evicts_a_prefix_from_its_end():
+    table = DispatchTable(max_snapshots=3)
+    chain = _candidates(TURN2)[:4]
+    table.add_chain(chain)
+    assert [sid in table for _, sid in chain] == [True, True, True, False]
+    table.record(chain[2][1], 48, "a")
+    table.add_chain(_candidates(TURN1 + [5] * 50)[-1:])
+    assert [sid in table for _, sid in chain] == [True, True, False, False]
 
 
 def test_score():
@@ -190,27 +213,27 @@ def test_dispatcher_advice_hint_and_records():
     assert (a.instance, a.m_hbm, a.m_remote) == ("a", 96, 176)
     assert (b.instance, b.m_hbm, b.m_remote) == ("b", 0, 176)
     assert a.hint == {"position": 176, "epoch": 7}
-    assert a.parent == (176, _id(TURN2, 176))
     assert a.dispatch == (192, _id(prompt, 192))
 
-    dispatcher.record_dispatch("a", *a.dispatch, a.parent)
+    dispatcher.record_dispatch("a", *a.dispatch)
     assert dispatcher.table.get(a.dispatch[1]) == (192, _id(TURN2, 176))
-    # The response reports less than estimated: the estimate is dropped.
+    next_turn = prompt + [2] * 16
+    assert dispatcher.table.match(_candidates(next_turn))["a"][0] == 192
+    # The response reports less than estimated: the estimate and its
+    # ancestors deeper than the report are dropped.
     changed = dispatcher.record_response(
         "a",
         {"deepest": {"position": 160, "snapshot_id": _id(prompt, 160)}, "epoch": 7},
-        parent=a.parent,
         dispatch=a.dispatch,
     )
     assert not changed
-    assert a.dispatch[1] not in dispatcher.table
-    assert _id(prompt, 160) in dispatcher.table
+    assert dispatcher.table.match(_candidates(next_turn))["a"][0] == 160
 
     # A new epoch drops what a held.
     changed = dispatcher.record_response(
         "a", {"deepest": {"position": 0, "snapshot_id": ""}, "epoch": 8}
     )
-    assert changed and len(dispatcher.table) == 0
+    assert changed and dispatcher.table.match(_candidates(next_turn)) == {}
     assert dispatcher.least_loaded("decode").url == "d"
 
 
@@ -448,7 +471,6 @@ def test_advisor_service():
                     {
                         "instance": engine_url,
                         "snapshot": report,
-                        "parent": advice["parent"],
                         "dispatch": advice["dispatch"],
                     },
                 )
@@ -463,6 +485,15 @@ def test_advisor_service():
             await engine_server.close()
 
     asyncio.run(run())
+
+
+def test_advisor_binds_localhost_by_default(monkeypatch: pytest.MonkeyPatch):
+    """The advisor has no authentication and fetches URLs it is given."""
+    bound: dict[str, Any] = {}
+    monkeypatch.setattr(sys, "argv", ["advisor"])
+    monkeypatch.setattr(advisor.web, "run_app", lambda app, **kw: bound.update(kw))
+    advisor.main()
+    assert bound["host"] == "127.0.0.1"
 
 
 def test_mooncake_matcher_real_master():

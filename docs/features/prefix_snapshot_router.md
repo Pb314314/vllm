@@ -13,11 +13,13 @@ Routing only changes where a request runs and which hint it carries. Each engine
 
 `DispatchTable` maps a snapshot id to the instances believed to hold it. One table serves every session and every instance: ids are content addresses, so nothing is keyed by session.
 
-- **Writes.** When a request is sent, the router records the snapshot it expects the request to leave behind: position `floor_g(n - lookahead)` of its `n` prompt tokens (0 if `n < lookahead`). When the response arrives, it records the reported `deepest` snapshot, and drops the estimate if the report is shallower. Recording an id that exists only adds the instance and refreshes it. Other ids are never replaced, so a request that forks off an earlier turn still finds the snapshots both branches share.
-- **Reads.** `match(candidates)` returns, per instance, the deepest of the request's candidate ids it holds: `m_hbm(i)`. Only recorded positions can match, so a prefix shared across sessions is found once some request was recorded at or below its end.
-- **Bounds.** Entries are evicted least recently recorded first beyond `max_snapshots` (default 100,000). An instance stops counting as a holder `ttl` seconds (default 600) after it was last recorded.
+- **Writes.** When a request is sent, the router records the snapshot it expects the request to leave behind: position `floor_g(n - lookahead)` of its `n` prompt tokens (0 if `n < lookahead`). When the response arrives, it records the reported `deepest` snapshot, and if the report is shallower drops the estimate and the ids between the two. Recording an id that exists only adds the instance and refreshes it. Other ids are never replaced, so a request that forks off an earlier turn still finds the snapshots both branches share.
+- **Every grid position (`kv_prefix` layouts).** A full-attention engine can resume at any grid position below a prefix it holds, so `advise` adds the prompt's ids at `g, 2g, ...` to the table, and recording a snapshot also marks the shallower ids of its prompt as held. Two sessions that share a system prompt of `S` tokens and ran on two instances therefore give a third session `m_hbm = floor_g(S)` on both. This costs `O(n/g)` per request, and the table holds about one id per grid position of each distinct prefix.
+- **Reported positions only (`state` layouts).** A hybrid engine resumes only where it saved a state (e.g. at the end of a prompt), not at every grid position. The table records only the dispatch estimate and the reported `deepest`, so a prefix shared across sessions is found once some request was recorded at its end.
+- **Reads.** `match(candidates)` returns, per instance, the deepest of the request's candidate ids it holds: `m_hbm(i)`.
+- **Bounds.** Ids are evicted least recently used first beyond `max_snapshots` (default 100,000), and after `ttl` seconds (default 600) without use. Recording a snapshot also refreshes its ancestors, so a prefix is evicted from its end. An instance stops counting as a holder `ttl` seconds after it was last recorded. Size `max_snapshots` to about the HBM token capacity of all instances divided by `g`.
 - **Epochs.** A report (or a layout) with a new epoch drops everything the table holds for that instance; the router then fetches the instance's layout again. With data parallelism behind one API server, the engines' epochs differ and alternate in responses, which drops the instance's entries over and over: give each data parallel rank its own API server (external load balancing) and register each as an instance.
-- **Parents.** Each id keeps the id its first recording was hinted at (its parent) when that is shallower, so parent links always point to a shorter prefix of the same prompt and never loop. A parent may be missing from the table: evicted, or known only to the remote store.
+- **Parents.** In a `kv_prefix` layout each id links to the id one grid step shallower of the same prompt; recording and dropping estimates follow these links. `get(snapshot_id)` returns `(position, parent id)`.
 
 ## Choosing an instance
 
@@ -49,23 +51,22 @@ dispatcher.set_instance(url, role="both", layout=layout)  # GET /snapshot/layout
 
 advice = (await dispatcher.advise(token_ids, cache_salt=cache_salt))[0]
 body["kv_transfer_params"] = {"snapshot_hint": advice.hint}
-dispatcher.record_dispatch(advice.instance, *advice.dispatch, advice.parent)
+dispatcher.record_dispatch(advice.instance, *advice.dispatch)
 # ... send the request to advice.instance ...
 if dispatcher.record_response(
     advice.instance,
     response["kv_transfer_params"]["snapshot"],
-    parent=advice.parent,
     dispatch=advice.dispatch,
 ):
     ...  # the epoch changed: fetch the instance's layout again
 ```
 
-`advise` returns one `InstanceAdvice` per candidate instance, cheapest first, with `m_hbm`, `m_remote`, `cost`, `hint`, `parent` and `dispatch` (the last two as `(position, snapshot id)`), so a router can apply its own policy instead of taking the first.
+`advise` returns one `InstanceAdvice` per candidate instance, cheapest first, with `m_hbm`, `m_remote`, `cost`, `hint` and `dispatch` (as `(position, snapshot id)`), so a router can apply its own policy instead of taking the first.
 
 ## HTTP service
 
 ```console
-python -m vllm.distributed.prefix_snapshot_router.advisor --port 8300 \
+python -m vllm.distributed.prefix_snapshot_router.advisor --host 127.0.0.1 --port 8300 \
     --instance http://10.0.0.1:8000 --instance http://10.0.0.2:8000,prefill \
     [--mooncake-url http://10.0.0.9:9003 --mooncake-model-key <key>]
 ```
@@ -75,10 +76,12 @@ python -m vllm.distributed.prefix_snapshot_router.advisor --port 8300 \
 | `PUT /instances` | `{url, role?, layout?, load?}`; `role` is `both`, `prefill` or `decode`; a new instance's layout is fetched from it if not given | `{url, role}` |
 | `DELETE /instances` | `{url}` | `{}` |
 | `GET /instances` | | `[{url, role, layout, load}]` |
-| `POST /advise` | `{token_ids, cache_salt?, lora?: {name, path}, instances?, record?}`; `record` also records the dispatch to the cheapest instance | `{instances: [{instance, m_hbm, m_remote, cost, hint, parent, dispatch}]}`, cheapest first |
-| `POST /record` | a dispatch `{instance, dispatch, parent?}` or a response `{instance, snapshot, parent?, dispatch?}`, with `parent` and `dispatch` from the instance's advice | `{epoch_changed}` for a response |
+| `POST /advise` | `{token_ids, cache_salt?, lora?: {name, path}, instances?, record?}`; `record` also records the dispatch to the cheapest instance | `{instances: [{instance, m_hbm, m_remote, cost, hint, dispatch}]}`, cheapest first |
+| `POST /record` | a dispatch `{instance, dispatch}` or a response `{instance, snapshot, dispatch?}`, with `dispatch` from the instance's advice | `{epoch_changed}` for a response |
 
 A router makes one `POST /advise` per request (with `record: true` if it follows the advice) and one `POST /record` per response. The service holds an approximate view only: restarting it loses nothing the engines need.
+
+The service has no authentication, and `PUT /instances` makes it fetch `GET /snapshot/layout` from any URL a caller registers. It binds `127.0.0.1` by default; use `--host` to serve routers on other hosts only on a trusted network (see [Security](../usage/security.md#prefix-snapshot-advisor)).
 
 ## Reference proxy
 

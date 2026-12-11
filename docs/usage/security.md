@@ -464,6 +464,10 @@ vLLM supports loading out-of-tree HTTP routes via the `vllm.endpoint_plugins` en
 4. **Remember the `vllm.general_plugins` pairing.** A plugin that also needs new engine side behavior ships that half separately via `vllm.general_plugins` which loads in every worker process under the default (load all unless restricted) posture. Allowlisting the endpoint plugin does not by itself restrict its paired engine side plugin. Need to review both.
 5. **Authenticate plugin routes that request shutdown.** `--api-key` does not cover plugin routes such as `/plugins/<plugin-name>/...`. `state.request_shutdown()` requests process-local shutdown, so a plugin that calls it from a route handler must authenticate that route; otherwise any client that reaches the port can stop the server.
 
+## Prefix Snapshot Advisor
+
+The [prefix snapshot advisor](../features/prefix_snapshot_router.md#http-service) (`python -m vllm.distributed.prefix_snapshot_router.advisor`) has no authentication, and `PUT /instances` makes it send `GET` requests to any URL a caller registers. It binds `127.0.0.1` by default; if you pass `--host` to serve routers on other hosts, restrict access to them with network controls.
+
 ## gRPC Interface
 
 vLLM provides optional gRPC `Inference`, `Control`, and `KvEvents` services on a separate TCP port, enabled via the `--grpc-port` flag. When not specified, no gRPC server is started. The gRPC listener binds to the same host address as the HTTP server.
