@@ -81,7 +81,7 @@ python -m vllm.distributed.prefix_snapshot_router.advisor --host 127.0.0.1 --por
 
 A router makes one `POST /advise` per request (with `record: true` if it follows the advice) and one `POST /record` per response. The service holds an approximate view only: restarting it loses nothing the engines need.
 
-The service has no authentication, and `PUT /instances` makes it fetch `GET /snapshot/layout` from any URL a caller registers. It binds `127.0.0.1` by default; use `--host` to serve routers on other hosts only on a trusted network (see [Security](../usage/security.md#prefix-snapshot-advisor)).
+The service has no authentication; see [Security](../usage/security.md#prefix-snapshot-advisor) before using `--host`.
 
 ## Reference proxy
 

@@ -50,14 +50,15 @@ def prompt_block_hashes(
     hash_fn = get_hash_fn_by_name(layout.hash_algo)
     block_size, lookahead = layout.hash_block_size, layout.lookahead
     lora_keys: list[Any] = [("lora", *lora)] if lora else []
+    first_keys = (
+        tuple(lora_keys + ([("cache_salt", cache_salt)] if cache_salt else [])) or None
+    )
+    keys = tuple(lora_keys) or None
     hashes: list[BlockHash] = []
     parent = BlockHash(layout.none_hash)
     for start in range(0, len(token_ids) - lookahead - block_size + 1, block_size):
         end = start + block_size
-        keys = lora_keys + (
-            [("cache_salt", cache_salt)] if start == 0 and cache_salt else []
-        )
-        extra_keys: tuple[Any, ...] | None = tuple(keys) if keys else None
+        extra_keys: tuple[Any, ...] | None = first_keys if start == 0 else keys
         if lookahead:
             extra_keys = (extra_keys, *token_ids[end : end + lookahead])
         parent = hash_block_tokens(hash_fn, parent, token_ids[start:end], extra_keys)
@@ -153,7 +154,7 @@ class DispatchTable:
             sid = entry.parent
         self._evict(now)
 
-    def forget(self, snapshot_id: str, instance: str, above: int = 0) -> None:
+    def forget(self, snapshot_id: str, instance: str, above: int) -> None:
         """Record that `instance` does not hold `snapshot_id`, nor its
         ancestors deeper than `above`."""
         sid = snapshot_id
@@ -394,12 +395,13 @@ class SnapshotDispatcher:
                     layout.namespace, block_hashes, position, layout.hash_block_size
                 )
                 chain = [*candidates, (position, sid)]
-            dispatches[layout.namespace] = chain[-1]
-            if layout.resume == "state" and layout.lookahead == 1 and n % g == 0:
-                # The engine saves the state at n, not a grid step earlier,
-                # and its id needs the first generated token: only the report
-                # can name it.
-                dispatches[layout.namespace] = (0, "")
+            # The engine saves the state at n, not a grid step earlier, and
+            # its id needs the first generated token: only the report can
+            # name it.
+            state_at_n = (
+                layout.resume == "state" and layout.lookahead == 1 and n % g == 0
+            )
+            dispatches[layout.namespace] = (0, "") if state_at_n else chain[-1]
             # A KV prefix resumes at every grid position up to its end. A
             # state resumes only where the engine saved one, which a router
             # learns only from dispatches and reports.
@@ -477,8 +479,7 @@ class SnapshotDispatcher:
             self.table.drop_instance(instance)
             state.epoch = report["epoch"]
         deepest = report["deepest"]
-        if deepest["position"] > 0:
-            self.table.record(deepest["snapshot_id"], deepest["position"], instance)
+        self.record_dispatch(instance, deepest["position"], deepest["snapshot_id"])
         if dispatch[0] > deepest["position"]:
             self.table.forget(dispatch[1], instance, above=deepest["position"])
         return changed
