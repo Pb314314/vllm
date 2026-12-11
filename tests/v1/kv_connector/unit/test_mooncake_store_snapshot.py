@@ -14,23 +14,33 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from tests.v1.core.test_prefix_caching import _make_hybrid_kv_cache_config
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     mamba_layer,
 )
 from tests.v1.kv_connector.unit.test_mooncake_store_scheduler import (
     _make_bare_scheduler,
+    _StubLookupClient,
 )
 from tests.v1.kv_connector.unit.test_mooncake_store_worker import (
     _make_partial_tail_send_thread,
     _make_store_sending_thread,
     _run_store_req,
 )
+from tests.v1.kv_connector.unit.utils import (
+    EOS_TOKEN_ID,
+    create_model_runner_output,
+    create_scheduler,
+    create_vllm_config,
+    set_mtp_config,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
     MooncakeStoreCoordinator,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
     ChunkedTokenDatabase,
+    MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
     RequestTracker,
     SnapshotCommit,
@@ -42,10 +52,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
     MooncakeLookupResult,
     MooncakeStoreWorker,
 )
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import KVConnectorBlockState
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import KVConnectorOutput
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
 
 # ---------------------------------------------------------------------------
 # Scheduler: commits follow the normal save jobs
@@ -291,6 +304,114 @@ def test_snapshot_mode_keeps_the_save_path():
 
     keys = put_keys(metas)
     assert keys and put_keys(snap_metas) == keys
+
+
+def _engine_run(snapshot, prompts, lookahead):
+    """Serve `prompts` one after another through the real `Scheduler`, with
+    every save job reported done in its step. Returns each step's scheduled
+    tokens and save jobs, the states the core offered, and the commits."""
+    config = create_vllm_config(
+        kv_connector="MooncakeStoreConnector",
+        kv_role="kv_both",
+        max_num_batched_tokens=32,
+        kv_connector_extra_config={"enable_snapshot": snapshot},
+    )
+    if lookahead:
+        set_mtp_config(config, lookahead)
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
+        "scheduler.LookupKeyClient",
+        return_value=_StubLookupClient(hit_tokens=0),
+    ):
+        scheduler = create_scheduler(
+            config,
+            num_blocks=60,
+            kv_cache_config=_make_hybrid_kv_cache_config(16, 60, ["full", "mamba"]),
+        )
+    offered: dict[str, list[int]] = {}
+    take = scheduler.kv_cache_manager.take_boundary_state_offloads
+
+    def record_offers():
+        offers = take()
+        for req_id, states in offers.items():
+            offered.setdefault(req_id, []).extend(b for _, _, b in states)
+        return offers
+
+    scheduler.kv_cache_manager.take_boundary_state_offloads = record_offers
+    init_none_hash(sha256)
+    queue = []
+    for i, tokens in enumerate(prompts):
+        params = SamplingParams(max_tokens=3)
+        params.update_from_generation_config({}, EOS_TOKEN_ID)
+        queue.append(
+            Request(
+                request_id=f"r{i}",
+                prompt_token_ids=tokens,
+                sampling_params=params,
+                pooling_params=None,
+                block_hasher=get_request_block_hasher(16, sha256, lookahead),
+            )
+        )
+    steps, commits = [], []
+    for _ in range(100):
+        if not scheduler.requests and queue:
+            scheduler.add_request(queue.pop(0))
+        output = scheduler.schedule()
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, MooncakeStoreConnectorMetadata)
+        commits += [(c.req_id, c.parent, c.positions) for c in meta.snapshot_commits]
+        steps.append(
+            (
+                dict(output.num_scheduled_tokens),
+                [(m.req_id, m.token_len_chunk, m.boundary_puts) for m in meta.requests],
+            )
+        )
+        running = [scheduler.requests[r] for r in output.num_scheduled_tokens]
+        done = {m.store_job_id: 1 for m in meta.requests}
+        scheduler.update_from_output(
+            output,
+            create_model_runner_output(
+                running,
+                kv_connector_worker_meta=MooncakeStoreWorkerMetadata(
+                    completed_saves=done
+                ),
+            ),
+        )
+        if not scheduler.requests and not queue and not meta.snapshot_commits:
+            break
+    return steps, offered, commits
+
+
+@pytest.mark.parametrize(
+    "prompts,lookahead,chains",
+    [
+        ([list(range(70))], 0, [("r0", 0, [32]), ("r0", 32, [64])]),
+        # MTP: block hashes cover two lookahead tokens past each block.
+        ([list(range(65))], 2, [("r0", 0, [32]), ("r0", 32, [64])]),
+        # The second request shares a prefix whose KV the first one stored.
+        (
+            [[7] * 40 + [50] * 30, [7] * 40 + [60] * 30],
+            0,
+            [("r0", 0, [32]), ("r0", 32, [64]), ("r1", 0, [64])],
+        ),
+    ],
+    ids=["prompt", "mtp-lookahead", "shared-prefix"],
+)
+def test_engine_commits_what_main_stores(prompts, lookahead, chains):
+    """Driven by the real scheduler and KV cache manager, snapshot mode
+    schedules and saves exactly as main does, and commits each state the core
+    offered once its save job is done."""
+    steps, offered, commits = _engine_run(True, prompts, lookahead)
+    main_steps, main_offered, main_commits = _engine_run(False, prompts, lookahead)
+    # The only extra work is an empty step that carries the last commit out.
+    idle = ({}, [])
+    assert [s for s in steps if s != idle] == [s for s in main_steps if s != idle]
+    assert steps.count(idle) - main_steps.count(idle) <= 1
+    assert offered == main_offered and not main_commits
+    assert commits == chains
+    assert {r: [p for c in commits if c[0] == r for p in c[2]] for r in offered} == (
+        offered
+    )
 
 
 # ---------------------------------------------------------------------------
