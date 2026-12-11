@@ -5,7 +5,9 @@
 import asyncio
 import importlib.util
 import json
+import os
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +24,7 @@ from vllm.distributed.prefix_snapshot_router import (
     score,
 )
 from vllm.distributed.prefix_snapshot_router.advisor import build_app
+from vllm.distributed.prefix_snapshot_router.mooncake import MooncakeSnapshotMatcher
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.prefix_snapshot import (
     SnapshotLayout,
@@ -414,3 +417,62 @@ def test_advisor_service():
             await engine_server.close()
 
     asyncio.run(run())
+
+
+def test_mooncake_matcher_real_master():
+    """Against a running master: `VLLM_TEST_MC_SNAP_MASTER=host:rpc_port`,
+    `VLLM_TEST_MC_SNAP_HTTP=http://host:metrics_port`, and Mooncake's Python
+    package on `PYTHONPATH`."""
+    master = os.environ.get("VLLM_TEST_MC_SNAP_MASTER")
+    http = os.environ.get("VLLM_TEST_MC_SNAP_HTTP")
+    if not master or not http:
+        pytest.skip("VLLM_TEST_MC_SNAP_MASTER / VLLM_TEST_MC_SNAP_HTTP not set")
+    from mooncake.store import MooncakeDistributedStore
+
+    store = MooncakeDistributedStore()
+    assert (
+        store.setup("127.0.0.1", "P2PHANDSHAKE", 64 << 20, 16 << 20, "tcp", "", master)
+        == 0
+    )
+    try:
+        for namespace in (LAYOUT.namespace, "vllm-test-other"):
+            assert (
+                store.snapshot_register(
+                    model_key="router-test",
+                    namespace=namespace,
+                    granularity=LAYOUT.granularity,
+                    hash_block_size=LAYOUT.hash_block_size,
+                    resume=LAYOUT.resume,
+                    hash_algo=LAYOUT.hash_algo,
+                    none_hash=LAYOUT.none_hash,
+                    key_prefixes=["rt@"],
+                )
+                == 0
+            )
+        assert store.put("rt@k1", b"x" * 1024) == 0
+        commit = {
+            "id": _id(TURN1, 32),
+            "keys": ["rt@k1"],
+            "aliases": [_id(TURN1, 16)],
+            "position": 32,
+        }
+        assert store.snapshot_commit_batch([commit]) == [0]
+
+        async def run():
+            matcher = MooncakeSnapshotMatcher(http, "router-test", timeout=5)
+            hashes = prompt_block_hashes(TURN1, LAYOUT)
+            try:
+                hit = await matcher.match(LAYOUT, hashes, len(TURN1), 0)
+                hinted = await matcher.match(LAYOUT, hashes, len(TURN1), 32)
+                # Instances of another namespace cannot load it.
+                other_layout = replace(LAYOUT, namespace="vllm-test-other")
+                other = await matcher.match(other_layout, hashes, len(TURN1), 0)
+            finally:
+                await matcher.close()
+            return hit, hinted, other
+
+        hit, hinted, other = asyncio.run(run())
+        assert hit == hinted == (32, _id(TURN1, 32))
+        assert other is None
+    finally:
+        store.close()
