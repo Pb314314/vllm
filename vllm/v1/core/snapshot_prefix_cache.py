@@ -776,10 +776,16 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         index = self.index
         pool = self.block_pool
         tables = self.get_blocks(request.request_id)
-        # Blocks hashed for a step that never ran (preempted inside the
-        # scheduling step that cached them) hold no KV.
+        # Tokens of the request's local hit. Another request hashed these
+        # blocks and wrote their KV, so they are never rolled back, and that
+        # request may still commit them.
+        rs = index.reqs.get(request.request_id)
+        num_hit = rs.num_hit if rs is not None else 0
+        # Blocks this request hashed for a step that never ran (preempted
+        # inside the scheduling step that cached them) hold no KV. A failed
+        # async load frees the request at 0 computed tokens; its hit stays.
         for gid in index.cacheable_group_ids:
-            for block in tables[gid]:
+            for block in tables[gid][num_hit // self.group_block_sizes[gid] :]:
                 if (
                     block.block_hash is not None
                     and block.block_hash_num_tokens is not None
@@ -789,14 +795,20 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
         self._commit(request)
-        # Open tails, duplicate copies and states no snapshot uses. Not the
-        # blocks of the request's hit: another request hashed them and may
-        # still commit them.
-        rs = index.reqs.get(request.request_id)
-        num_hit = rs.num_hit if rs is not None else 0
+        # Open tails, duplicate copies and states no snapshot uses. In the hit,
+        # only blocks left with a partial-tail key (their node was dropped):
+        # no snapshot can own them.
         for gid in index.cacheable_group_ids:
-            for block in tables[gid][num_hit // self.group_block_sizes[gid] :]:
-                if block.block_hash is not None and block.block_id not in index.owner:
+            bs = self.group_block_sizes[gid]
+            for i, block in enumerate(tables[gid]):
+                if (
+                    block.block_hash is not None
+                    and block.block_id not in index.owner
+                    and (
+                        i >= num_hit // bs
+                        or block.block_hash_num_tokens != (i + 1) * bs
+                    )
+                ):
                     pool._maybe_evict_cached_block(block)
         index.release(request.request_id)
 

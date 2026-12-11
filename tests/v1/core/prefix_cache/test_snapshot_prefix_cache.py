@@ -21,7 +21,9 @@ from tests.v1.core.utils import (
 )
 from tests.v1.core.utils import mamba_layer as _mamba_layer
 from tests.v1.kv_connector.unit import utils as pd_utils
+from vllm.config import KVTransferConfig
 from vllm.distributed.kv_events import BlockRemoved, BlockStored
+from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
@@ -33,6 +35,7 @@ from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
 )
 from vllm.v1.core.prefix_snapshot import SnapshotRequest, get_snapshot_layout
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.core.snapshot_prefix_cache import (
@@ -40,7 +43,7 @@ from vllm.v1.core.snapshot_prefix_cache import (
     SnapshotKVCacheCoordinator,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
 pytestmark = pytest.mark.cpu_test
@@ -80,6 +83,7 @@ def _scheduler(
     num_blocks: int,
     mode: str = "snapshot",
     max_num_batched_tokens: int = 8192,
+    kv_transfer_config: KVTransferConfig | None = None,
     **kwargs,
 ) -> Scheduler:
     """A scheduler over `groups`, built as `create_scheduler` builds one."""
@@ -93,6 +97,8 @@ def _scheduler(
     )
     vllm_config = base.vllm_config
     vllm_config.cache_config.prefix_caching_mode = mode  # type: ignore[assignment]
+    if kv_transfer_config is not None:
+        vllm_config.kv_transfer_config = kv_transfer_config
     block_sizes = [g.block_size for g in groups]
     return Scheduler(
         vllm_config=vllm_config,
@@ -134,9 +140,12 @@ def _request(
     )
 
 
-def _step(scheduler: Scheduler, check: bool = True) -> list[str]:
+def _step(
+    scheduler: Scheduler, check: bool = True, **kv_connector_output
+) -> tuple[SchedulerOutput, dict[str, dict | None]]:
     """Run one step; every request that reached its end samples token 7.
-    Returns the ids of the requests that finished."""
+    `kv_connector_output` fills the step's `KVConnectorOutput`. Returns the
+    scheduler output and the `kv_transfer_params` of each finished request."""
     output = scheduler.schedule()
     req_ids = list(output.num_scheduled_tokens)
     sampled = []
@@ -144,19 +153,28 @@ def _step(scheduler: Scheduler, check: bool = True) -> list[str]:
         request = scheduler.requests[req_id]
         done = request.num_computed_tokens >= request.num_tokens
         sampled.append([7] if done else [])
-    finished = []
+    finished = {}
     outputs = scheduler.update_from_output(
-        output, ModelRunnerOutput(req_ids=req_ids, sampled_token_ids=sampled)
+        output,
+        ModelRunnerOutput(
+            req_ids=req_ids,
+            sampled_token_ids=sampled,
+            kv_connector_output=(
+                KVConnectorOutput(**kv_connector_output)
+                if kv_connector_output
+                else None
+            ),
+        ),
     )
     for eco in outputs.values():
         for out in eco.outputs:
             if out.finish_reason is not None:
-                finished.append(out.request_id)
+                finished[out.request_id] = out.kv_transfer_params
     if check and isinstance(
         scheduler.kv_cache_manager.coordinator, SnapshotKVCacheCoordinator
     ):
         _index(scheduler).check()
-    return finished
+    return output, finished
 
 
 def _drain(scheduler: Scheduler, max_steps: int = 1000) -> None:
@@ -500,13 +518,27 @@ def test_match_equals_main_finder(hybrid: bool, seed: int):
                 assert request.snapshot.hint_used == hint_used
 
 
-def _report(scheduler: Scheduler, tokens: list[int], position: int) -> dict:
-    """Run a request with a snapshot hint; return its snapshot report."""
-    request = _request(
+def _enable_reports(scheduler: Scheduler) -> None:
+    """Give the scheduler the snapshot layout the engine publishes."""
+    kv_cache_config = scheduler.kv_cache_config
+    kv_cache_config.hash_block_size = BS
+    kv_cache_config.cache_hit_alignment_tokens = scheduler.block_size
+    scheduler.snapshot_layout = get_snapshot_layout(
+        scheduler.vllm_config, kv_cache_config
+    )
+
+
+def _hinted_request(tokens: list[int], position: int, **kwargs) -> Request:
+    return _request(
         tokens,
         extra_args={"kv_transfer_params": {"snapshot_hint": {"position": position}}},
+        **kwargs,
     )
-    scheduler.add_request(request)
+
+
+def _report(scheduler: Scheduler, tokens: list[int], position: int) -> dict:
+    """Run a request with a snapshot hint; return its snapshot report."""
+    scheduler.add_request(_hinted_request(tokens, position))
     for _ in range(100):
         output = scheduler.schedule()
         req_ids = list(output.num_scheduled_tokens)
@@ -529,13 +561,8 @@ def test_report_carries_the_lookup_s_hint_outcome():
     Mooncake master does), not `deeper` as comparing the hit with the hint
     would."""
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=64)
+    _enable_reports(scheduler)
     g = _index(scheduler).g
-    kv_cache_config = scheduler.kv_cache_config
-    kv_cache_config.hash_block_size = BS
-    kv_cache_config.cache_hit_alignment_tokens = g
-    scheduler.snapshot_layout = get_snapshot_layout(
-        scheduler.vllm_config, kv_cache_config
-    )
     prompt = list(range(3 * g + g // 2))
     _run(scheduler, _request(prompt))
     tokens = prompt + list(range(1000, 1000 + 2 * g))
@@ -899,6 +926,35 @@ def test_full_attention_groups_of_different_block_sizes():
     assert _hit(scheduler, prompt + [7] * 39 + [1]) == 96
 
 
+def test_partial_tail_key_left_in_a_lost_hit_block():
+    """With a 32-token group over 16-token hashes, a request whose prompt ends
+    at 85 also keys the hit block [64, 96) at 80 (a partial tail). A connector
+    eviction of that block drops the node at 96; the request's next caching
+    step keys the block at 80 again. No snapshot can own it, so the release
+    uncaches it (no dead KV)."""
+    scheduler = _scheduler([_fa_group(16, "a"), _fa_group(32, "b")], num_blocks=40)
+    manager = scheduler.kv_cache_manager
+    index = _index(scheduler)
+    tokens = list(range(110))
+    _run(scheduler, _request(tokens[:97]))
+    # A resumed request: prompt 85, its output already past 96.
+    request = _request(tokens[:85], max_tokens=50)
+    request.append_output_token_ids(tokens[85:])
+    blocks, num_hit, _ = manager.get_computed_blocks(request)
+    assert num_hit == 96
+    _allocate(
+        scheduler, request, 8, num_new_computed_tokens=96, new_computed_blocks=blocks
+    )
+    block = manager.coordinator.get_blocks(request.request_id)[1][2]
+    manager.evict_blocks({block.block_id})
+    index.check()
+    _allocate(scheduler, request, 8)
+    assert block.block_hash_num_tokens == 80
+    request.status = RequestStatus.FINISHED_ABORTED
+    manager.free(request)
+    index.check(quiescent=True)
+
+
 @pytest.mark.parametrize(
     ("connectors", "supported"),
     [
@@ -1015,3 +1071,140 @@ def test_prefill_instance_keeps_blocks_being_sent():
     )
     pd_utils.assert_scheduler_empty(scheduler)
     index.check(quiescent=True)
+
+
+# Connector loads. MooncakeStoreConnector loads asynchronously, colocated
+# (`kv_both`) and as a child of the prefill side's MultiConnector: the request
+# waits with its local hit allocated and caches the loaded blocks only when
+# the load lands (`delay_cache_blocks`).
+
+
+class _HybridMockKVConnector(pd_utils.MockKVConnector, SupportsHMA):
+    def request_finished_all_groups(self, request, block_ids):
+        return False, None
+
+
+def _load_scheduler(hybrid: bool, mode: str, policy: str = "recompute") -> Scheduler:
+    scheduler = _scheduler(
+        [_fa_group(), _mamba_group()] if hybrid else [_fa_group()],
+        num_blocks=32,
+        mode=mode,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector=_HybridMockKVConnector.__name__,
+            kv_connector_module_path=__name__,
+            kv_role="kv_both",
+            kv_load_failure_policy=policy,
+            kv_connector_extra_config={"matched_tokens": 0, "is_async": False},
+        ),
+    )
+    _enable_reports(scheduler)
+    return scheduler
+
+
+def _start_load(scheduler: Scheduler, request: Request, num_tokens: int) -> None:
+    """Admit `request`; the connector loads `num_tokens` past its local hit."""
+    connector = scheduler.connector
+    assert isinstance(connector, pd_utils.MockKVConnector)
+    connector.config = pd_utils.MockKVConfig(matched_tokens=num_tokens, is_async=True)
+    scheduler.add_request(request)
+    _step(scheduler)
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    connector.config = pd_utils.MockKVConfig()
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_async_load_extends_the_local_hit(hybrid: bool, mode: str):
+    """A request with a 32-token local hit waits for 32 more tokens from the
+    connector. Its hit stays pinned while the pool runs dry; when the load
+    lands it resumes at 64, and later requests hit what it cached as in block
+    mode. The report splits the hit and labels the hint by length, not by
+    the HBM probe (`resolved`)."""
+    scheduler = _load_scheduler(hybrid, mode)
+    pool = scheduler.kv_cache_manager.block_pool
+    prompt = list(range(40))
+    _run(scheduler, _request(prompt))
+    tokens = prompt[:32] + list(range(500, 569))
+    request = _hinted_request(tokens, 32, max_tokens=2)
+    _start_load(scheduler, request, 32)
+    if mode == "snapshot":
+        index = _index(scheduler)
+        hit = index.nodes[request.block_hashes[1]]
+        assert index.reqs[request.request_id].tip is hit
+    # All but one free block: the pinned hit (and its retired state, handed
+    # out last) survives.
+    held = pool.get_new_blocks(pool.get_num_free_blocks() - 1)
+    if mode == "snapshot":
+        index.check()
+        assert hit.alive and hit.pins == 1
+        assert not hybrid or hit.state is not None
+    pool.free_blocks(held)
+
+    _step(scheduler, finished_recving={request.request_id})
+    output, _ = _step(scheduler)
+    (new_req,) = output.scheduled_new_reqs
+    assert new_req.num_computed_tokens == 64
+    reports = {}
+    while scheduler.requests:
+        reports.update(_step(scheduler)[1])
+    if mode == "snapshot":
+        index.check(quiescent=True)
+        # The request's chain grew from its hit through the loaded tokens.
+        chain = index.nodes[request.block_hashes[5]].chain()
+        assert hit in chain
+        assert [n.position for n in chain] == (
+            [32, 96] if hybrid else [16, 32, 48, 64, 80, 96]
+        )
+    params = reports[request.request_id]
+    assert params is not None
+    assert params["snapshot"]["hit"] == {
+        "hbm": 32,
+        "remote": 32,
+        "hint_used": "deeper",
+    }
+    # Main saves no state at the loaded end (64) or inside the prompt, so
+    # hybrid forks resume at 32.
+    forks = [_hit(scheduler, tokens[:p] + [9999] * 20) for p in (32, 48, 64, 80)]
+    assert forks == ([32] * 4 if hybrid else [32, 48, 64, 80])
+    assert _hit(scheduler, tokens + [7, 7, 1]) == 96
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+@pytest.mark.parametrize(
+    ("hybrid", "failure", "policy", "resume"),
+    [
+        (False, "block", "recompute", 48),
+        (False, "block", "fail", None),
+        (False, "request", "recompute", 32),
+        (True, "request", "recompute", 32),
+        (True, "request", "fail", None),
+    ],
+)
+def test_failed_async_load(
+    hybrid: bool, failure: str, policy: str, resume: int | None, mode: str
+):
+    """A load into [32, 64) fails: one block (single-group layouts) or the
+    whole request. With `recompute` the request resumes at its valid prefix;
+    a whole-request failure frees its blocks and reschedules it, so it
+    resumes from its local hit again. With `fail` the request errors out.
+    Either way the local hit stays cached, as in block mode."""
+    scheduler = _load_scheduler(hybrid, mode, policy)
+    prompt = list(range(40))
+    _run(scheduler, _request(prompt))
+    tokens = prompt[:32] + list(range(500, 569))
+    request = _request(tokens, max_tokens=2)
+    _start_load(scheduler, request, 32)
+    if failure == "block":
+        block_ids = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+        failed = {"invalid_block_ids": {block_ids[0][3]}}
+    else:
+        failed = {"failed_recving": {request.request_id}}
+    _step(scheduler, finished_recving={request.request_id}, **failed)
+    if resume is None:
+        assert request.status == RequestStatus.FINISHED_ERROR
+    else:
+        output, _ = _step(scheduler)
+        (new_req,) = output.scheduled_new_reqs
+        assert new_req.num_computed_tokens == resume
+    _drain(scheduler)
+    assert _hit(scheduler, prompt[:32] + [9999] * 20) == 32

@@ -139,7 +139,6 @@ Idle snapshot blocks count as free, as in block mode, so the free-block count, a
 - Without memory pressure, a request hits the same number of tokens in both modes, except in the cases below.
 - Under memory pressure, the two modes evict different blocks, so a hit can be shorter or longer than in block mode, by up to the whole prompt.
 - Hybrid models, a request that stopped at least one block past its last saved state (aborted or preempted during prefill): snapshot mode frees the KV after that state when the request stops. Block mode keeps it, so the next request that shares that part of the prompt saves a state at the end of the shared part, and the request after it hits there. In snapshot mode that state is saved one request later, from the KV of the request in between, so one request on that branch hits shallower, by at most the distance from the stopped request's last state to the end of the shared part. A request that finishes normally leaves less than one block after its last state, so this does not happen.
-- Hybrid models, a request whose local hit is cut below the snapshot it matched (for example, a KV connector loads the end of the hit itself): snapshot mode does not keep that request's later states, so a later request that block mode would resume from one of them hits shallower, by up to that request's prompt.
 - A request preempted in the same scheduling step that cached its new blocks: snapshot mode drops those blocks, whose KV was never computed; block mode keeps them cached.
 
 Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemptions` and `vllm:kv_cache_usage_perc` against block mode on your workload before switching.
@@ -150,7 +149,8 @@ Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemp
 | --- | --- |
 | Full attention, including MLA, with one or several KV cache groups (e.g. EAGLE and MTP drafters) | yes |
 | Hybrid full attention + Mamba or Gated DeltaNet (e.g. Qwen3.5, Qwen3-Next) | yes |
-| Speculative decoding; tensor, pipeline and data parallelism | yes |
+| Speculative decoding | yes |
+| Tensor, pipeline and data parallelism | yes (the index lives in the scheduler, one per engine core; not yet run on GPUs with more than one rank) |
 | No KV connector; `MooncakeStoreConnector` as `kv_both` or `kv_producer` | yes |
 | Disaggregated prefill, prefill instance: `NixlConnector` as `kv_producer`, or a `MultiConnector` of it and `MooncakeStoreConnector` | yes |
 | Disaggregated prefill, decode instance: `NixlConnector` as `kv_consumer` or `kv_both`, `MooncakeStoreConnector` as `kv_consumer` | no |
@@ -161,7 +161,7 @@ Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemp
 
 Unsupported setups fail at startup with a `ValueError` that names the setting.
 
-On a prefill instance, the blocks being sent to the decode instance stay referenced until the transfer finishes, so eviction cannot take them; afterwards they are cached like those of any finished request. A decode instance receives its KV asynchronously and caches the blocks only after the transfer lands; snapshot mode is not validated with that path yet, so run decode instances in block mode. Hints and snapshot reports go to the prefill instance anyway (see [Prefix Snapshots for Routers](prefix_snapshots.md)).
+On a prefill instance, the blocks being sent to the decode instance stay referenced until the transfer finishes, so eviction cannot take them; afterwards they are cached like those of any finished request. KV that a connector loads asynchronously into the prefix cache, as `MooncakeStoreConnector` does colocated or on a prefill instance, is indexed when the load lands; the request keeps its local hit while it waits, and a failed load keeps that hit as block mode does. A decode instance receives the prompt's KV from the prefill instance (`do_remote_prefill`, which a `NixlConnector` with `kv_both` can also receive), and for hybrid models `NixlConnector` takes its local hit by its own rule (the full-attention hit, with the Mamba state always transferred). Snapshot mode has not been validated with that receive path yet, so run decode instances in block mode. Hints and snapshot reports go to the prefill instance anyway (see [Prefix Snapshots for Routers](prefix_snapshots.md)).
 
 ## Example workloads
 
