@@ -6,8 +6,10 @@ The `real_store` tests need a Mooncake master with the snapshot API at
 `VLLM_TEST_MC_SNAP_MASTER=host:port` and its Python package on `PYTHONPATH`.
 """
 
+import functools
 import os
 import tempfile
+import threading
 import time
 import uuid
 from types import SimpleNamespace
@@ -15,6 +17,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import zmq
 
 from tests.v1.core.test_prefix_caching import _make_hybrid_kv_cache_config
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
@@ -50,6 +53,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     KeyMetadata,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import (
+    MooncakeStoreConnectorStats,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
     LookupKeyClient,
@@ -465,7 +471,8 @@ def _engine_run(
             for out in outputs.outputs:
                 if out.finished:
                     reports[out.request_id] = out.kv_transfer_params
-        if not scheduler.requests and not queue and not meta.snapshot_commits:
+        # As the engine core: step until finished requests are reported.
+        if not scheduler.has_requests() and not queue:
             break
     return steps, offered, commits, reports
 
@@ -502,6 +509,43 @@ def test_engine_commits_what_main_stores(prompts, lookahead, chains):
     )
 
 
+@pytest.mark.parametrize(
+    "save_decode_cache,saves,chains",
+    [
+        # The last prompt block is saved by a chunk that does not end the prompt.
+        (False, [32], [("r0", 0, [32])]),
+        # Decode blocks: unit boundaries while decoding, the rest at finish.
+        (
+            True,
+            [32, 48, 64, 80, 96],
+            [("r0", 0, [32]), ("r0", 32, [64]), ("r0", 64, [96])],
+        ),
+    ],
+)
+def test_full_attention_commits_what_main_stores_and_no_more(
+    save_decode_cache, saves, chains
+):
+    """Full attention: once committed, every block main stores is resumable
+    (inside a node via its aliases), with nodes only at unit boundaries, the
+    prompt end and the request's last stored block at finish."""
+    run = functools.partial(
+        _engine_run,
+        prompts=[list(range(40))],
+        lookahead=0,
+        specs=("full",),
+        max_tokens=60,
+        snapshot_kv_unit_tokens=64,
+        save_decode_cache=save_decode_cache,
+    )
+    steps, _, commits, _ = run(True)
+    main_steps, *_ = run(False)
+    assert [s for s in steps if s != ({}, [])] == [
+        s for s in main_steps if s != ({}, [])
+    ]
+    assert [end for _, jobs in steps for _, end, _ in jobs] == saves
+    assert commits == chains
+
+
 class _HintLookupClient(_StubLookupClient):
     """Answers request `r` with `results[r]`, else a miss."""
 
@@ -522,16 +566,17 @@ class _HintLookupClient(_StubLookupClient):
         (None, 0),
         ({"position": 0}, 0),
         ({"position": 32}, 32),
-        ({"position": 32, "epoch": 1}, 0),
+        # The epoch gates only the HBM side; the master judges the position.
+        ({"position": 32, "epoch": 1}, 32),
         ({"position": 40}, 0),
         ({"position": 80}, 0),
     ],
     ids=["no-key", "report-only", "hint", "stale-epoch", "off-grid", "past-top"],
 )
 def test_store_match_gets_the_engine_validated_hint(hint, sent):
-    """The store match gets the hint the engine validated (snap/api's rule,
-    the engine epoch included), nothing otherwise; only a request that sent
-    `snapshot_hint` gets a report."""
+    """The store match gets the hint position the engine validated (snap/api's
+    rule without the engine epoch, which gates only the HBM side), nothing
+    otherwise; only a request that sent `snapshot_hint` gets a report."""
     client = _HintLookupClient()
     *_, reports = _engine_run(
         True,
@@ -542,6 +587,8 @@ def test_store_match_gets_the_engine_validated_hint(hint, sent):
     )
     assert client.hints and set(client.hints) == {sent}
     assert (reports["r0"] is None) == (hint is None)
+    if hint is not None and "epoch" in hint:
+        assert reports["r0"]["snapshot"]["hit"]["hint_used"] == "ignored"
 
 
 @pytest.mark.parametrize(
@@ -653,6 +700,13 @@ def test_lookup_channel_carries_the_hint_and_its_use(monkeypatch):
             assert hinted == MooncakeLookupResult(32, hint_used="resolved")
             assert client.lookup("b", 64, hashes) == MooncakeLookupResult(0)
             assert [c.args[2] for c in store_worker.lookup.call_args_list] == [32, 0]
+            # The reply's frames follow the request, whatever the master
+            # answers: an unhinted lookup leaves no frame unread.
+            store_worker.lookup.side_effect = lambda n, hashes, hint: (
+                MooncakeLookupResult(n, hint_used="fallback")
+            )
+            assert client.lookup("c", 48, hashes) == MooncakeLookupResult(48)
+            assert not client.socket.getsockopt(zmq.RCVMORE)
         finally:
             server.running = False
             client._request((b"stop",), time.monotonic() + 5)
@@ -714,6 +768,8 @@ def _snapshot_worker(store, *, full_attention=False, ns="ns"):
     )
     worker._snapshot_model_keys = (f"model-{ns}", ns)
     worker._snapshot_hash_identity = {"hash_algo": "sha256", "none_hash": bytes(32)}
+    worker._kv_connector_stats_lock = threading.Lock()
+    worker.kv_connector_stats = MooncakeStoreConnectorStats()
     return worker
 
 
@@ -793,6 +849,77 @@ def test_lookup_answers_from_snapshot_match(error):
     assert kwargs["touch"] and kwargs["hint_position"] == 32
     assert "hash_offset" not in kwargs
     assert store.snapshot_register.call_count == (2 if error == -1801 else 0)
+
+
+def test_a_failed_match_is_logged_and_counted():
+    """A match error is a miss, but not a silent one: it is counted in the
+    connector's operation metrics and logged, at most once a minute."""
+    store = MagicMock()
+    store.snapshot_match.return_value = {"error": -600, "m_tokens": 0}
+    worker = _snapshot_worker(store)
+    with patch(f"{WORKER}.logger") as log:
+        for _ in range(3):
+            assert worker._snapshot_lookup(40, [b"h" * 32] * 8).hit_length == 0
+    assert log.warning.call_count == 1
+    stats = worker.get_kv_connector_stats()
+    assert stats is not None
+    assert stats.reduce()["snapshot_match_error_count"] == 3
+    store.snapshot_match.return_value = {"error": 0, "m_tokens": 16}
+    worker._snapshot_lookup(40, [b"h" * 32] * 8)
+    stats = worker.get_kv_connector_stats()
+    assert stats is not None and stats.data["snapshot_match"][0]["status"] == "ok"
+
+
+def test_a_retry_whose_parent_reaches_the_chain_end_commits_nothing():
+    """A rejected chain is retried on the parent looked up again; if a
+    snapshot at the chain's last position already exists there is nothing
+    left to commit, and that is no failure."""
+    store = MagicMock()
+    store.snapshot_commit_batch.return_value = [-1]
+    store.snapshot_match.return_value = {"error": 0, "m_tokens": 32}
+    worker = _snapshot_worker(store, full_attention=True)
+    with patch(f"{WORKER}.logger") as log:
+        worker._commit_snapshots([SnapshotCommit("req-a", 0, [32], _hashes())])
+    log.warning.assert_not_called()
+    assert store.snapshot_commit_batch.call_count == 1
+
+
+def test_commit_queue_drops_the_oldest_when_full(monkeypatch):
+    """Commits wait on worker rank 0 for a slow master without blocking the
+    step: past the limit the oldest are dropped and counted."""
+    monkeypatch.setattr(f"{WORKER}.SNAPSHOT_COMMIT_QUEUE_LIMIT", 2)
+    release = threading.Event()
+    committed = []
+
+    def commit(nodes):
+        release.wait(5)
+        committed.append(nodes[-1]["position"])
+        return [0] * len(nodes)
+
+    store = MagicMock()
+    store.snapshot_commit_batch.side_effect = commit
+    worker = _snapshot_worker(store)
+    worker._capacity_only, worker.can_put = False, True
+    worker.kv_send_thread = MagicMock()
+    worker._start_snapshot_committer()
+    hashes = _hashes(16)
+    try:
+        for p in (16, 32, 48, 64):
+            meta = MooncakeStoreConnectorMetadata(set(), set())
+            meta.snapshot_commits = [SnapshotCommit(f"r{p}", 0, [p], hashes)]
+            worker.wait_for_save(meta)
+            if p == 16:  # Taken by the committer, which waits on the master.
+                deadline = time.monotonic() + 5
+                while not store.snapshot_commit_batch.called:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+    finally:
+        release.set()
+        worker._snapshot_committer.shutdown(wait=True)
+    assert committed == [16, 48, 64]
+    stats = worker.get_kv_connector_stats()
+    assert stats is not None
+    assert [r["status"] for r in stats.data["snapshot_commit"]] == ["dropped"]
 
 
 def test_a_master_rejecting_the_namespace_fails_at_startup():
@@ -911,3 +1038,13 @@ def test_real_master_answers_the_hint_and_names_snapshot_ids(real_store):
         none_hash=layout.none_hash,
     )
     assert match["snapshot_id"] == dict(snapshot_candidates(hashes, 60, layout))[32]
+
+
+def test_real_master_error_is_a_counted_miss(real_store):
+    """The master answers a hash identity it did not register with an error
+    code, which the lookup counts and turns into a miss."""
+    worker = _real_worker(real_store)
+    worker._snapshot_hash_identity = {"hash_algo": "sha256", "none_hash": b"x" * 32}
+    assert worker._snapshot_lookup(40, _hashes(8)).hit_length == 0
+    stats = worker.get_kv_connector_stats()
+    assert stats is not None and stats.reduce()["snapshot_match_error_count"] == 1

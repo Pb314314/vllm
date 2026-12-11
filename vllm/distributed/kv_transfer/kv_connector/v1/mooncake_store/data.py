@@ -453,6 +453,10 @@ class SnapshotCommit:
     req_id: str
     parent: int
     positions: list[int]
+    # The prefix up to the last position, which only worker rank 0 reads (a
+    # rejected chain is retried on a parent matched from the whole prefix).
+    # The metadata reaches every worker; each save job's `ReqMeta` already
+    # carries the request's full hashes, and a chain follows a finished job.
     block_hashes: Sequence[BlockHash]
 
 

@@ -461,8 +461,9 @@ reset waits at most 60 seconds.
 - `snapshot_model_key` (str): Name routers use to match this model's snapshots.
   Default: the served model name.
 - `snapshot_kv_unit_tokens` (int): With `enable_snapshot` on a full-attention model,
-  tokens between committed snapshots (a positive multiple of the snapshot
-  granularity). Default: `2048`, rounded up to a multiple of the granularity.
+  tokens between snapshot nodes committed while a request runs (a positive
+  multiple of the snapshot granularity). Every stored block stays resumable inside
+  a node. Default: `2048`, rounded up to a multiple of the granularity.
 
 #### Snapshot mode
 
@@ -475,9 +476,36 @@ router doing the same passes the namespace as the `model_key` of
 `POST /snapshot/match`. `snapshot_model_key` matches across every namespace
 registered under it.
 
-- A request's `snapshot_hint` position, once the engine has validated it, is the
-  `hint_position` of the engine's match. The engine always sends every block hash,
-  so the match finds the deepest snapshot whatever the hint resolves to.
+- Snapshots are committed where the normal saves make a prefix resumable, once
+  every rank stored it; nothing extra is saved.
+    - Hybrid models: every state the store saves on the snapshot grid (chunk
+      ends, the prompt end and, with `save_decode_cache`, the decode states the
+      core keeps).
+    - Full-attention models: a node at every `snapshot_kv_unit_tokens`, at the
+      prompt's last block, and at the request's last stored block once it
+      finished (decode blocks with `save_decode_cache`). Every stored block in
+      between is resumable inside a node, so once a request finished, the
+      blocks main stores for it are resumable.
+- A request's `snapshot_hint` position is the `hint_position` of the engine's
+  match once it passes the checks of
+  [Prefix Snapshots for Routers](prefix_snapshots.md) other than the epoch: the
+  epoch gates only the HBM side, and the master checks the position against its
+  own snapshots. The engine always sends every block hash, so the hint only saves
+  probes. The match returns the deepest snapshot while the prompt's resumable
+  positions are downward closed (every grid position below a resumable one is
+  resumable too). Full-attention snapshots are searched by bisection, and a
+  hinted position that does not resolve caps the search below it, so both rely on
+  this. The master keeps it by evicting full-attention snapshots leaf first and
+  naming every grid position inside a node. Hybrid snapshots are scanned from the
+  top down to the hint and need no such condition.
+- A failed `snapshot_match` (e.g. a hash identity mismatch) is a miss. It is
+  counted as `operation="snapshot_match", status="error"` in
+  `vllm:mooncake_store_operation_total` and logged at most once a minute.
+- Commits are sent to the master by worker rank 0 in the background. If the
+  master falls more than 1024 chains behind, the oldest are dropped and counted
+  as `operation="snapshot_commit", status="dropped"`. Their positions are lost
+  unless a later chain of the same request covers them: that chain is retried from
+  the deepest snapshot the master has for the request.
 - The response's `snapshot` report covers the store: `deepest` is also at least the
   last position this request commits to the master (commits are asynchronous, so
   it may not be there yet), `hit.remote` counts the tokens loaded from the store,
