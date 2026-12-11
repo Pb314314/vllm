@@ -14,6 +14,9 @@ from fastapi import Request
 
 from tests.utils import RemoteOpenAIServer
 from vllm import envs
+from vllm.utils.hashing import get_hash_fn_by_name
+from vllm.v1.core.kv_cache_utils import BlockHash, hash_block_tokens
+from vllm.v1.core.prefix_snapshot import snapshot_id
 from vllm.v1.engine.exceptions import EngineDeadError, EngineUnhealthyError
 from vllm.version import __version__ as VLLM_VERSION
 
@@ -96,6 +99,68 @@ async def test_check_health(server: RemoteOpenAIServer):
     response = requests.get(server.url_for("health"))
 
     assert response.status_code == HTTPStatus.OK
+
+
+def _completion_kv_transfer_params(
+    server: RemoteOpenAIServer, prompt: list[int], snapshot_hint: dict | None
+) -> dict | None:
+    body: dict = {"model": MODEL_NAME, "prompt": prompt, "max_tokens": 1}
+    if snapshot_hint is not None:
+        body["kv_transfer_params"] = {"snapshot_hint": snapshot_hint}
+    response = requests.post(server.url_for("v1/completions"), json=body)
+    response.raise_for_status()
+    return response.json()["kv_transfer_params"]
+
+
+def _snapshot_report(
+    server: RemoteOpenAIServer, prompt: list[int], snapshot_hint: dict
+) -> dict:
+    params = _completion_kv_transfer_params(server, prompt, snapshot_hint)
+    assert params is not None
+    return params["snapshot"]
+
+
+@pytest.mark.skipif(
+    envs.VLLM_USE_RUST_FRONTEND,
+    reason="The Rust frontend does not serve /snapshot/layout yet.",
+)
+def test_snapshot_layout_names_the_reported_snapshots(server: RemoteOpenAIServer):
+    """A router that hashes the prompt with the published layout gets the
+    snapshot id the engine reports, and a hint at it resolves next turn."""
+    response = requests.get(server.url_for("snapshot/layout"))
+    response.raise_for_status()
+    layout = response.json()
+    assert layout["resume"] == "kv_prefix"
+    assert layout["lookahead"] == 0
+    g, block_size = layout["granularity"], layout["hash_block_size"]
+    prompt = [1000 + i for i in range(4 * g + 3)]
+
+    assert _completion_kv_transfer_params(server, prompt, None) is None
+    report = _snapshot_report(server, prompt, {"position": 0})
+
+    hash_fn = get_hash_fn_by_name(layout["hash_algo"])
+    block_hashes = [BlockHash(bytes.fromhex(layout["none_hash"]))]
+    for start in range(0, len(prompt) - block_size + 1, block_size):
+        block_hashes.append(
+            hash_block_tokens(
+                hash_fn, block_hashes[-1], prompt[start : start + block_size]
+            )
+        )
+    assert report == {
+        "deepest": {
+            "position": 4 * g,
+            "snapshot_id": snapshot_id(
+                layout["namespace"], block_hashes[1:], 4 * g, block_size
+            ),
+        },
+        "hit": {"hbm": 4 * g, "remote": 0, "hint_used": ""},
+        "epoch": layout["epoch"],
+    }
+
+    next_turn = prompt + [2000 + i for i in range(2 * g)]
+    hint = {"position": 4 * g, "epoch": layout["epoch"]}
+    report = _snapshot_report(server, next_turn, hint)
+    assert report["hit"] == {"hbm": 4 * g, "remote": 0, "hint_used": "resolved"}
 
 
 @pytest.mark.parametrize(

@@ -531,6 +531,9 @@ class EngineCore:
             supported_pooling_tasks,
         )
 
+    def get_snapshot_layout(self) -> dict[str, Any] | None:
+        return self.scheduler.get_snapshot_layout()
+
     def get_kv_cache_group_metadata(self) -> list[dict[str, int | str | None]]:
         """Return serializable KV cache metadata for external event consumers
         (e.g., Dynamo). This function has no call sites within vLLM but needs to

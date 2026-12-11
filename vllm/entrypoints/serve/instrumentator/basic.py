@@ -6,6 +6,7 @@ from fastapi.responses import JSONResponse
 
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.serve.tokenize.serving import ServingTokenization
+from vllm.exceptions import VLLMNotFoundError
 from vllm.version import __version__ as VLLM_VERSION
 
 router = APIRouter()
@@ -58,3 +59,16 @@ async def kv_event_sources(raw_request: Request):
     """KV-event publisher config per DP rank; empty on render-only servers."""
     client: EngineClient | None = raw_request.app.state.engine_client
     return client.get_kv_event_sources() if client is not None else {}
+
+
+@router.get("/snapshot/layout")
+async def snapshot_layout(raw_request: Request):
+    """What a router needs to compute this engine's snapshot ids."""
+    client: EngineClient | None = raw_request.app.state.engine_client
+    layout = await client.get_snapshot_layout() if client is not None else None
+    if layout is None:
+        raise VLLMNotFoundError(
+            "This server has no snapshots: they need prefix caching or a KV "
+            "connector, and a cryptographic --prefix-caching-hash-algo."
+        )
+    return layout
