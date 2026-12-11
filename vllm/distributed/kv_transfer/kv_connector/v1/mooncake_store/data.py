@@ -428,6 +428,33 @@ class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
         self.requests: list[ReqMeta] = []
         self.unfinished_request_ids = unfinished_request_ids
         self.preempted_req_ids = preempted_req_ids
+        # Snapshot mode: chains of stored positions for worker rank 0 to commit.
+        self.snapshot_commits: list[SnapshotCommit] = []
 
     def add_request(self, req_meta: ReqMeta) -> None:
         self.requests.append(req_meta)
+
+
+@dataclass
+class SnapshotCommit:
+    """A chain of snapshot nodes at `positions`, rooted at `parent` (0: none),
+    whose keys the request's save jobs have stored on every rank."""
+
+    req_id: str
+    parent: int
+    positions: list[int]
+    block_hashes: Sequence[BlockHash]
+    # Wall time its last save job was created (experiments only).
+    created: float = 0.0
+
+
+def latency_summary(name: str, secs: list[float]) -> dict[str, float]:
+    """p50 / p99 / p99.9 / max of `secs` in ms (experiments only)."""
+    if not secs:
+        return {}
+    secs = sorted(secs)
+    quantiles = (("p50", 0.5), ("p99", 0.99), ("p999", 0.999), ("max", 1.0))
+    return {
+        f"{name}_{label}_ms": round(secs[int(q * (len(secs) - 1))] * 1e3, 3)
+        for label, q in quantiles
+    }
