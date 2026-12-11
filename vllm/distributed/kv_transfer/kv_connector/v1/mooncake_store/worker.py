@@ -10,8 +10,11 @@ Includes the store worker, transfer threads, lookup server,
 and MooncakeDistributedStore integration.
 """
 
+import bisect
+import collections
 import dataclasses
 import functools
+import hashlib
 import itertools
 import math
 import os
@@ -62,7 +65,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
     ReqMeta,
+    SnapshotCommit,
     TailKeyBoundary,
+    latency_summary,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (  # noqa: E501
     ATTENTION_STORE_LAYOUTS,
@@ -96,10 +101,12 @@ from vllm.distributed.mooncake_store import MooncakeStoreConfig, setup_mooncake_
 from vllm.distributed.utils import get_default_pp_partition, get_pp_indices
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_socket
 from vllm.utils.torch_utils import is_non_overlapping_and_dense
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     maybe_convert_block_hash,
@@ -120,6 +127,7 @@ from .metrics import MooncakeStoreConnectorStats
 logger = init_logger(__name__)
 
 MOONCAKE_NO_AVAILABLE_HANDLE = -200
+SNAPSHOT_MODEL_NOT_REGISTERED = -1801
 _T = TypeVar("_T")
 
 
@@ -1628,8 +1636,11 @@ def _reused_transfer_engine() -> SharedMooncakeTransferEngine:
 class MooncakeStoreWorker:
     """Worker-side component for MooncakeStoreConnector."""
 
-    # Bare workers built with __new__ in tests read this default.
+    # Bare workers built with __new__ in tests read these defaults.
     _reuse_pd_transfer_engine: bool = False
+    snapshot_mode = False
+    # Worker rank 0 in snapshot mode: serves snapshot lookups and commits.
+    _snapshot_committer: ThreadPoolExecutor | None = None
 
     @staticmethod
     def _create_mem_pool(
@@ -1901,6 +1912,8 @@ class MooncakeStoreWorker:
                 extra_config.get("store_pp_size"),
             )
         self._init_lookup_key_prefixes()
+        if envs.VLLM_MOONCAKE_STORE_SNAPSHOT and parallel_config.rank == 0:
+            self._init_snapshot_mode(vllm_config, extra_config)
         if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE:
             self._selective_lease = SelectiveLookupLease(
                 self.store,
@@ -2618,6 +2631,10 @@ class MooncakeStoreWorker:
         """
         if self._capacity_only or not self.can_put:
             return
+        if self._snapshot_committer is not None and metadata.snapshot_commits:
+            self._snapshot_committer.submit(
+                self._commit_snapshots, metadata.snapshot_commits
+            )
 
         # A request may be re-admitted in the step reporting its preemption.
         assert self.kv_send_thread is not None
@@ -2756,6 +2773,252 @@ class MooncakeStoreWorker:
             return None
         return MooncakeStoreWorkerMetadata(completed_saves=completed_saves)
 
+    def _init_snapshot_mode(
+        self, vllm_config: VllmConfig, extra_config: dict[str, Any]
+    ) -> None:
+        missing = [
+            name
+            for name in ("snapshot_register", "snapshot_commit_batch", "snapshot_match")
+            if not hasattr(self.store, name)
+        ]
+        if missing:
+            raise RuntimeError(
+                "VLLM_MOONCAKE_STORE_SNAPSHOT needs a Mooncake build with the "
+                f"snapshot API; this one lacks {missing}"
+            )
+        self.snapshot_mode = True
+        hash_algo = vllm_config.cache_config.prefix_caching_hash_algo
+        hash_fn = get_hash_fn_by_name(hash_algo)
+        if (
+            hash_fn in kv_cache_utils._NON_CRYPTO_HASH_FUNCTIONS
+            and os.getenv("PYTHONHASHSEED") is None
+        ):
+            raise ValueError(
+                f"VLLM_MOONCAKE_STORE_SNAPSHOT with {hash_algo} block hashes "
+                "needs PYTHONHASHSEED, so that others can reproduce them"
+            )
+        self._snapshot_hash_identity = {
+            "hash_algo": hash_algo,
+            "none_hash": bytes(hash_fn(kv_cache_utils.resolve_none_hash_seed(hash_fn))),
+        }
+        self._snapshot_granularity, self._snapshot_resume = self.coord.snapshot_layout(
+            self._kv_cache_config.cache_hit_alignment_tokens
+        )
+        layout = repr(
+            (
+                self._lookup_key_prefixes,
+                self.hash_block_size,
+                self._snapshot_granularity,
+            )
+        )
+        self._snapshot_namespace = (
+            "mcsnap-" + hashlib.sha256(layout.encode()).hexdigest()[:24]
+        )
+        served = vllm_config.model_config.served_model_name
+        # Routers match under the model key; the engine's own lookups match
+        # under its namespace, so they only see snapshots it can load.
+        self._snapshot_model_keys = (
+            str(extra_config.get("snapshot_model_key") or served),
+            self._snapshot_namespace,
+        )
+        self._register_snapshot_namespace()
+        self._snapshot_stats: collections.Counter[str] = collections.Counter()
+        self._snapshot_stats_logged = time.monotonic()
+        self._snapshot_match_secs: list[float] = []
+        self._snapshot_commit_secs: list[float] = []
+        self._snapshot_build_secs: list[float] = []
+        self._snapshot_delay_secs: list[float] = []
+        self._snapshot_committer = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="MooncakeSnapshotCommit"
+        )
+
+    def _register_snapshot_namespace(self) -> None:
+        """Register (again, after a master restart) the snapshot namespace."""
+        key_prefixes = [
+            PoolKey.build_key_string(prefix, "")
+            for prefixes in self._lookup_key_prefixes
+            for prefix in prefixes
+        ]
+        for model_key in self._snapshot_model_keys:
+            rc = self.store.snapshot_register(
+                model_key,
+                self._snapshot_namespace,
+                self._snapshot_granularity,
+                self.hash_block_size,
+                self.coord.num_hash_lookahead_tokens,
+                self._snapshot_resume,
+                key_prefixes=key_prefixes,
+                **self._snapshot_hash_identity,
+            )
+            if rc != 0:
+                logger.error(
+                    "Mooncake snapshot_register(%s, %s) failed: %d",
+                    model_key,
+                    self._snapshot_namespace,
+                    rc,
+                )
+        logger.info(
+            "Mooncake snapshot namespace %s registered (model key %s, "
+            "granularity %d, resume %s)",
+            self._snapshot_namespace,
+            self._snapshot_model_keys[0],
+            self._snapshot_granularity,
+            self._snapshot_resume,
+        )
+
+    def _snapshot_lookup(
+        self, num_tokens: int, block_hashes: Sequence[BlockHash]
+    ) -> MooncakeLookupResult:
+        """The deepest snapshot this engine can resume the request at."""
+        start = time.perf_counter()
+        result = self.store.snapshot_match(
+            self._snapshot_namespace,
+            b"".join(block_hashes),
+            num_tokens,
+            hash_block_size=self.hash_block_size,
+            touch=True,
+            **self._snapshot_hash_identity,
+        )
+        if len(self._snapshot_match_secs) < 1 << 16:
+            self._snapshot_match_secs.append(time.perf_counter() - start)
+        self._snapshot_stats["match_calls"] += 1
+        self._maybe_log_snapshot_stats()
+        if result["error"] == SNAPSHOT_MODEL_NOT_REGISTERED:
+            self._register_snapshot_namespace()
+        return MooncakeLookupResult(result["m_tokens"] if result["error"] == 0 else 0)
+
+    def _snapshot_id(self, block_hashes: Sequence[BlockHash], m: int) -> str:
+        if m == 0:
+            return ""
+        block_hash = bytes(block_hashes[m // self.hash_block_size - 1])
+        return f"{self._snapshot_namespace}/{block_hash.hex()}"
+
+    def _snapshot_keys(
+        self, group_id: int, num_tokens: int, block_hashes: Sequence[BlockHash]
+    ) -> list[str]:
+        """Every rank's store keys of the block keyed at `num_tokens`."""
+        db = self.token_dbs[group_id]
+        block_size = db.store_layout.block_size
+        block_start = (cdiv(num_tokens, block_size) - 1) * block_size
+        keys: list[str] = []
+        for start in range(block_start, num_tokens, db.chunk_size):
+            end = min(start + db.chunk_size, num_tokens)
+            hash_hex = bytes(block_hashes[end // self.hash_block_size - 1]).hex()
+            keys.extend(
+                PoolKey.build_key_string(prefix, hash_hex)
+                for prefix in self._lookup_key_prefixes[group_id]
+            )
+        return keys
+
+    def _commit_snapshot(self, job: SnapshotCommit, parent: int) -> int:
+        """Commit `job`'s positions past `parent` as one chain. Returns the
+        first error code (0: all committed)."""
+        build_start = time.perf_counter()
+        hashes = job.block_hashes
+        ends = [p for p in job.positions if p > parent]
+        kv_blocks: list[list[tuple[int, int, int]]] = [[] for _ in ends]
+        if self._snapshot_resume == "kv_prefix":
+            # Full attention with block-aligned ends: one mask serves every node.
+            for block in self.coord.snapshot_kv_blocks(hashes, parent, ends[-1]):
+                kv_blocks[bisect.bisect_left(ends, block[2])].append(block)
+        else:
+            kv_blocks = [
+                self.coord.snapshot_kv_blocks(hashes, start, end)
+                for start, end in zip([parent, *ends], ends)
+            ]
+        granularity = self._snapshot_granularity
+        nodes: list[dict[str, Any]] = []
+        for end, blocks in zip(ends, kv_blocks):
+            aliases = (
+                range(parent + granularity, end, granularity)
+                if self._snapshot_resume == "kv_prefix"
+                else ()
+            )
+            nodes.append(
+                {
+                    "id": self._snapshot_id(hashes, end),
+                    "parent": self._snapshot_id(hashes, parent),
+                    "keys": [
+                        key
+                        for group_id, _, num_tokens in blocks
+                        for key in self._snapshot_keys(group_id, num_tokens, hashes)
+                    ],
+                    "state_keys": [
+                        key
+                        for group_id in self.coord.mamba_group_ids
+                        for key in self._snapshot_keys(group_id, end, hashes)
+                    ],
+                    "aliases": [self._snapshot_id(hashes, p) for p in aliases],
+                    "position": end,
+                }
+            )
+            parent = end
+        self._snapshot_stats["commit_nodes"] += len(nodes)
+        self._snapshot_stats["commit_rpcs"] += 1
+        self._snapshot_build_secs.append(time.perf_counter() - build_start)
+        start = time.perf_counter()
+        rcs = self.store.snapshot_commit_batch(nodes)
+        self._record_commit_call(start, len(nodes))
+        if job.created and len(self._snapshot_delay_secs) < 1 << 16:
+            delay = time.time() - job.created
+            self._snapshot_delay_secs.extend([delay] * len(nodes))
+        return next((rc for rc in rcs if rc), 0)
+
+    def _record_commit_call(self, start: float, nodes: int) -> None:
+        if len(self._snapshot_commit_secs) < 1 << 16:
+            self._snapshot_commit_secs.append(time.perf_counter() - start)
+        self._snapshot_stats["commit_calls_last_min"] += 1
+        self._snapshot_stats["commit_call_nodes_last_min"] += nodes
+
+    def _commit_snapshots(self, jobs: list[SnapshotCommit]) -> None:
+        """Commit chains of positions every rank stored. A reject is retried
+        once on the parent looked up again (the chain's parent may have been
+        evicted since). A rejected commit leaves no snapshot; the master
+        expires its unreferenced puts."""
+        for job in jobs:
+            m = job.positions[-1]
+            try:
+                rc = self._commit_snapshot(job, job.parent)
+                if rc != 0:
+                    self._snapshot_stats["match_reject"] += 1
+                    below_m = job.block_hashes[: m // self.hash_block_size - 1]
+                    lookahead = self.coord.num_hash_lookahead_tokens
+                    parent = self._snapshot_lookup(m + 1 + lookahead, below_m)
+                    rc = self._commit_snapshot(job, parent.hit_length)
+            except Exception as e:
+                logger.warning("Mooncake snapshot commit failed: %s", e)
+                self._snapshot_stats["commit_error"] += 1
+                continue
+            if rc != 0:
+                logger.debug(
+                    "Mooncake snapshot at %d of %s rejected: %d", m, job.req_id, rc
+                )
+                self._snapshot_stats["failed_positions"] += len(job.positions)
+            self._snapshot_stats["commit_ok" if rc == 0 else f"commit_rc{rc}"] += 1
+        self._maybe_log_snapshot_stats()
+
+    def _maybe_log_snapshot_stats(self) -> None:
+        if time.monotonic() - self._snapshot_stats_logged <= 60:
+            return
+        self._snapshot_stats_logged = time.monotonic()
+        latency = {
+            **latency_summary("match", self._snapshot_match_secs),
+            **latency_summary("commit_call", self._snapshot_commit_secs),
+            **latency_summary("commit_build", self._snapshot_build_secs),
+            **latency_summary("put_to_commit", self._snapshot_delay_secs),
+            "commit_calls": self._snapshot_stats.pop("commit_calls_last_min", 0),
+            "commit_call_nodes": self._snapshot_stats.pop(
+                "commit_call_nodes_last_min", 0
+            ),
+        }
+        self._snapshot_match_secs, self._snapshot_commit_secs = [], []
+        self._snapshot_build_secs, self._snapshot_delay_secs = [], []
+        logger.info(
+            "Mooncake snapshot commits: %s match(rank0, last min): %s",
+            dict(self._snapshot_stats),
+            latency,
+        )
+
     def lookup(
         self, num_tokens: int, block_hashes: Sequence[BlockHash]
     ) -> MooncakeLookupResult | None:
@@ -2771,6 +3034,8 @@ class MooncakeStoreWorker:
         token_len = self.coord.align_lookup_length(num_tokens)
         if not block_hashes or token_len <= 0:
             return MooncakeLookupResult(0)
+        if self.snapshot_mode:
+            return self._snapshot_lookup(num_tokens, block_hashes)
 
         # Build per-(group, hash) candidate keys expanded across rank namespaces.
         # candidate_meta stores (group, hash_bytes, end_token) for each key slice.
@@ -2983,6 +3248,8 @@ class MooncakeStoreWorker:
         store = getattr(self, "store", None)
         if store is None:
             return
+        if (committer := getattr(self, "_snapshot_committer", None)) is not None:
+            committer.shutdown(wait=True)
         self.store = None
         deadline = time.monotonic() + 5.0
         for thread in (self.kv_send_thread, *self.kv_recv_threads):

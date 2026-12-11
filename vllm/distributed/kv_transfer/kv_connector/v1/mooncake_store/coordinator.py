@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """External-store cache-hit coordinator for MooncakeStoreConnector."""
 
+import math
 from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
@@ -143,6 +144,43 @@ class MooncakeStoreCoordinator:
                 alignment is not None and alignment < scheduler_block_size
             ),
         )
+
+    def snapshot_layout(
+        self, cache_hit_alignment_tokens: int | None
+    ) -> tuple[int, str]:
+        """Snapshot granularity and resume rule (`state` or `kv_prefix`).
+
+        Full-attention models resume at any position a snapshot's KV covers,
+        so their snapshots sit on every group's block boundaries.
+        """
+        granularity = self.lcm_block_size
+        if cache_hit_alignment_tokens and cache_hit_alignment_tokens < granularity:
+            granularity = cache_hit_alignment_tokens
+        if granularity % self.hash_block_size:
+            granularity = self.hash_block_size
+        if all(
+            issubclass(g.manager_cls, FullAttentionManager)
+            for g in self.kv_cache_groups
+        ):
+            block_sizes = (g.block_size for g in self.kv_cache_groups)
+            return math.lcm(granularity, *block_sizes), "kv_prefix"
+        return granularity, "state"
+
+    def snapshot_kv_blocks(
+        self, block_hashes: Sequence[BlockHash], parent: int, m: int
+    ) -> list[tuple[int, int, int]]:
+        """`(group_id, block_idx, num_tokens)` of the non-Mamba blocks a
+        resume at `m` needs that end past `parent`, keyed at `num_tokens`."""
+        blocks = []
+        for group_id, mask in enumerate(self.load_mask(block_hashes, m)):
+            if group_id in self.mamba_group_ids:
+                continue
+            block_size = self.kv_cache_groups[group_id].block_size
+            for block_idx, needed in enumerate(mask):
+                num_tokens = min((block_idx + 1) * block_size, m)
+                if needed and num_tokens > parent:
+                    blocks.append((group_id, block_idx, num_tokens))
+        return blocks
 
     def align_lookup_length(self, length: int) -> int:
         alignment = (
