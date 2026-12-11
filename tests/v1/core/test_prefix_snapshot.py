@@ -142,9 +142,11 @@ def test_no_report_unless_asked():
 _request_ids = itertools.count()
 
 
-def _finish(scheduler: Scheduler, num_tokens: int, hint: Any = None) -> dict | None:
-    """Run a request of `num_tokens` zeros to the end; return its final
-    `kv_transfer_params`."""
+def _finish(
+    scheduler: Scheduler, num_tokens: int, hint: Any = None, max_tokens: int = 2
+) -> dict | None:
+    """Run a request of `num_tokens` zeros that also generates zeros to the end;
+    return its final `kv_transfer_params`."""
     extra_args = None if hint is None else {"kv_transfer_params": hint}
     (request,) = create_requests(
         num_requests=1,
@@ -152,7 +154,7 @@ def _finish(scheduler: Scheduler, num_tokens: int, hint: Any = None) -> dict | N
         same_prompt=True,
         block_size=BLOCK_SIZE,
         req_ids=[str(next(_request_ids))],
-        sampling_params=SamplingParams(max_tokens=2, extra_args=extra_args),
+        sampling_params=SamplingParams(max_tokens=max_tokens, extra_args=extra_args),
     )
     scheduler.add_request(request)
     while True:
@@ -169,8 +171,10 @@ def _finish(scheduler: Scheduler, num_tokens: int, hint: Any = None) -> dict | N
                 return eco.kv_transfer_params
 
 
-def _report(scheduler: Scheduler, num_tokens: int, hint: dict) -> dict:
-    params = _finish(scheduler, num_tokens, hint)
+def _report(
+    scheduler: Scheduler, num_tokens: int, hint: dict, max_tokens: int = 2
+) -> dict:
+    params = _finish(scheduler, num_tokens, hint, max_tokens)
     assert params is not None
     return params["snapshot"]
 
@@ -214,6 +218,26 @@ def test_finished_request_reports_its_snapshot():
     report = _report(scheduler, 50, stale)
     assert report["epoch"] == new_epoch
     assert report["hit"] == {"hbm": 0, "remote": 0, "hint_used": "ignored"}
+
+
+@pytest.mark.parametrize("num_tokens", [40, 64])
+def test_hybrid_deepest_covers_the_decode_crossed_state(num_tokens: int):
+    """The decode-crossed boundary state a hybrid request leaves cached on free
+    is the deepest snapshot it reports."""
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=BLOCK_SIZE,
+        mamba_layer_config=MambaManager.layer_config(
+            new_mamba_spec(block_size=BLOCK_SIZE), enable_prefix_caching=True
+        ),
+        prefix_cache_retention_interval=0,
+    )
+    assert _resolve(scheduler) is not None
+    hint = {"snapshot_hint": {"position": 0}}
+    deepest = _report(scheduler, num_tokens, hint, max_tokens=30)["deepest"]
+    # Prompt plus generated tokens; the state saved at 64 or 80 is cached.
+    hit = _report(scheduler, num_tokens + 40, hint)["hit"]
+    assert deepest["position"] == hit["hbm"] > num_tokens
 
 
 def test_report_rides_along_with_pd_params():
