@@ -1460,6 +1460,51 @@ class VllmConfig:
             "expandable_segments is automatically disabled)."
         )
 
+    def _verify_prefix_caching_mode(self) -> None:
+        """Reject what `--prefix-caching-mode snapshot` does not support yet.
+
+        The KV cache layout is checked when the scheduler builds the index.
+        """
+        if self.cache_config.prefix_caching_mode != "snapshot":
+            return
+        unsupported = None
+        parallel_config = self.parallel_config
+        kv_transfer_config = self.kv_transfer_config
+        if not self.cache_config.enable_prefix_caching:
+            unsupported = "disabled prefix caching"
+        elif (
+            parallel_config.decode_context_parallel_size > 1
+            or parallel_config.prefill_context_parallel_size > 1
+        ):
+            unsupported = "context parallelism"
+        elif kv_transfer_config is not None and kv_transfer_config.kv_connector:
+            # Prefill side of P/D (KV sent from blocks held until sent), and
+            # MooncakeStore loads into this instance. KV received from a
+            # prefill instance (decode side) is not supported yet.
+            for child in kv_transfer_config._connector_children():
+                name = child.get("kv_connector")
+                role = child.get("kv_role", kv_transfer_config.kv_role)
+                if not (
+                    (name == "NixlConnector" and role == "kv_producer")
+                    or (
+                        name == "MooncakeStoreConnector"
+                        and role in ("kv_producer", "kv_both")
+                    )
+                ):
+                    unsupported = (
+                        f"{name} with kv_role={role} (supported: no connector, "
+                        "MooncakeStoreConnector as kv_both or kv_producer, "
+                        "NixlConnector as kv_producer, or a MultiConnector of "
+                        "these; the decode side of disaggregated prefill is not "
+                        "supported yet)"
+                    )
+                    break
+        if unsupported is not None:
+            raise ValueError(
+                f"--prefix-caching-mode snapshot does not support {unsupported}; "
+                "use --prefix-caching-mode block"
+            )
+
     def _verify_sampling_replay_config(self) -> None:
         model_config = self.model_config
         if model_config is None or not model_config.return_sampling_mask:
@@ -2566,6 +2611,7 @@ class VllmConfig:
             self.compilation_config.debug_dump_path = env_path
 
         self._verify_kv_transfer_compat()
+        self._verify_prefix_caching_mode()
         if self.use_cumem_cudagraph_pool:
             # NCCL graph registration pins the offloaded pool; workers inherit this.
             value = os.environ.setdefault("NCCL_GRAPH_REGISTER", "0")
