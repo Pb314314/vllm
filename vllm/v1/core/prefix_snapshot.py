@@ -224,7 +224,8 @@ class SnapshotRequest:
     num_hbm_tokens: int = 0
     num_remote_tokens: int = 0
     # How the local prefix-cache lookup used the hint, if it probed it
-    # (`--prefix-caching-mode snapshot`).
+    # (`--prefix-caching-mode snapshot`). Reported only when the request
+    # resumed from the local hit, i.e. no connector loaded tokens.
     hint_used: str | None = None
 
 
@@ -291,7 +292,7 @@ def snapshot_report(
         hint_used = "ignored"
     elif request.hint == 0:
         hint_used = ""
-    elif request.hint_used is not None:
+    elif request.hint_used is not None and not request.num_remote_tokens:
         hint_used = request.hint_used
     elif hit == request.hint:
         hint_used = "resolved"

@@ -273,3 +273,30 @@ def test_deepest_covers_the_resumed_prefix():
     request = SnapshotRequest(hint=0, hint_ignored=False, num_hbm_tokens=32)
     report = snapshot_report(request, block_hashes, 0, LAYOUT, 7)
     assert report["deepest"] == {"position": 32, "snapshot_id": "ns/01"}
+
+
+@pytest.mark.parametrize(
+    "hint, hbm, remote, probe, expected",
+    [
+        # Resumed from the local hit: the lookup's own outcome, even past the
+        # hint (a hybrid hint whose state is gone).
+        (32, 64, 0, "fallback", "fallback"),
+        # A connector loaded past the local hit: the resume position decides,
+        # so a connector report that builds on this one stays right.
+        (128, 64, 64, "fallback", "resolved"),
+        (64, 64, 64, "resolved", "deeper"),
+    ],
+)
+def test_lookup_hint_used_only_for_a_local_resume(
+    hint: int, hbm: int, remote: int, probe: str, expected: str
+):
+    request = SnapshotRequest(
+        hint=hint,
+        hint_ignored=False,
+        num_hbm_tokens=hbm,
+        num_remote_tokens=remote,
+        hint_used=probe,
+    )
+    block_hashes = [bytes([i]) for i in range(8)]
+    report = snapshot_report(request, block_hashes, 0, LAYOUT, 7)
+    assert report["hit"]["hint_used"] == expected

@@ -32,7 +32,7 @@ from vllm.v1.core.kv_cache_utils import (
     make_block_hash_with_group_id,
     maybe_convert_block_hash,
 )
-from vllm.v1.core.prefix_snapshot import SnapshotRequest
+from vllm.v1.core.prefix_snapshot import SnapshotRequest, get_snapshot_layout
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.core.snapshot_prefix_cache import (
@@ -498,6 +498,58 @@ def test_match_equals_main_finder(hybrid: bool, seed: int):
                 )
                 assert hit_with_hint == expected
                 assert request.snapshot.hint_used == hint_used
+
+
+def _report(scheduler: Scheduler, tokens: list[int], position: int) -> dict:
+    """Run a request with a snapshot hint; return its snapshot report."""
+    request = _request(
+        tokens,
+        extra_args={"kv_transfer_params": {"snapshot_hint": {"position": position}}},
+    )
+    scheduler.add_request(request)
+    for _ in range(100):
+        output = scheduler.schedule()
+        req_ids = list(output.num_scheduled_tokens)
+        outputs = scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(req_ids=req_ids, sampled_token_ids=[[7]] * len(req_ids)),
+        )
+        _index(scheduler).check()
+        for eco in outputs.values():
+            for out in eco.outputs:
+                if out.finish_reason is not None:
+                    assert out.kv_transfer_params is not None
+                    return out.kv_transfer_params["snapshot"]
+    raise AssertionError("request did not finish")
+
+
+def test_report_carries_the_lookup_s_hint_outcome():
+    """A hybrid hint at a position without a state falls back to a full
+    search, which finds a deeper state: the report says `fallback` (as the
+    Mooncake master does), not `deeper` as comparing the hit with the hint
+    would."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=64)
+    g = _index(scheduler).g
+    kv_cache_config = scheduler.kv_cache_config
+    kv_cache_config.hash_block_size = BS
+    kv_cache_config.cache_hit_alignment_tokens = g
+    scheduler.snapshot_layout = get_snapshot_layout(
+        scheduler.vllm_config, kv_cache_config
+    )
+    prompt = list(range(3 * g + g // 2))
+    _run(scheduler, _request(prompt))
+    tokens = prompt + list(range(1000, 1000 + 2 * g))
+    assert _report(scheduler, tokens, g)["hit"] == {
+        "hbm": 3 * g,
+        "remote": 0,
+        "hint_used": "fallback",
+    }
+    fork = prompt + list(range(2000, 2000 + 2 * g))
+    assert _report(scheduler, fork, 3 * g)["hit"] == {
+        "hbm": 3 * g,
+        "remote": 0,
+        "hint_used": "resolved",
+    }
 
 
 # 4. The pool's fallback pop reaches a pinned snapshot.

@@ -132,7 +132,7 @@ Snapshots sit where block mode already keeps resumable state: at every scheduler
 - **Recency**: when a request finishes, its deepest snapshot and every ancestor of it become the most recently used, the deepest newest, as block mode refreshes every block a finished request held. A shared prefix (e.g. a system prompt) is therefore refreshed by every request that passes through it. A snapshot that cannot be evicted yet (it has children, or a running request holds it) keeps the time of its last use and is ordered by it when it becomes evictable.
 - **No unresumable KV**: when a request finishes, the blocks no snapshot can resume from are freed at once (for hybrid models, the KV past the last saved state; for both, duplicate copies of the same prefix). Block mode keeps them until LRU eviction reaches them.
 
-Idle snapshot blocks count as free, as in block mode, so the free-block count, admission and `vllm:kv_cache_usage_perc` keep their meaning.
+Idle snapshot blocks count as free, as in block mode, so the free-block count, admission and `vllm:kv_cache_usage_perc` keep their meaning. With `--kv-cache-metrics`, a block counts as evicted when snapshot mode uncaches it, which for the unresumable KV above is when its request finishes, not when the block is reused.
 
 ### Hits compared with block mode
 

@@ -234,8 +234,9 @@ async def _complete_with_hint(
 )
 async def test_snapshot_report_follows_the_index(server: RemoteOpenAIServer) -> None:
     """With `--prefix-caching-mode snapshot`, a hint at the previous turn's
-    deepest snapshot resolves there, and a hint past every cached snapshot
-    falls back to the deepest one on the prompt's path."""
+    deepest snapshot resolves there, and a hint past every cached snapshot or
+    at a position without one falls back to the deepest one on the prompt's
+    path, even when that lies past the hint."""
     async with httpx.AsyncClient(
         base_url=server.url_root, timeout=METRICS_TIMEOUT
     ) as client:
@@ -281,3 +282,12 @@ async def test_snapshot_report_follows_the_index(server: RemoteOpenAIServer) -> 
         report, cached = await _complete_with_hint(client, fork, {"position": top})
         assert report["hit"] == {"hbm": deepest, "remote": 0, "hint_used": "fallback"}
         assert cached == deepest
+
+        # No state was saved at g: the lookup misses the hint, and its full
+        # search finds the state at `deepest`.
+        other = prompt + [base + 8000 + i for i in range(2 * g)]
+        report, cached = await _complete_with_hint(
+            client, other, {"position": g, "epoch": epoch}
+        )
+        assert report["hit"] == {"hbm": deepest, "remote": 0, "hint_used": "fallback"}
+        assert cached == deepest > g
