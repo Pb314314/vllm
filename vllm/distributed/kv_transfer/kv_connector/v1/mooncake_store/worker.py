@@ -2806,8 +2806,6 @@ class MooncakeStoreWorker:
             "none_hash": layout.none_hash,
         }
         served = vllm_config.model_config.served_model_name
-        # The engine's own lookups match under its namespace, so they only see
-        # snapshots it can load; routers may also match under the model key.
         self._snapshot_model_key = str(extra_config.get("snapshot_model_key") or served)
         if self._register_snapshot_namespace():
             raise RuntimeError(
@@ -2881,7 +2879,7 @@ class MooncakeStoreWorker:
                     self._snapshot_committing = False
                     return
                 job = self._snapshot_commit_queue.popleft()
-            self._commit_snapshots([job])
+            self._commit_snapshots(job)
 
     def _register_snapshot_namespace(self) -> int:
         """Register (again, after a master restart) the snapshot namespace.
@@ -3026,12 +3024,12 @@ class MooncakeStoreWorker:
         ends = [p for p in job.positions if p > parent]
         if not ends:  # A snapshot at or past the chain's end already exists.
             return 0
-        kv_blocks: list[list[tuple[int, int, int]]] = [[] for _ in ends]
+        kv_blocks: list[list[tuple[int, int]]] = [[] for _ in ends]
         resume = self._snapshot_layout.resume
         if resume == "kv_prefix":
             # Full attention with block-aligned ends: one mask serves every node.
             for block in self.coord.snapshot_kv_blocks(hashes, parent, ends[-1]):
-                kv_blocks[bisect.bisect_left(ends, block[2])].append(block)
+                kv_blocks[bisect.bisect_left(ends, block[1])].append(block)
         else:
             kv_blocks = [
                 self.coord.snapshot_kv_blocks(hashes, start, end)
@@ -3051,7 +3049,7 @@ class MooncakeStoreWorker:
                     "parent": self._snapshot_id(hashes, parent),
                     "keys": [
                         key
-                        for group_id, _, num_tokens in blocks
+                        for group_id, num_tokens in blocks
                         for key in self._snapshot_keys(group_id, num_tokens, hashes)
                     ],
                     "state_keys": [
@@ -3068,29 +3066,28 @@ class MooncakeStoreWorker:
         rcs = self.store.snapshot_commit_batch(nodes)
         return next((rc for rc in rcs if rc), 0)
 
-    def _commit_snapshots(self, jobs: list[SnapshotCommit]) -> None:
-        """Commit chains of positions every rank stored. A reject is retried
-        once on the parent looked up again (the chain's parent may have been
-        evicted since). A rejected commit leaves no snapshot; the master
-        expires its unreferenced puts."""
+    def _commit_snapshots(self, job: SnapshotCommit) -> None:
+        """Commit `job`'s chain of positions every rank stored. A reject is
+        retried once on the parent looked up again (the chain's parent may
+        have been evicted since). A rejected commit leaves no snapshot; the
+        master expires its unreferenced puts."""
         if self._snapshot_rejected:
             return
-        for job in jobs:
-            m = job.positions[-1]
-            try:
-                rc = self._commit_snapshot(job, job.parent)
-                if rc != 0:
-                    below_m = job.block_hashes[: m // self.hash_block_size - 1]
-                    lookahead = self.coord.num_hash_lookahead_tokens
-                    parent = self._snapshot_lookup(m + 1 + lookahead, below_m)
-                    rc = self._commit_snapshot(job, parent.hit_length)
-            except Exception as e:
-                logger.warning("Mooncake snapshot commit failed: %s", e)
-                continue
+        m = job.positions[-1]
+        try:
+            rc = self._commit_snapshot(job, job.parent)
             if rc != 0:
-                logger.debug(
-                    "Mooncake snapshot at %d of %s rejected: %d", m, job.req_id, rc
-                )
+                below_m = job.block_hashes[: m // self.hash_block_size - 1]
+                lookahead = self.coord.num_hash_lookahead_tokens
+                parent = self._snapshot_lookup(m + 1 + lookahead, below_m)
+                rc = self._commit_snapshot(job, parent.hit_length)
+        except Exception as e:
+            logger.warning("Mooncake snapshot commit failed: %s", e)
+            return
+        if rc != 0:
+            logger.debug(
+                "Mooncake snapshot at %d of %s rejected: %d", m, job.req_id, rc
+            )
 
     def lookup(
         self,
@@ -3324,8 +3321,8 @@ class MooncakeStoreWorker:
         store = getattr(self, "store", None)
         if store is None:
             return
-        if (committer := getattr(self, "_snapshot_committer", None)) is not None:
-            committer.shutdown(wait=True)
+        if self._snapshot_committer is not None:
+            self._snapshot_committer.shutdown(wait=True)
         self.store = None
         deadline = time.monotonic() + 5.0
         for thread in (self.kv_send_thread, *self.kv_recv_threads):

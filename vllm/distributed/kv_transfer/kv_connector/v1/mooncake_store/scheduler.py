@@ -255,7 +255,7 @@ class MooncakeStoreScheduler:
         assert self._store_coord is not None
         self.snapshot_mode = True
         self._snapshot_layout = layout
-        self._snapshot_granularity = granularity = layout.granularity
+        granularity = layout.granularity
         self._snapshot_kv_prefix = layout.resume == "kv_prefix"
         if kv_unit_tokens is None:
             kv_unit_tokens = round_up(2048, granularity)
@@ -398,9 +398,9 @@ class MooncakeStoreScheduler:
         self, scheduler_output: SchedulerOutput
     ) -> MooncakeStoreConnectorMetadata:
         """Build connector metadata for this scheduler step."""
-        if not self.snapshot_mode:
-            return self._build_connector_meta(scheduler_output)
         meta = self._build_connector_meta(scheduler_output)
+        if not self.snapshot_mode:
+            return meta
         for req_id in scheduler_output.preempted_req_ids or ():
             if (rec := self._snapshot_reqs.get(req_id)) is not None:
                 # The workers drop the queued puts of a preempted request.
@@ -416,7 +416,7 @@ class MooncakeStoreScheduler:
             if (rec := self._snapshot_reqs.get(req_id)) is not None:
                 rec.finished = True
                 if not rec.jobs:
-                    self._snapshot_commit(req_id, rec, self._snapshot_positions(rec))
+                    self._snapshot_commit(req_id, rec)
                 self._snapshot_maybe_retire(req_id, rec)
         meta.snapshot_commits, self._snapshot_commits = self._snapshot_commits, []
         return meta
@@ -1007,7 +1007,7 @@ class MooncakeStoreScheduler:
             return
         rec.jobs.discard(job_id)
         self._snapshot_add_job(rec, job)
-        self._snapshot_commit(job.req_id, rec, self._snapshot_positions(rec))
+        self._snapshot_commit(job.req_id, rec)
         self._snapshot_maybe_retire(job.req_id, rec)
 
     def _snapshot_tip(self, request: Request) -> int:
@@ -1058,18 +1058,18 @@ class MooncakeStoreScheduler:
 
     def _snapshot_positions(self, rec: _SnapshotReq) -> list[int]:
         """Resumable positions past the chain's parent whose KV and states are
-        all stored, i.e. where main's saves make the prompt resumable.
+        all stored, i.e. where the normal saves make the prompt resumable.
 
         kv_prefix: every stored block is resumable inside a node (aliases), so
         nodes sit only at unit boundaries, at the prompt's end (the last block
         its own tokens hash) and, once the request finished and its saves are
         done, at its last stored block (decode KV with `save_decode_cache`).
         Hybrid: every stored state on the block grid (or at the prompt's
-        partial tail), which includes the decode states main keeps.
+        partial tail), which includes the decode states the core keeps.
         """
         coord = self._store_coord
         assert coord is not None
-        granularity = self._snapshot_granularity
+        granularity = self._snapshot_layout.granularity
         if self._snapshot_kv_prefix:
             unit = self._snapshot_unit
             top = rec.kv_end // granularity * granularity
@@ -1100,9 +1100,8 @@ class MooncakeStoreScheduler:
             )
         )
 
-    def _snapshot_commit(
-        self, req_id: str, rec: _SnapshotReq, positions: list[int]
-    ) -> None:
+    def _snapshot_commit(self, req_id: str, rec: _SnapshotReq) -> None:
+        positions = self._snapshot_positions(rec)
         if not positions:
             return
         self._snapshot_commits.append(

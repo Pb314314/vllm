@@ -6,6 +6,7 @@ The `real_store` tests need a Mooncake master with the snapshot API at
 `VLLM_TEST_MC_SNAP_MASTER=host:port` and its Python package on `PYTHONPATH`.
 """
 
+import contextlib
 import functools
 import os
 import tempfile
@@ -242,23 +243,15 @@ def test_chain_starts_at_the_store_hit():
     assert _chains(_step(scheduler)) == [(32, [64])]
 
 
-def test_full_attention_commits_units_and_the_prompt_end():
-    scheduler = _scheduler(full_attention=True, kv_unit=48)
+@pytest.mark.parametrize("kv_unit,chain", [(48, [48, 64]), (128, [64])])
+def test_full_attention_commits_units_and_the_prompt_end(kv_unit, chain):
+    scheduler = _scheduler(full_attention=True, kv_unit=kv_unit)
     first = _step(scheduler, 0, 40, tables=FULL_TABLES)
     _done(scheduler, first)
     second = _step(scheduler, 40, 30, tables=FULL_TABLES)
     assert not second.snapshot_commits
     _done(scheduler, second)
-    assert _chains(_step(scheduler)) == [(0, [48, 64])]
-
-
-def test_full_attention_prompt_shorter_than_a_unit():
-    scheduler = _scheduler(full_attention=True, kv_unit=128)
-    first = _step(scheduler, 0, 40, tables=FULL_TABLES)
-    _done(scheduler, first)
-    second = _step(scheduler, 40, 30, tables=FULL_TABLES)
-    _done(scheduler, second)
-    assert _chains(_step(scheduler)) == [(0, [64])]
+    assert _chains(_step(scheduler)) == [(0, chain)]
 
 
 @pytest.mark.parametrize("kv_unit", [0, -16, 24])
@@ -296,7 +289,7 @@ def test_sub_block_state_stays_in_hbm():
     """A state the core offers off the block grid (an exact shared-prefix
     junction) has no stored KV ending there: no node."""
     scheduler = _scheduler()
-    scheduler._snapshot_granularity = 8
+    scheduler._snapshot_layout = _layout(granularity=8)
     meta = _step(scheduler, 0, 40, offers=[(1, 8, 40)])
     assert meta.requests[0].boundary_puts[-1].num_tokens == 40
     _done(scheduler, meta)
@@ -715,9 +708,9 @@ def test_snapshot_mode_refuses_the_store_as_pd_transport(kv_role):
         _engine_scheduler(config)
 
 
-def test_lookup_channel_carries_the_hint_and_its_use(monkeypatch):
-    """The scheduler's lookup reaches worker rank 0 with the hint, and the
-    master's `hint_used` comes back; without a hint the frames are main's."""
+@contextlib.contextmanager
+def _lookup_channel(monkeypatch, store_worker):
+    """A lookup client connected to a server over `store_worker`."""
     with tempfile.TemporaryDirectory(prefix="mc-", dir="/tmp") as rpc_dir:
         monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
         config = VllmConfig(
@@ -726,31 +719,38 @@ def test_lookup_channel_carries_the_hint_and_its_use(monkeypatch):
                 kv_connector="MooncakeStoreConnector", kv_role="kv_both"
             ),
         )
-        store_worker = MagicMock()
-        store_worker.lookup.side_effect = lambda n, hashes, hint: MooncakeLookupResult(
-            hint, hint_used="resolved" if hint else ""
-        )
         server = LookupKeyServer(store_worker, config)
         client = LookupKeyClient(config)
         try:
-            hashes = [b"h" * 32] * 4
-            hinted = client.lookup("a", 64, hashes, hint_position=32)
-            assert hinted == MooncakeLookupResult(32, hint_used="resolved")
-            assert client.lookup("b", 64, hashes) == MooncakeLookupResult(0)
-            assert [c.args[2] for c in store_worker.lookup.call_args_list] == [32, 0]
-            # The reply's frames follow the request, whatever the master
-            # answers: an unhinted lookup leaves no frame unread.
-            store_worker.lookup.side_effect = lambda n, hashes, hint: (
-                MooncakeLookupResult(n, hint_used="fallback")
-            )
-            assert client.lookup("c", 48, hashes) == MooncakeLookupResult(48)
-            assert not client.socket.getsockopt(zmq.RCVMORE)
+            yield client
         finally:
             server.running = False
             client._request((b"stop",), time.monotonic() + 5)
             server.thread.join(5)
             client.close()
             server.close()
+
+
+def test_lookup_channel_carries_the_hint_and_its_use(monkeypatch):
+    """The scheduler's lookup reaches worker rank 0 with the hint, and the
+    master's `hint_used` comes back; without a hint the frames are main's."""
+    store_worker = MagicMock()
+    store_worker.lookup.side_effect = lambda n, hashes, hint: MooncakeLookupResult(
+        hint, hint_used="resolved" if hint else ""
+    )
+    with _lookup_channel(monkeypatch, store_worker) as client:
+        hashes = [b"h" * 32] * 4
+        hinted = client.lookup("a", 64, hashes, hint_position=32)
+        assert hinted == MooncakeLookupResult(32, hint_used="resolved")
+        assert client.lookup("b", 64, hashes) == MooncakeLookupResult(0)
+        assert [c.args[2] for c in store_worker.lookup.call_args_list] == [32, 0]
+        # The reply's frames follow the request, whatever the master
+        # answers: an unhinted lookup leaves no frame unread.
+        store_worker.lookup.side_effect = lambda n, hashes, hint: MooncakeLookupResult(
+            n, hint_used="fallback"
+        )
+        assert client.lookup("c", 48, hashes) == MooncakeLookupResult(48)
+        assert not client.socket.getsockopt(zmq.RCVMORE)
 
 
 @pytest.mark.parametrize("clear_rc", [0, -1])
@@ -758,23 +758,14 @@ def test_reset_drops_the_snapshot_namespace_before_remove_all(monkeypatch, clear
     """`remove_all` keeps every object a snapshot references, so the external
     reset first drops the engine's snapshots (and its queued commits);
     a failed drop fails the reset."""
-    with tempfile.TemporaryDirectory(prefix="mc-", dir="/tmp") as rpc_dir:
-        monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
-        config = VllmConfig(
-            device_config=DeviceConfig("cpu"),
-            kv_transfer_config=KVTransferConfig(
-                kv_connector="MooncakeStoreConnector", kv_role="kv_both"
-            ),
-        )
-        store = MagicMock()
-        store.snapshot_clear.return_value = clear_rc
-        worker = _snapshot_worker(store)
-        worker.kv_send_thread = None
-        worker._start_snapshot_committer()
-        worker._snapshot_commit_queue.append(SnapshotCommit("r", 0, [16], []))
-        server = LookupKeyServer(worker, config)
-        client = LookupKeyClient(config)
-        try:
+    store = MagicMock()
+    store.snapshot_clear.return_value = clear_rc
+    worker = _snapshot_worker(store)
+    worker.kv_send_thread = None
+    worker._start_snapshot_committer()
+    worker._snapshot_commit_queue.append(SnapshotCommit("r", 0, [16], []))
+    try:
+        with _lookup_channel(monkeypatch, worker) as client:
             assert client.reset() == (clear_rc == 0)
             assert not worker._snapshot_commit_queue
             calls = [c[0] for c in store.mock_calls]
@@ -782,13 +773,8 @@ def test_reset_drops_the_snapshot_namespace_before_remove_all(monkeypatch, clear
                 ["snapshot_clear", "remove_all"][: 2 if clear_rc == 0 else 1]
             )
             store.snapshot_clear.assert_called_once_with("ns")
-        finally:
-            server.running = False
-            client._request((b"stop",), time.monotonic() + 5)
-            server.thread.join(5)
-            client.close()
-            server.close()
-            worker._snapshot_committer.shutdown(wait=True)
+    finally:
+        worker._snapshot_committer.shutdown(wait=True)
 
 
 # ---------------------------------------------------------------------------
@@ -858,7 +844,7 @@ def test_commit_names_the_stored_kv_and_states():
     store.snapshot_commit_batch.return_value = [0, 0]
     worker = _snapshot_worker(store)
     hashes = _hashes()
-    worker._commit_snapshots([SnapshotCommit("req-a", 16, [32, 48], hashes[:12])])
+    worker._commit_snapshots(SnapshotCommit("req-a", 16, [32, 48], hashes[:12]))
     (nodes,) = store.snapshot_commit_batch.call_args.args
     # Ids as snap/api names them, which routers and the master derive too.
     candidates = dict(snapshot_candidates(hashes, 49, worker._snapshot_layout))
@@ -894,7 +880,7 @@ def test_full_attention_nodes_split_one_mask():
     with patch.object(
         worker.coord, "snapshot_kv_blocks", wraps=worker.coord.snapshot_kv_blocks
     ) as masks:
-        worker._commit_snapshots([SnapshotCommit("req-a", 0, [32, 48], hashes)])
+        worker._commit_snapshots(SnapshotCommit("req-a", 0, [32, 48], hashes))
     assert masks.call_count == 1
     (nodes,) = store.snapshot_commit_batch.call_args.args
     assert [len(n["keys"]) for n in nodes] == [8, 4]
@@ -956,7 +942,7 @@ def test_a_retry_whose_parent_reaches_the_chain_end_commits_nothing():
     store.snapshot_match.return_value = {"error": 0, "m_tokens": 32}
     worker = _snapshot_worker(store, full_attention=True)
     with patch(f"{WORKER}.logger") as log:
-        worker._commit_snapshots([SnapshotCommit("req-a", 0, [32], _hashes())])
+        worker._commit_snapshots(SnapshotCommit("req-a", 0, [32], _hashes()))
     log.warning.assert_not_called()
     assert store.snapshot_commit_batch.call_count == 1
 
@@ -1055,7 +1041,7 @@ def test_a_namespace_lost_to_other_store_keys_turns_snapshots_off():
     store.snapshot_match.return_value = {"error": 0, "m_tokens": 16}
     assert worker._snapshot_lookup(40, _hashes(8)).hit_length == 0
     assert store.snapshot_match.call_count == 1
-    worker._commit_snapshots([SnapshotCommit("r", 0, [16], _hashes(8))])
+    worker._commit_snapshots(SnapshotCommit("r", 0, [16], _hashes(8)))
     store.snapshot_commit_batch.assert_not_called()
 
 
@@ -1106,14 +1092,14 @@ def test_real_master_commit_and_match(real_store):
 
     assert lookup() == 0
     _store_positions(worker, hashes, [16])
-    worker._commit_snapshots([SnapshotCommit("r", 0, [16], hashes)])
+    worker._commit_snapshots(SnapshotCommit("r", 0, [16], hashes))
     assert lookup() == 16
     missing = worker._snapshot_keys(0, 20, hashes)[0]
     _store_positions(worker, hashes, [32], skip={missing})
-    worker._commit_snapshots([SnapshotCommit("r", 16, [32], hashes)])
+    worker._commit_snapshots(SnapshotCommit("r", 16, [32], hashes))
     assert lookup() == 16
     _store_positions(worker, hashes, [32])
-    worker._commit_snapshots([SnapshotCommit("r", 16, [32], hashes)])
+    worker._commit_snapshots(SnapshotCommit("r", 16, [32], hashes))
     assert lookup() == 32
     assert lookup(hashes[:5] + _hashes(3)) == 16
 
@@ -1126,7 +1112,7 @@ def test_real_master_full_attention_resumes_inside_a_snapshot(real_store, positi
     log.error.assert_not_called()
     hashes = _hashes(8)
     _store_positions(worker, hashes, positions)
-    worker._commit_snapshots([SnapshotCommit("r", 0, positions, hashes)])
+    worker._commit_snapshots(SnapshotCommit("r", 0, positions, hashes))
     other = hashes[:5] + _hashes(3)
     assert worker._snapshot_lookup(33, hashes).hit_length == 32
     assert worker._snapshot_lookup(33, other).hit_length == 20
@@ -1138,7 +1124,7 @@ def test_real_master_answers_the_hint_and_names_snapshot_ids(real_store):
     worker = _real_worker(real_store)
     hashes = _hashes(12)
     _store_positions(worker, hashes, [16, 32])
-    worker._commit_snapshots([SnapshotCommit("r", 0, [16, 32], hashes)])
+    worker._commit_snapshots(SnapshotCommit("r", 0, [16, 32], hashes))
 
     def lookup(hint):
         result = worker._snapshot_lookup(60, hashes, hint)
@@ -1178,7 +1164,7 @@ def test_real_master_reset_drops_the_namespace(real_store):
     worker = _real_worker(real_store)
     hashes = _hashes(8)
     _store_positions(worker, hashes, [16])
-    worker._commit_snapshots([SnapshotCommit("r", 0, [16], hashes)])
+    worker._commit_snapshots(SnapshotCommit("r", 0, [16], hashes))
     assert worker._snapshot_lookup(40, hashes).hit_length == 16
     key = worker._snapshot_keys(0, 16, hashes)[0]
     assert real_store.remove_all(True) >= 0

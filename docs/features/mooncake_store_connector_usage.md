@@ -488,8 +488,8 @@ registered under it.
       prompt's last block, and at the request's last stored block once it
       finished (decode blocks with `save_decode_cache`). Every stored block in
       between is resumable inside a node, so once a request finished, the
-      blocks main stores for it are resumable.
-    - Without `save_decode_cache` the store, as on main, holds no decode
+      blocks the store keeps for it are resumable.
+    - Without `save_decode_cache` the store holds no decode
       tokens, while the engine's prefix cache keeps them (full attention: the
       decode blocks; hybrid: the last state the decode crossed). A follow-up
       turn can then hit deeper in HBM than in the store, by up to the previous
@@ -545,7 +545,7 @@ registered under it.
 - Startup fails for `kv_role` `kv_producer` or `kv_consumer`, i.e. the store as
   the P/D transport, which is not tested with snapshots: a decode instance would
   find the prefill instance's KV only once its commits reached the master, where
-  main's per-key lookup finds the stored keys. For disaggregated prefill, run the store as `kv_both` next to the
+  the per-key lookup without `enable_snapshot` finds the stored keys. For disaggregated prefill, run the store as `kv_both` next to the
   transfer connector on the prefill instance (`MultiConnector`, e.g. with
   `NixlConnector` as `kv_producer`), or use the store as the transport without
   `enable_snapshot`.

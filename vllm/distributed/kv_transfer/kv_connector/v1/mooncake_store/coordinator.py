@@ -146,8 +146,8 @@ class MooncakeStoreCoordinator:
 
     def snapshot_kv_blocks(
         self, block_hashes: Sequence[BlockHash], parent: int, m: int
-    ) -> list[tuple[int, int, int]]:
-        """`(group_id, block_idx, num_tokens)` of the non-Mamba blocks a
+    ) -> list[tuple[int, int]]:
+        """`(group_id, num_tokens)` of the non-Mamba blocks a
         resume at `m` needs that end past `parent`, keyed at `num_tokens`."""
         blocks = []
         for group_id, mask in enumerate(self.load_mask(block_hashes, m)):
@@ -157,7 +157,7 @@ class MooncakeStoreCoordinator:
             for block_idx, needed in enumerate(mask):
                 num_tokens = min((block_idx + 1) * block_size, m)
                 if needed and num_tokens > parent:
-                    blocks.append((group_id, block_idx, num_tokens))
+                    blocks.append((group_id, num_tokens))
         return blocks
 
     def align_lookup_length(self, length: int) -> int:
