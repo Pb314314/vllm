@@ -456,12 +456,40 @@ reset waits at most 60 seconds.
   a few snapshot ids instead of every block key, and only the matched snapshot is
   leased. What is saved and when is unchanged. Needs a Mooncake build with the
   snapshot API for both the Python package and the master; for hybrid models, start
-  the master with `--snapshot_pending_timeout_ms=10000`. Default: `false`.
+  the master with `--snapshot_pending_timeout_ms=10000`. See
+  [Snapshot mode](#snapshot-mode). Default: `false`.
 - `snapshot_model_key` (str): Name routers use to match this model's snapshots.
   Default: the served model name.
 - `snapshot_kv_unit_tokens` (int): With `enable_snapshot` on a full-attention model,
   tokens between committed snapshots (a multiple of the snapshot granularity).
   Default: `2048`.
+
+#### Snapshot mode
+
+With `enable_snapshot`, snapshots are named as in
+[Prefix Snapshots for Routers](prefix_snapshots.md): the engine registers the
+namespace, granularity and hash parameters of its `GET /snapshot/layout` with the
+master, and commits the ids a router derives from the prompt. The engine matches
+under that namespace only, so it never resumes from a snapshot it cannot load; a
+router doing the same passes the namespace as the `model_key` of
+`POST /snapshot/match`. `snapshot_model_key` matches across every namespace
+registered under it.
+
+- A request's `snapshot_hint` position, once the engine has validated it, is the
+  `hint_position` of the engine's match. The engine always sends every block hash,
+  so the match finds the deepest snapshot whatever the hint resolves to.
+- The response's `snapshot` report covers the store: `deepest` is also at least the
+  last position this request commits to the master (commits are asynchronous, so
+  it may not be there yet), `hit.remote` counts the tokens loaded from the store,
+  and when the request resumed from the store `hit.hint_used` is the master's
+  verdict, which can be `walked` (the hinted snapshot was evicted and the master
+  found a shorter one along its parents).
+- Startup fails for a non-cryptographic `--prefix-caching-hash-algo` (`xxhash`,
+  `xxhash_cbor`), which has no snapshot layout, and for a `cache_prefix`, which
+  changes the store keys but not the snapshot namespace. For the same reason,
+  instances that share a master and a namespace must use the same Store layout
+  settings (`store_tp_size`, `enable_store_tp_lcm`, `store_chunk_size`,
+  `store_pp_size`).
 
 #### Automatic cache prefix
 

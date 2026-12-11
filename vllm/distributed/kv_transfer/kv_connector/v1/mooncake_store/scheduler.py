@@ -6,8 +6,8 @@
 """Scheduler-side logic for MooncakeStoreConnector."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
-from typing import NamedTuple
+from dataclasses import dataclass, field, replace
+from typing import Any, NamedTuple
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
@@ -17,11 +17,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator imp
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
     BoundaryPut,
     LoadSpec,
+    MooncakeLookupResult,
     MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
     ReqMeta,
     RequestTracker,
     SnapshotCommit,
+    get_store_snapshot_layout,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
     LookupKeyClient,
@@ -37,6 +39,7 @@ from vllm.v1.core.kv_cache_utils import (
     is_mamba_prefix_caching_group,
     resolve_kv_cache_block_sizes,
 )
+from vllm.v1.core.prefix_snapshot import SnapshotLayout, snapshot_report
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -142,6 +145,8 @@ class _SnapshotReq:
     jobs: set[int] = field(default_factory=set)
     prompt_done: bool = False
     finished: bool = False
+    # The master's `hint_used` for the lookup the request was scheduled with.
+    hint_used: str = ""
 
 
 class MooncakeStoreScheduler:
@@ -233,20 +238,19 @@ class MooncakeStoreScheduler:
 
         if kvc_extra_config.get("enable_snapshot", False):
             self._init_snapshot_mode(
-                kv_cache_config,
+                get_store_snapshot_layout(vllm_config, kv_cache_config),
                 int(kvc_extra_config.get("snapshot_kv_unit_tokens", 2048)),
             )
 
     def _init_snapshot_mode(
-        self, kv_cache_config: KVCacheConfig, kv_unit_tokens: int = 2048
+        self, layout: SnapshotLayout, kv_unit_tokens: int = 2048
     ) -> None:
         """Commit the positions the normal save jobs make resumable."""
         assert self._store_coord is not None
         self.snapshot_mode = True
-        self._snapshot_granularity, resume = self._store_coord.snapshot_layout(
-            kv_cache_config.cache_hit_alignment_tokens
-        )
-        self._snapshot_kv_prefix = resume == "kv_prefix"
+        self._snapshot_layout = layout
+        self._snapshot_granularity = layout.granularity
+        self._snapshot_kv_prefix = layout.resume == "kv_prefix"
         if self._snapshot_kv_prefix and kv_unit_tokens % self._snapshot_granularity:
             raise ValueError(
                 f"snapshot_kv_unit_tokens={kv_unit_tokens} must be a multiple of "
@@ -279,7 +283,10 @@ class MooncakeStoreScheduler:
         ):
             return
         self.client.prefetch(
-            request.request_id, request.num_tokens, request.block_hashes
+            request.request_id,
+            request.num_tokens,
+            request.block_hashes,
+            self._snapshot_hint(request),
         )
 
     def get_num_new_matched_tokens(
@@ -303,13 +310,14 @@ class MooncakeStoreScheduler:
             request.num_tokens,
             request.block_hashes,
             non_block=self.lookup_async,
+            hint_position=self._snapshot_hint(request),
         )
         if lookup_result is None:
             # Lookup not ready yet; scheduler will retry on a later step.
             return None, False
         num_external_hit_tokens = lookup_result.hit_length
         if self.snapshot_mode:
-            self._snapshot_matched_at(request, num_external_hit_tokens)
+            self._snapshot_matched_at(request, lookup_result)
 
         if num_external_hit_tokens < num_computed_tokens:
             need_to_allocate = 0
@@ -909,7 +917,15 @@ class MooncakeStoreScheduler:
             self.snapshot_mode and bool(self._snapshot_commits)
         )
 
-    def _snapshot_matched_at(self, request: Request, hit: int) -> None:
+    def _snapshot_hint(self, request: Request) -> int:
+        """The request's validated snapshot hint position, 0 if none."""
+        if not self.snapshot_mode or request.snapshot is None:
+            return 0
+        return request.snapshot.hint
+
+    def _snapshot_matched_at(
+        self, request: Request, result: MooncakeLookupResult
+    ) -> None:
         """Start (or restart, after preemption) the request's chain at its
         store hit."""
         rid = request.request_id
@@ -917,19 +933,16 @@ class MooncakeStoreScheduler:
             rec = self._snapshot_reqs[rid] = _SnapshotReq(request.block_hashes)
         else:
             rec.finished = False
-        rec.parent = hit
+        rec.parent = result.hit_length
+        # The report keeps the hits of the first scheduling (see `Scheduler`).
+        if request.num_preemptions <= 0:
+            rec.hint_used = result.hint_used
 
-    def _snapshot_record_job(self, req_meta: ReqMeta) -> None:
-        assert req_meta.store_job_id is not None
-        rec = self._snapshot_reqs.get(req_meta.req_id)
-        if rec is None:  # The request was not looked up.
-            rec = self._snapshot_reqs[req_meta.req_id] = _SnapshotReq(
-                req_meta.block_hashes
-            )
+    def _snapshot_job(self, req_meta: ReqMeta) -> _SnapshotJob:
         state_groups = self._boundary_state_group_ids
         puts = req_meta.boundary_puts or []
         prompt_len = req_meta.num_prompt_tokens
-        self._snapshot_jobs[req_meta.store_job_id] = _SnapshotJob(
+        return _SnapshotJob(
             req_meta.req_id,
             req_meta.token_len_chunk,
             max(
@@ -940,23 +953,76 @@ class MooncakeStoreScheduler:
             prompt_len is not None
             and (req_meta.completed_token_len or 0) >= prompt_len,
         )
+
+    def _snapshot_record_job(self, req_meta: ReqMeta) -> None:
+        assert req_meta.store_job_id is not None
+        rec = self._snapshot_reqs.get(req_meta.req_id)
+        if rec is None:  # The request was not looked up.
+            rec = self._snapshot_reqs[req_meta.req_id] = _SnapshotReq(
+                req_meta.block_hashes
+            )
+        self._snapshot_jobs[req_meta.store_job_id] = self._snapshot_job(req_meta)
         rec.jobs.add(req_meta.store_job_id)
         if len(req_meta.block_hashes) > len(rec.block_hashes):
             rec.block_hashes = req_meta.block_hashes
 
-    def _snapshot_job_done(self, job_id: int) -> None:
-        job = self._snapshot_jobs.pop(job_id, None)
-        if job is None or (rec := self._snapshot_reqs.get(job.req_id)) is None:
-            return
-        rec.jobs.discard(job_id)
+    @staticmethod
+    def _snapshot_add_job(rec: _SnapshotReq, job: _SnapshotJob) -> None:
         rec.kv_end = max(rec.kv_end, job.kv_end)
         if job.tail_end:
             rec.tails.add(job.tail_end)
         for group_id, position in job.states:
             rec.states.setdefault(position, set()).add(group_id)
         rec.prompt_done |= job.prompt_done
+
+    def _snapshot_job_done(self, job_id: int) -> None:
+        job = self._snapshot_jobs.pop(job_id, None)
+        if job is None or (rec := self._snapshot_reqs.get(job.req_id)) is None:
+            return
+        rec.jobs.discard(job_id)
+        self._snapshot_add_job(rec, job)
         self._snapshot_commit(job.req_id, rec, self._snapshot_positions(rec))
         self._snapshot_maybe_retire(job.req_id, rec)
+
+    def _snapshot_tip(self, request: Request) -> int:
+        """The deepest position the request's chain reaches once its queued
+        save jobs, finish-time ones included, are done."""
+        rid = request.request_id
+        rec = self._snapshot_reqs.get(rid) or _SnapshotReq(request.block_hashes)
+        tip = replace(
+            rec,
+            tails=set(rec.tails),
+            states={p: set(groups) for p, groups in rec.states.items()},
+        )
+        for job_id in rec.jobs:
+            self._snapshot_add_job(tip, self._snapshot_jobs[job_id])
+        for req_meta in (
+            self._finished_partial_tail_metas.get(rid),
+            self._finished_lookahead_metas.get(rid),
+        ):
+            if req_meta is not None:
+                self._snapshot_add_job(tip, self._snapshot_job(req_meta))
+        return max(self._snapshot_positions(tip), default=rec.parent)
+
+    def snapshot_report(
+        self, request: Request, num_cached_tokens: int, epoch: int
+    ) -> dict[str, Any]:
+        """The request's `kv_transfer_params["snapshot"]` (see
+        `vllm.v1.core.prefix_snapshot.snapshot_report`): `deepest` also
+        covers the snapshots the request commits to the store, and a hint
+        that resumed from the store reports the master's `hint_used`."""
+        assert request.snapshot is not None
+        report = snapshot_report(
+            request.snapshot,
+            request.block_hashes,
+            max(num_cached_tokens, self._snapshot_tip(request)),
+            self._snapshot_layout,
+            epoch,
+        )
+        rec = self._snapshot_reqs.get(request.request_id)
+        if request.snapshot.hint and request.snapshot.num_remote_tokens and rec:
+            report["hit"]["hint_used"] = rec.hint_used
+        return report
 
     def _snapshot_positions(self, rec: _SnapshotReq) -> list[int]:
         """Resumable positions past the chain's parent whose KV and states are

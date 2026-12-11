@@ -7,6 +7,8 @@ The `real_store` tests need a Mooncake master with the snapshot API at
 """
 
 import os
+import tempfile
+import time
 import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -35,6 +37,7 @@ from tests.v1.kv_connector.unit.utils import (
     create_vllm_config,
     set_mtp_config,
 )
+from vllm.config import DeviceConfig, KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
     MooncakeStoreCoordinator,
 )
@@ -49,12 +52,20 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     KeyMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
+    LookupKeyClient,
+    LookupKeyServer,
     MooncakeLookupResult,
     MooncakeStoreWorker,
 )
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
-from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.kv_cache_utils import (
+    get_request_block_hasher,
+    init_none_hash,
+    resolve_cache_hit_alignment_tokens,
+    resolve_kv_cache_block_sizes,
+)
+from vllm.v1.core.prefix_snapshot import SnapshotLayout, snapshot_candidates
 from vllm.v1.core.sched.output import KVConnectorBlockState
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import KVConnectorOutput
@@ -64,8 +75,21 @@ from vllm.v1.request import Request, RequestStatus
 # Scheduler: commits follow the normal save jobs
 # ---------------------------------------------------------------------------
 
+WORKER = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker"
 TABLES = ([1, 2, 3, 4, 5], [0, 7, 8, 9, 10])
 FULL_TABLES = ([1, 2, 3, 4, 5],)
+
+
+def _layout(granularity=16, hash_block_size=16, full_attention=False, ns="ns"):
+    return SnapshotLayout(
+        namespace=ns,
+        granularity=granularity,
+        hash_block_size=hash_block_size,
+        hash_algo="sha256",
+        none_hash=bytes(32),
+        lookahead=0,
+        resume="kv_prefix" if full_attention else "state",
+    )
 
 
 def _scheduler(*, snapshot=True, hit=0, full_attention=False, kv_unit=2048):
@@ -79,9 +103,7 @@ def _scheduler(*, snapshot=True, hit=0, full_attention=False, kv_unit=2048):
         attention = scheduler._store_coord.kv_cache_groups[0]
         scheduler._store_coord = MooncakeStoreCoordinator([attention], 16, 16)
     if snapshot:
-        scheduler._init_snapshot_mode(
-            SimpleNamespace(cache_hit_alignment_tokens=None), kv_unit
-        )
+        scheduler._init_snapshot_mode(_layout(full_attention=full_attention), kv_unit)
     request = SimpleNamespace(
         request_id="req-0",
         num_tokens=70,
@@ -89,6 +111,7 @@ def _scheduler(*, snapshot=True, hit=0, full_attention=False, kv_unit=2048):
         num_preemptions=0,
         block_hashes=[bytes([i + 1]) * 32 for i in range(4)],
         all_token_ids=list(range(70)),
+        snapshot=None,
     )
     scheduler._unfinished_requests["req-0"] = (request, ())
     scheduler._request_trackers["req-0"] = RequestTracker(
@@ -232,6 +255,22 @@ def test_full_attention_prompt_shorter_than_a_unit():
     assert _chains(_step(scheduler)) == [(0, [64])]
 
 
+def test_tip_counts_the_saves_still_in_flight():
+    """The report is built before the request's last save jobs are done (here
+    a finish-time state handoff), and already names where they commit."""
+    scheduler = _scheduler()
+    request, _ = scheduler._unfinished_requests["req-0"]
+    _done(scheduler, _step(scheduler, 0, 32, offers=[(1, 7, 32)]))
+    in_flight = _step(scheduler, 32, 38)
+    request.num_computed_tokens = 70
+    scheduler.register_finished_partial_tail(request, TABLES, [(1, 9, 64)])
+    assert scheduler._snapshot_tip(request) == 64
+    _done(scheduler, in_flight)
+    handoff = _step(scheduler, done=True)
+    _done(scheduler, handoff)
+    assert _chains(_step(scheduler)) == [(32, [64])]
+
+
 def test_sub_block_state_stays_in_hbm():
     """A state the core offers off the block grid (an exact shared-prefix
     junction) has no stored KV ending there: no node."""
@@ -306,28 +345,55 @@ def test_snapshot_mode_keeps_the_save_path():
     assert keys and put_keys(snap_metas) == keys
 
 
-def _engine_run(snapshot, prompts, lookahead):
-    """Serve `prompts` one after another through the real `Scheduler`, with
-    every save job reported done in its step. Returns each step's scheduled
-    tokens and save jobs, the states the core offered, and the commits."""
-    config = create_vllm_config(
+def _engine_config(**extra_config):
+    return create_vllm_config(
         kv_connector="MooncakeStoreConnector",
         kv_role="kv_both",
         max_num_batched_tokens=32,
-        kv_connector_extra_config={"enable_snapshot": snapshot},
+        kv_connector_extra_config=extra_config,
     )
-    if lookahead:
-        set_mtp_config(config, lookahead)
+
+
+def _engine_scheduler(config, client=None, specs=("full", "mamba")):
+    """The real `Scheduler` (by default of a hybrid model), with a stub store
+    lookup."""
+    kv_cache_config = _make_hybrid_kv_cache_config(16, 60, list(specs))
+    # Resolved as the engine core does before it builds the scheduler.
+    block_size, hash_block_size = resolve_kv_cache_block_sizes(kv_cache_config, config)
+    kv_cache_config.hash_block_size = hash_block_size
+    kv_cache_config.cache_hit_alignment_tokens = resolve_cache_hit_alignment_tokens(
+        kv_cache_config, config, block_size, hash_block_size
+    )
     with patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
         "scheduler.LookupKeyClient",
-        return_value=_StubLookupClient(hit_tokens=0),
+        return_value=client or _StubLookupClient(hit_tokens=0),
     ):
-        scheduler = create_scheduler(
-            config,
-            num_blocks=60,
-            kv_cache_config=_make_hybrid_kv_cache_config(16, 60, ["full", "mamba"]),
-        )
+        return create_scheduler(config, num_blocks=60, kv_cache_config=kv_cache_config)
+
+
+def _engine_run(
+    snapshot,
+    prompts,
+    lookahead,
+    hints=None,
+    client=None,
+    reset=False,
+    specs=("full", "mamba"),
+    prefix_caching=True,
+    max_tokens=3,
+    **extra,
+):
+    """Serve `prompts` one after another through the real `Scheduler`, with
+    every save job reported done in its step. `hints[i]`, if given, is request
+    i's `snapshot_hint`; `reset` drops the HBM prefix cache between requests.
+    Returns each step's scheduled tokens and save jobs, the states the core
+    offered, the commits and each request's final `kv_transfer_params`."""
+    config = _engine_config(enable_snapshot=snapshot, **extra)
+    config.cache_config.enable_prefix_caching = prefix_caching
+    if lookahead:
+        set_mtp_config(config, lookahead)
+    scheduler = _engine_scheduler(config, client, specs)
     offered: dict[str, list[int]] = {}
     take = scheduler.kv_cache_manager.take_boundary_state_offloads
 
@@ -341,20 +407,23 @@ def _engine_run(snapshot, prompts, lookahead):
     init_none_hash(sha256)
     queue = []
     for i, tokens in enumerate(prompts):
-        params = SamplingParams(max_tokens=3)
+        params = SamplingParams(max_tokens=max_tokens)
         params.update_from_generation_config({}, EOS_TOKEN_ID)
-        queue.append(
-            Request(
-                request_id=f"r{i}",
-                prompt_token_ids=tokens,
-                sampling_params=params,
-                pooling_params=None,
-                block_hasher=get_request_block_hasher(16, sha256, lookahead),
-            )
+        request = Request(
+            request_id=f"r{i}",
+            prompt_token_ids=tokens,
+            sampling_params=params,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(16, sha256, lookahead),
         )
-    steps, commits = [], []
+        if hints is not None:
+            request.kv_transfer_params = {"snapshot_hint": hints[i]}
+        queue.append(request)
+    steps, commits, reports = [], [], {}
     for _ in range(100):
         if not scheduler.requests and queue:
+            if reset and len(queue) < len(prompts):
+                assert scheduler.reset_prefix_cache()
             scheduler.add_request(queue.pop(0))
         output = scheduler.schedule()
         meta = output.kv_connector_metadata
@@ -368,7 +437,7 @@ def _engine_run(snapshot, prompts, lookahead):
         )
         running = [scheduler.requests[r] for r in output.num_scheduled_tokens]
         done = {m.store_job_id: 1 for m in meta.requests}
-        scheduler.update_from_output(
+        engine_outputs = scheduler.update_from_output(
             output,
             create_model_runner_output(
                 running,
@@ -377,9 +446,13 @@ def _engine_run(snapshot, prompts, lookahead):
                 ),
             ),
         )
+        for outputs in engine_outputs.values():
+            for out in outputs.outputs:
+                if out.finished:
+                    reports[out.request_id] = out.kv_transfer_params
         if not scheduler.requests and not queue and not meta.snapshot_commits:
             break
-    return steps, offered, commits
+    return steps, offered, commits, reports
 
 
 @pytest.mark.parametrize(
@@ -401,8 +474,8 @@ def test_engine_commits_what_main_stores(prompts, lookahead, chains):
     """Driven by the real scheduler and KV cache manager, snapshot mode
     schedules and saves exactly as main does, and commits each state the core
     offered once its save job is done."""
-    steps, offered, commits = _engine_run(True, prompts, lookahead)
-    main_steps, main_offered, main_commits = _engine_run(False, prompts, lookahead)
+    steps, offered, commits, _ = _engine_run(True, prompts, lookahead)
+    main_steps, main_offered, main_commits, _ = _engine_run(False, prompts, lookahead)
     # The only extra work is an empty step that carries the last commit out.
     idle = ({}, [])
     assert [s for s in steps if s != idle] == [s for s in main_steps if s != idle]
@@ -412,6 +485,132 @@ def test_engine_commits_what_main_stores(prompts, lookahead, chains):
     assert {r: [p for c in commits if c[0] == r for p in c[2]] for r in offered} == (
         offered
     )
+
+
+class _HintLookupClient(_StubLookupClient):
+    """Answers request `r` with `results[r]`, else a miss."""
+
+    def __init__(self, results=None):
+        super().__init__(hit_tokens=0)
+        self.results = results or {}
+
+    def lookup(
+        self, req_id, num_tokens, block_hashes, non_block=False, hint_position=0
+    ):
+        super().lookup(req_id, num_tokens, block_hashes, non_block, hint_position)
+        return self.results.get(req_id, MooncakeLookupResult(0))
+
+
+@pytest.mark.parametrize(
+    "hint,sent",
+    [
+        (None, 0),
+        ({"position": 0}, 0),
+        ({"position": 32}, 32),
+        ({"position": 32, "epoch": 1}, 0),
+        ({"position": 40}, 0),
+        ({"position": 80}, 0),
+    ],
+    ids=["no-key", "report-only", "hint", "stale-epoch", "off-grid", "past-top"],
+)
+def test_store_match_gets_the_engine_validated_hint(hint, sent):
+    """The store match gets the hint the engine validated (snap/api's rule,
+    the engine epoch included), nothing otherwise; only a request that sent
+    `snapshot_hint` gets a report."""
+    client = _HintLookupClient()
+    *_, reports = _engine_run(
+        True,
+        [list(range(70))],
+        0,
+        hints=None if hint is None else [hint],
+        client=client,
+    )
+    assert client.hints and set(client.hints) == {sent}
+    assert (reports["r0"] is None) == (hint is None)
+
+
+def test_report_deepest_is_the_chain_tip_and_hint_used_the_masters():
+    """`deepest` is the last position the request commits. A request resumed
+    from the store reports the master's `hint_used` (here `walked`, which the
+    engine alone cannot tell from `fallback`)."""
+    prompt = list(range(70))
+    client = _HintLookupClient({"r1": MooncakeLookupResult(64, hint_used="walked")})
+    _, _, commits, reports = _engine_run(
+        True,
+        [prompt, prompt],
+        0,
+        hints=[{"position": 0}, {"position": 64}],
+        client=client,
+        reset=True,
+        load_async=False,
+    )
+    assert client.hints == [0, 64]
+    first, second = reports["r0"]["snapshot"], reports["r1"]["snapshot"]
+    assert first["deepest"]["position"] == max(p for c in commits for p in c[2])
+    assert first["hit"] == {"hbm": 0, "remote": 0, "hint_used": ""}
+    assert second["deepest"] == first["deepest"]
+    assert second["hit"] == {"hbm": 0, "remote": 64, "hint_used": "walked"}
+
+
+def test_report_deepest_covers_what_the_store_commits():
+    """Without HBM prefix caching nothing stays cached locally, but the prompt
+    is still committed to the store: `deepest` names it."""
+    _, _, commits, reports = _engine_run(
+        True,
+        [list(range(70))],
+        0,
+        hints=[{"position": 0}],
+        specs=("full",),
+        prefix_caching=False,
+        snapshot_kv_unit_tokens=32,
+    )
+    assert commits == [("r0", 0, [32]), ("r0", 32, [64])]
+    assert reports["r0"]["snapshot"]["deepest"]["position"] == 64
+
+
+@pytest.mark.parametrize(
+    "cache_prefix,hash_algo,error",
+    [("team-a", "sha256", "cache_prefix"), ("", "xxhash", "cryptographic")],
+)
+def test_snapshot_mode_refuses_ids_it_cannot_name(cache_prefix, hash_algo, error):
+    """Snapshot ids carry the engine's snapshot namespace, which does not cover
+    the store's `cache_prefix` and does not exist for a non-cryptographic hash:
+    refuse at startup rather than match other deployments' snapshots."""
+    config = _engine_config(enable_snapshot=True, cache_prefix=cache_prefix)
+    config.cache_config.prefix_caching_hash_algo = hash_algo
+    with pytest.raises(ValueError, match=error):
+        _engine_scheduler(config)
+
+
+def test_lookup_channel_carries_the_hint_and_its_use(monkeypatch):
+    """The scheduler's lookup reaches worker rank 0 with the hint, and the
+    master's `hint_used` comes back; without a hint the frames are main's."""
+    with tempfile.TemporaryDirectory(prefix="mc-", dir="/tmp") as rpc_dir:
+        monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
+        config = VllmConfig(
+            device_config=DeviceConfig("cpu"),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="MooncakeStoreConnector", kv_role="kv_both"
+            ),
+        )
+        store_worker = MagicMock()
+        store_worker.lookup.side_effect = lambda n, hashes, hint: MooncakeLookupResult(
+            hint, hint_used="resolved" if hint else ""
+        )
+        server = LookupKeyServer(store_worker, config)
+        client = LookupKeyClient(config)
+        try:
+            hashes = [b"h" * 32] * 4
+            hinted = client.lookup("a", 64, hashes, hint_position=32)
+            assert hinted == MooncakeLookupResult(32, hint_used="resolved")
+            assert client.lookup("b", 64, hashes) == MooncakeLookupResult(0)
+            assert [c.args[2] for c in store_worker.lookup.call_args_list] == [32, 0]
+        finally:
+            server.running = False
+            client._request((b"stop",), time.monotonic() + 5)
+            server.thread.join(5)
+            client.close()
+            server.close()
 
 
 # ---------------------------------------------------------------------------
@@ -462,10 +661,10 @@ def _snapshot_worker(store, *, full_attention=False, ns="ns"):
         db.store_layout.lookup_key_prefixes([(0, 0, 0)]) for db in worker.token_dbs
     )
     worker.snapshot_mode = True
-    worker._snapshot_namespace = ns
+    worker._snapshot_layout = _layout(
+        4 if full_attention else 16, 4, full_attention=full_attention, ns=ns
+    )
     worker._snapshot_model_keys = (f"model-{ns}", ns)
-    worker._snapshot_granularity = 4 if full_attention else 16
-    worker._snapshot_resume = "kv_prefix" if full_attention else "state"
     worker._snapshot_hash_identity = {"hash_algo": "sha256", "none_hash": bytes(32)}
     return worker
 
@@ -481,9 +680,11 @@ def test_commit_names_the_stored_kv_and_states():
     hashes = _hashes()
     worker._commit_snapshots([SnapshotCommit("req-a", 16, [32, 48], hashes[:12])])
     (nodes,) = store.snapshot_commit_batch.call_args.args
+    # Ids as snap/api names them, which routers and the master derive too.
+    candidates = dict(snapshot_candidates(hashes, 49, worker._snapshot_layout))
 
     def node_id(n):
-        return "ns/" + hashes[n // 4 - 1].hex()
+        return candidates[n]
 
     def kv_keys(*ends):
         return [k for p in ends for k in worker._snapshot_keys(0, p, hashes)]
@@ -508,7 +709,7 @@ def test_full_attention_nodes_split_one_mask():
     store = MagicMock()
     store.snapshot_commit_batch.return_value = [0, 0]
     worker = _snapshot_worker(store, full_attention=True)
-    worker._snapshot_granularity = 16
+    worker._snapshot_layout = _layout(16, 4, full_attention=True)
     hashes = _hashes()
     with patch.object(
         worker.coord, "snapshot_kv_blocks", wraps=worker.coord.snapshot_kv_blocks
@@ -527,12 +728,22 @@ def test_lookup_answers_from_snapshot_match(error):
     an unknown model key (a restarted master) makes
     the worker register its namespace again."""
     store = MagicMock()
-    store.snapshot_match.return_value = {"error": error, "m_tokens": 16}
+    store.snapshot_match.return_value = {
+        "error": error,
+        "m_tokens": 16,
+        "hint_used": "walked",
+    }
     worker = _snapshot_worker(store)
-    hit = worker._snapshot_lookup(40, [b"h" * 32] * 8).hit_length
-    assert hit == (16 if error == 0 else 0)
+    result = worker._snapshot_lookup(40, [b"h" * 32] * 8, hint_position=32)
+    assert result == (
+        MooncakeLookupResult(16, hint_used="walked")
+        if error == 0
+        else MooncakeLookupResult(0)
+    )
     assert store.snapshot_match.call_args.args[:2] == ("ns", b"h" * 32 * 8)
-    assert store.snapshot_match.call_args.kwargs["touch"]
+    kwargs = store.snapshot_match.call_args.kwargs
+    assert kwargs["touch"] and kwargs["hint_position"] == 32
+    assert "hash_offset" not in kwargs
     assert store.snapshot_register.call_count == (2 if error == -1801 else 0)
 
 
@@ -541,12 +752,14 @@ def test_a_master_rejecting_the_namespace_fails_at_startup():
     store = MagicMock()
     store.snapshot_register.return_value = -1
     worker = _snapshot_worker(store)
-    worker._kv_cache_config = SimpleNamespace(cache_hit_alignment_tokens=None)
+    worker._kv_cache_config = None
     vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(prefix_caching_hash_algo="sha256_cbor"),
-        model_config=SimpleNamespace(served_model_name="model"),
+        model_config=SimpleNamespace(served_model_name="model")
     )
-    with pytest.raises(RuntimeError, match="rejected snapshot_register"):
+    with (
+        patch(f"{WORKER}.get_store_snapshot_layout", return_value=_layout()),
+        pytest.raises(RuntimeError, match="rejected snapshot_register"),
+    ):
         worker._init_snapshot_mode(vllm_config, {})
 
 
@@ -573,7 +786,7 @@ def _store_positions(worker, hashes, positions, skip=()):
     states at each position."""
     ends = range(4, positions[-1] + 1, 4)
     keys = [k for n in ends for k in worker._snapshot_keys(0, n, hashes)]
-    if worker._snapshot_resume == "state":
+    if worker._snapshot_layout.resume == "state":
         keys += [k for p in positions for k in worker._snapshot_keys(1, p, hashes)]
     for key in keys:
         if key not in skip:
@@ -612,8 +825,7 @@ def test_real_master_commit_and_match(real_store):
 @pytest.mark.parametrize("positions", [[32], [16, 32]])
 def test_real_master_full_attention_resumes_inside_a_snapshot(real_store, positions):
     worker = _real_worker(real_store, full_attention=True)
-    worker_mod = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker"
-    with patch(f"{worker_mod}.logger") as log:
+    with patch(f"{WORKER}.logger") as log:
         worker._register_snapshot_namespace()  # as after a master restart
     log.error.assert_not_called()
     hashes = _hashes(8)
@@ -622,3 +834,32 @@ def test_real_master_full_attention_resumes_inside_a_snapshot(real_store, positi
     other = hashes[:5] + _hashes(3)
     assert worker._snapshot_lookup(33, hashes).hit_length == 32
     assert worker._snapshot_lookup(33, other).hit_length == 20
+
+
+def test_real_master_answers_the_hint_and_names_snapshot_ids(real_store):
+    """The engine's lookup sends the hint and gets the master's verdict; the
+    master names hits with snap/api's ids."""
+    worker = _real_worker(real_store)
+    hashes = _hashes(12)
+    _store_positions(worker, hashes, [16, 32])
+    worker._commit_snapshots([SnapshotCommit("r", 0, [16, 32], hashes)])
+
+    def lookup(hint):
+        result = worker._snapshot_lookup(60, hashes, hint)
+        return result.hit_length, result.hint_used
+
+    assert lookup(0) == (32, "")
+    assert lookup(16) == (32, "deeper")
+    assert lookup(32) == (32, "resolved")
+    # 48 is a valid hint (top is 48) with nothing committed there.
+    assert lookup(48) == (32, "fallback")
+    layout = worker._snapshot_layout
+    match = real_store.snapshot_match(
+        layout.namespace,
+        b"".join(hashes),
+        60,
+        hash_algo=layout.hash_algo,
+        hash_block_size=layout.hash_block_size,
+        none_hash=layout.none_hash,
+    )
+    assert match["snapshot_id"] == dict(snapshot_candidates(hashes, 60, layout))[32]

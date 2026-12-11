@@ -7,7 +7,7 @@
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import torch
 
@@ -26,6 +26,11 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashListWithBlockSize,
 )
+from vllm.v1.core.prefix_snapshot import SnapshotLayout, get_snapshot_layout
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
 logger = init_logger(__name__)
 
@@ -211,11 +216,15 @@ class MooncakeLookupResult:
         tail_key_boundaries: Hash boundary used to store each cache group's
             tail block when `hit_length` does not identify its store key.
             There is one entry per group for every nonzero hit.
+        hint_used: Snapshot mode: how the master's match used the request's
+            snapshot hint (`resolved`, `walked`, `deeper`, `fallback`; empty
+            without a hint).
 
     """
 
     hit_length: int
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    hint_used: str = ""
 
 
 @dataclass(slots=True)
@@ -444,3 +453,30 @@ class SnapshotCommit:
     parent: int
     positions: list[int]
     block_hashes: Sequence[BlockHash]
+
+
+def get_store_snapshot_layout(
+    vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+) -> SnapshotLayout:
+    """The engine's snapshot layout, which names the snapshots it commits.
+
+    The master matches snapshots by the layout's namespace, so the store keys a
+    snapshot names must follow from that namespace alone. `cache_prefix`
+    changes the keys but not the namespace: deployments with different
+    prefixes on one master would match each other's snapshots and then fail
+    to load them.
+    """
+    layout = get_snapshot_layout(vllm_config, kv_cache_config)
+    if layout is None:
+        raise ValueError(
+            "enable_snapshot needs a prefix-cacheable KV cache group and a "
+            "cryptographic prefix_caching_hash_algo (sha256 or sha256_cbor)"
+        )
+    assert vllm_config.kv_transfer_config is not None
+    extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+    if extra_config.get("cache_prefix"):
+        raise ValueError(
+            "enable_snapshot does not support cache_prefix: snapshot ids do not "
+            "include the store key prefix"
+        )
+    return layout

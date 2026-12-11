@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """External-store cache-hit coordinator for MooncakeStoreConnector."""
 
-import math
 from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
@@ -144,27 +143,6 @@ class MooncakeStoreCoordinator:
                 alignment is not None and alignment < scheduler_block_size
             ),
         )
-
-    def snapshot_layout(
-        self, cache_hit_alignment_tokens: int | None
-    ) -> tuple[int, str]:
-        """Snapshot granularity and resume rule (`state` or `kv_prefix`).
-
-        Full-attention models resume at any position a snapshot's KV covers,
-        so their snapshots sit on every group's block boundaries.
-        """
-        granularity = self.lcm_block_size
-        if cache_hit_alignment_tokens and cache_hit_alignment_tokens < granularity:
-            granularity = cache_hit_alignment_tokens
-        if granularity % self.hash_block_size:
-            granularity = self.hash_block_size
-        if all(
-            issubclass(g.manager_cls, FullAttentionManager)
-            for g in self.kv_cache_groups
-        ):
-            block_sizes = (g.block_size for g in self.kv_cache_groups)
-            return math.lcm(granularity, *block_sizes), "kv_prefix"
-        return granularity, "state"
 
     def snapshot_kv_blocks(
         self, block_hashes: Sequence[BlockHash], parent: int, m: int
