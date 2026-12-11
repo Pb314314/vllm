@@ -4,6 +4,8 @@ A snapshot is a prompt prefix that the engine can resume from without recomputin
 
 They are not related to [initialized snapshots](initialized_snapshots.md).
 
+[Routing by Prefix Snapshots](prefix_snapshot_router.md) describes the router side: a dispatch table, instance scoring and a reference proxy.
+
 ## Layout: `GET /snapshot/layout`
 
 ```console

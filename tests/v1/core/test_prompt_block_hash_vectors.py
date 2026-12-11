@@ -29,6 +29,7 @@ import pytest
 import regex as re
 
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
+from vllm.distributed.prefix_snapshot_router import prompt_block_hashes
 from vllm.lora.request import LoRARequest
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor
@@ -136,17 +137,21 @@ def _engine_block_hashes(case: dict[str, Any]) -> list[bytes]:
     return list(request.block_hashes)
 
 
-def _snapshot_ids(case: dict[str, Any], block_hashes: list[bytes]) -> list[Any]:
-    """`[position, snapshot id]` of every snapshot candidate of this case."""
-    layout = SnapshotLayout(
+def _layout(case: dict[str, Any], none_hash: bytes) -> SnapshotLayout:
+    return SnapshotLayout(
         namespace=SNAPSHOT_NAMESPACE,
         granularity=case["snapshot_granularity"],
         hash_block_size=case["block_size"],
         hash_algo=case["hash_algo"],
-        none_hash=kv_cache_utils.NONE_HASH,
+        none_hash=none_hash,
         lookahead=case["num_lookahead_tokens"],
         resume="kv_prefix",
     )
+
+
+def _snapshot_ids(case: dict[str, Any], block_hashes: list[bytes]) -> list[Any]:
+    """`[position, snapshot id]` of every snapshot candidate of this case."""
+    layout = _layout(case, kv_cache_utils.NONE_HASH)
     return [
         list(c)
         for c in snapshot_candidates(
@@ -198,6 +203,32 @@ def test_engine_matches_frontend_prompt_block_hash_vectors():
         "regenerate the vectors with "
         "`.venv/bin/python tests/v1/core/test_prompt_block_hash_vectors.py`."
     )
+
+
+_VECTORS = json.loads(VECTORS.read_text())
+
+
+@pytest.mark.parametrize(
+    "case",
+    _VECTORS["cases"],
+    ids=lambda case: f"{case['hash_algo']}-{case['name']}",
+)
+def test_router_matches_prompt_block_hash_vectors(case: dict[str, Any]):
+    """Routers hash prompts with `prompt_block_hashes`, from the layout the
+    engine publishes."""
+    lora = case["lora"]
+    layout = _layout(case, bytes.fromhex(_VECTORS["none_hashes"][case["hash_algo"]]))
+    block_hashes = prompt_block_hashes(
+        case["prompt_token_ids"],
+        layout,
+        cache_salt=case["cache_salt"],
+        lora=None if lora is None else (lora["name"], lora["path"]),
+    )
+    assert [h.hex() for h in block_hashes] == case["block_hashes"]
+    candidates = snapshot_candidates(
+        block_hashes, len(case["prompt_token_ids"]), layout
+    )
+    assert [list(c) for c in candidates] == case["snapshot_ids"]
 
 
 if __name__ == "__main__":
