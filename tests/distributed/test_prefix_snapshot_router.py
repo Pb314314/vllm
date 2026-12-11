@@ -284,6 +284,29 @@ def test_dispatch_position_stops_before_lookahead():
         assert a.dispatch == (position, expected)
 
 
+@pytest.mark.parametrize(
+    "lookahead, n, position",
+    [(0, 4 * G, 4 * G), (1, 4 * G + 1, 4 * G), (1, 4 * G, 0), (2, 4 * G, 3 * G)],
+)
+def test_state_dispatch_is_the_state_the_engine_saves(
+    lookahead: int, n: int, position: int
+):
+    """A hybrid engine saves the prompt's state at `floor_g(n)` with lookahead
+    <= 1, else at `floor_g(n - lookahead)`. With lookahead 1 and `n` on the
+    grid its id needs the first generated token, so the router records
+    nothing rather than a state a grid step earlier that no engine has."""
+    layout = replace(LAYOUT, resume="state", lookahead=lookahead)
+    dispatcher = SnapshotDispatcher()
+    dispatcher.set_instance("a", layout=layout.to_json(epoch=1))
+    prompt = list(range(n))
+    (a,) = asyncio.run(dispatcher.advise(prompt))
+    hashes = prompt_block_hashes(prompt, layout)
+    assert a.dispatch == (
+        position,
+        snapshot_id(layout.namespace, hashes, position, G),
+    )
+
+
 class FakeEngine:
     """An instance that keeps every snapshot it computed and answers with the
     engine's own hint parsing and snapshot report."""
@@ -293,6 +316,7 @@ class FakeEngine:
         self.epoch = 1
         self.held: set[str] = set()
         self.requests: list[dict[str, Any]] = []
+        self.reports: list[dict[str, Any]] = []
         # Prompt tokens at the end that the engine does not keep cached.
         self.uncached_tail = 0
 
@@ -313,16 +337,35 @@ class FakeEngine:
     async def _complete(self, request: web.Request) -> web.StreamResponse:
         body = await request.json()
         self.requests.append(body)
-        kv_transfer_params = body.get("kv_transfer_params") or {}
-        if self.role == "decode":
-            return web.json_response({"choices": [{"text": "x"}]})
+        out_params = None if self.role == "decode" else self._prefill(body)
+        final = {"text": "", "finish_reason": "length"}
+        if not body.get("stream"):
+            return web.json_response(
+                {"choices": [{**final, "text": "x"}], "kv_transfer_params": out_params}
+            )
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        for event in (
+            {"choices": [{"text": "x", "finish_reason": None}]},
+            {"choices": [final], "kv_transfer_params": out_params},
+            {"choices": [], "usage": {"prompt_tokens": 1}},
+        ):
+            await response.write(f"data: {json.dumps(event)}\n\n".encode())
+        await response.write(b"data: [DONE]\n\n")
+        return response
+
+    def _prefill(self, body: dict[str, Any]) -> dict[str, Any]:
         prompt = body["prompt"]
         if isinstance(prompt, str):
             prompt = [int(t) for t in prompt.split()]
         hashes = prompt_block_hashes(prompt, LAYOUT)
         candidates = snapshot_candidates(hashes, len(prompt), LAYOUT)
         snapshot = parse_snapshot_hint(
-            kv_transfer_params, hashes, len(prompt), LAYOUT, self.epoch
+            body.get("kv_transfer_params") or {},
+            hashes,
+            len(prompt),
+            LAYOUT,
+            self.epoch,
         )
         assert snapshot is not None
         snapshot.num_hbm_tokens = max(
@@ -333,22 +376,11 @@ class FakeEngine:
             snapshot, hashes, len(prompt) - self.uncached_tail, LAYOUT, self.epoch
         )
         self.held.add(report["deepest"]["snapshot_id"])
+        self.reports.append(report)
         out_params: dict[str, Any] = {"snapshot": report}
         if self.role == "prefill":
             out_params["remote_block_ids"] = [1, 2]
-        if not body.get("stream"):
-            return web.json_response(
-                {"choices": [{"text": "x"}], "kv_transfer_params": out_params}
-            )
-        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
-        await response.prepare(request)
-        for event in (
-            {"choices": [{"text": "x"}]},
-            {"choices": [{"text": ""}], "kv_transfer_params": out_params},
-        ):
-            await response.write(f"data: {json.dumps(event)}\n\n".encode())
-        await response.write(b"data: [DONE]\n\n")
-        return response
+        return out_params
 
 
 def _load_proxy():
@@ -415,14 +447,29 @@ def test_proxy_routes_turns_to_the_instance_holding_them():
 
 
 def test_proxy_disaggregated_prefill_by_snapshot_decode_by_load():
+    """The client gets the prefill's report on the final output, as from a
+    colocated instance; decode gets none of the snapshot keys."""
     engines = {"p": FakeEngine("prefill"), "d": FakeEngine("decode")}
+    client_params: list[Any] = []
 
     async def run(session: aiohttp.ClientSession, url: str, urls: dict[str, str]):
-        for prompt in (TURN1, TURN2):
-            async with session.post(url, json={"prompt": prompt}) as r:
+        for prompt, stream in ((TURN1, False), (TURN2, True)):
+            body = {"prompt": prompt, "stream": stream}
+            async with session.post(url, json=body) as r:
                 assert r.status == 200
+                if not stream:
+                    client_params.append((await r.json())["kv_transfer_params"])
+                    continue
+                for line in (await r.read()).split(b"\n"):
+                    if line.startswith(b"data: {"):
+                        event = json.loads(line.removeprefix(b"data: "))
+                        if event.get("kv_transfer_params"):
+                            assert event["choices"][0]["finish_reason"]
+                            client_params.append(event["kv_transfer_params"])
 
     asyncio.run(_with_proxy(engines, run))
+    assert client_params == [{"snapshot": r} for r in engines["p"].reports]
+    assert len(client_params) == 2
     assert _hints(engines["p"]) == [
         {"position": 0, "epoch": 1},
         {"position": 96, "epoch": 1},
@@ -497,7 +544,10 @@ def test_advisor_binds_localhost_by_default(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_mooncake_matcher_real_master():
-    """Against a running master: `VLLM_TEST_MC_SNAP_MASTER=host:rpc_port`,
+    """Two layouts of one served model share a master; each instance sees its
+    own namespace's snapshot, even when the other layout holds a deeper one.
+
+    Against a running master: `VLLM_TEST_MC_SNAP_MASTER=host:rpc_port`,
     `VLLM_TEST_MC_SNAP_HTTP=http://host:metrics_port`, and Mooncake's Python
     package on `PYTHONPATH`."""
     master = os.environ.get("VLLM_TEST_MC_SNAP_MASTER")
@@ -506,50 +556,61 @@ def test_mooncake_matcher_real_master():
         pytest.skip("VLLM_TEST_MC_SNAP_MASTER / VLLM_TEST_MC_SNAP_HTTP not set")
     from mooncake.store import MooncakeDistributedStore
 
+    other = replace(LAYOUT, namespace="vllm-test-other")
+    hashes = prompt_block_hashes(TURN1, LAYOUT)
     store = MooncakeDistributedStore()
     assert (
         store.setup("127.0.0.1", "P2PHANDSHAKE", 64 << 20, 16 << 20, "tcp", "", master)
         == 0
     )
     try:
-        for namespace in (LAYOUT.namespace, "vllm-test-other"):
-            assert (
-                store.snapshot_register(
-                    model_key="router-test",
-                    namespace=namespace,
-                    granularity=LAYOUT.granularity,
-                    hash_block_size=LAYOUT.hash_block_size,
-                    resume=LAYOUT.resume,
-                    hash_algo=LAYOUT.hash_algo,
-                    none_hash=LAYOUT.none_hash,
-                    key_prefixes=["rt@"],
+        # As the Mooncake store connector registers: under the served model
+        # and under the namespace itself.
+        for layout in (LAYOUT, other):
+            for model_key in ("router-test", layout.namespace):
+                assert (
+                    store.snapshot_register(
+                        model_key=model_key,
+                        namespace=layout.namespace,
+                        granularity=layout.granularity,
+                        hash_block_size=layout.hash_block_size,
+                        resume=layout.resume,
+                        hash_algo=layout.hash_algo,
+                        none_hash=layout.none_hash,
+                        key_prefixes=["rt@"],
+                    )
+                    == 0
                 )
-                == 0
+        commits = []
+        for layout, position in ((LAYOUT, 32), (other, 64)):
+            key = f"rt@{layout.namespace}"
+            assert store.put(key, b"x" * 1024) == 0
+            ids = [
+                snapshot_id(layout.namespace, hashes, m, G)
+                for m in range(G, position + 1, G)
+            ]
+            commits.append(
+                {
+                    "id": ids[-1],
+                    "keys": [key],
+                    "aliases": ids[:-1],
+                    "position": position,
+                }
             )
-        assert store.put("rt@k1", b"x" * 1024) == 0
-        commit = {
-            "id": _id(TURN1, 32),
-            "keys": ["rt@k1"],
-            "aliases": [_id(TURN1, 16)],
-            "position": 32,
-        }
-        assert store.snapshot_commit_batch([commit]) == [0]
+        assert store.snapshot_commit_batch(commits) == [0, 0]
 
         async def run():
-            matcher = MooncakeSnapshotMatcher(http, "router-test", timeout=5)
-            hashes = prompt_block_hashes(TURN1, LAYOUT)
+            matcher = MooncakeSnapshotMatcher(http, timeout=5)
             try:
-                hit = await matcher.match(LAYOUT, hashes, len(TURN1), 0)
-                hinted = await matcher.match(LAYOUT, hashes, len(TURN1), 32)
-                # Instances of another namespace cannot load it.
-                other_layout = replace(LAYOUT, namespace="vllm-test-other")
-                other = await matcher.match(other_layout, hashes, len(TURN1), 0)
+                return [
+                    await matcher.match(layout, hashes, len(TURN1), hint)
+                    for layout, hint in ((LAYOUT, 0), (LAYOUT, 32), (other, 0))
+                ]
             finally:
                 await matcher.close()
-            return hit, hinted, other
 
-        hit, hinted, other = asyncio.run(run())
+        hit, hinted, other_hit = asyncio.run(run())
         assert hit == hinted == (32, _id(TURN1, 32))
-        assert other is None
+        assert other_hit == (64, snapshot_id(other.namespace, hashes, 64, G))
     finally:
         store.close()

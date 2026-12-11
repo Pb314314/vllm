@@ -271,7 +271,8 @@ class InstanceAdvice:
     # instance has no snapshots.
     hint: dict[str, int] | None
     # `(position, snapshot id)` the request is expected to leave behind:
-    # the prompt's last snapshot position, `(0, "")` if none.
+    # the prompt's last snapshot position, `(0, "")` if none or not known
+    # before the request runs.
     dispatch: tuple[int, str]
 
 
@@ -394,6 +395,11 @@ class SnapshotDispatcher:
                 )
                 chain = [*candidates, (position, sid)]
             dispatches[layout.namespace] = chain[-1]
+            if layout.resume == "state" and layout.lookahead == 1 and n % g == 0:
+                # The engine saves the state at n, not a grid step earlier,
+                # and its id needs the first generated token: only the report
+                # can name it.
+                dispatches[layout.namespace] = (0, "")
             # A KV prefix resumes at every grid position up to its end. A
             # state resumes only where the engine saved one, which a router
             # learns only from dispatches and reports.

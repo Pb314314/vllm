@@ -14,9 +14,9 @@ cached and decoded on the least loaded decode instance.
     python snapshot_router_proxy.py --port 8000 \
         --prefill http://localhost:8100 --decode http://localhost:8200
 
-Add `--mooncake-url http://<master>:<http port> --mooncake-model-key <key>` to
-also count what a shared Mooncake store holds. The instances must run with
-prefix caching and a cryptographic `--prefix-caching-hash-algo`. See
+Add `--mooncake-url http://<master>:<http port>` to also count what a shared
+Mooncake store holds. The instances must run with prefix caching and a
+cryptographic `--prefix-caching-hash-algo`. See
 `docs/features/prefix_snapshot_router.md`.
 """
 
@@ -91,6 +91,22 @@ def snapshot_report(payload: bytes) -> dict[str, Any] | None:
     return kv_transfer_params.get("snapshot")
 
 
+def with_report(payload: bytes, report: dict[str, Any]) -> bytes | None:
+    """A response body or SSE event with `report` added as
+    `kv_transfer_params["snapshot"]`, None if it is not a final output (the
+    one an engine puts its report on)."""
+    prefix = b"data: " if payload.startswith(b"data:") else b""
+    data = payload.removeprefix(b"data:").strip()
+    if not data.startswith(b"{"):
+        return None
+    output = json.loads(data)
+    if not any(c.get("finish_reason") for c in output.get("choices") or ()):
+        return None
+    params = output.get("kv_transfer_params") or {}
+    output["kv_transfer_params"] = {**params, "snapshot": report}
+    return prefix + json.dumps(output).encode()
+
+
 async def prefill(
     session: aiohttp.ClientSession,
     url: str,
@@ -143,6 +159,7 @@ async def handle(request: web.Request) -> web.StreamResponse:
         body = {**body, "kv_transfer_params": kv_transfer_params}
 
     reports: list[dict[str, Any]] = []
+    unsent: dict[str, Any] | None = None
     prefill_url = target.url
     decode = dispatcher.least_loaded("decode")
     if decode is not None:
@@ -151,8 +168,9 @@ async def handle(request: web.Request) -> web.StreamResponse:
             prefill_params = await prefill(session, target.url + api, body, headers)
         finally:
             target.load -= booked
-        if report := prefill_params.pop("snapshot", None):
-            reports.append(report)
+        # Decode gets no snapshot keys; the report goes back with its output.
+        if unsent := prefill_params.pop("snapshot", None):
+            reports.append(unsent)
         body = {**body, "kv_transfer_params": prefill_params}
         # Decode instances are booked by requests in flight.
         target, booked = decode, 1
@@ -171,12 +189,27 @@ async def handle(request: web.Request) -> web.StreamResponse:
                 },
             )
             await response.prepare(request)
+
+            def add_report(line: bytes) -> bytes:
+                # On the first final output, where a colocated instance puts it.
+                nonlocal unsent
+                if unsent and (added := with_report(line, unsent)) is not None:
+                    unsent = None
+                    return added
+                return line
+
+            rewrite = unsent is not None and upstream.status == 200
             pending = b""
             async for chunk in upstream.content.iter_any():
-                await response.write(chunk)
                 *lines, pending = (pending + chunk).split(b"\n")
+                if rewrite:
+                    await response.write(b"".join(add_report(x) + b"\n" for x in lines))
+                else:
+                    await response.write(chunk)
                 if decode is None and upstream.status == 200:
                     reports += filter(None, map(snapshot_report, lines))
+            if rewrite:
+                await response.write(add_report(pending))
             if decode is None and upstream.status == 200:
                 reports += filter(None, [snapshot_report(pending)])
     finally:
@@ -226,7 +259,6 @@ def main() -> None:
     parser.add_argument("--prefill", action="append", default=[])
     parser.add_argument("--decode", action="append", default=[])
     parser.add_argument("--mooncake-url")
-    parser.add_argument("--mooncake-model-key")
     args = parser.parse_args()
     if args.instance and (args.prefill or args.decode):
         parser.error("use --instance, or --prefill with --decode")
@@ -237,11 +269,7 @@ def main() -> None:
         + [(url, "prefill") for url in args.prefill]
         + [(url, "decode") for url in args.decode]
     )
-    remote = (
-        MooncakeSnapshotMatcher(args.mooncake_url, args.mooncake_model_key)
-        if args.mooncake_url
-        else None
-    )
+    remote = MooncakeSnapshotMatcher(args.mooncake_url) if args.mooncake_url else None
     web.run_app(build_app(instances, remote), host=args.host, port=args.port)
 
 

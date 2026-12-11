@@ -13,10 +13,10 @@ Routing only changes where a request runs and which hint it carries. Each engine
 
 `DispatchTable` maps a snapshot id to the instances believed to hold it. One table serves every session and every instance: ids are content addresses, so nothing is keyed by session.
 
-- **Writes.** When a request is sent, the router records the snapshot it expects the request to leave behind: position `floor_g(n - lookahead)` of its `n` prompt tokens (0 if `n < lookahead`). When the response arrives, it records the reported `deepest` snapshot, and if the report is shallower drops the estimate and the ids between the two. Recording an id that exists only adds the instance and refreshes it. Other ids are never replaced, so a request that forks off an earlier turn still finds the snapshots both branches share.
+- **Writes.** When a request is sent, the router records the snapshot it expects the request to leave behind: position `floor_g(n - lookahead)` of its `n` prompt tokens (0 if `n < lookahead`). One exception: a `state` layout with `lookahead` 1 saves the state at `n` when `n` is on the grid, and its id needs the first generated token, so the router records nothing and waits for the report. When the response arrives, it records the reported `deepest` snapshot, and if the report is shallower drops the estimate and the ids between the two. Recording an id that exists only adds the instance and refreshes it. Other ids are never replaced, so a request that forks off an earlier turn still finds the snapshots both branches share.
 - **Every grid position (`kv_prefix` layouts).** A full-attention engine can resume at any grid position below a prefix it holds, so `advise` adds the prompt's ids at `g, 2g, ...` to the table, and recording a snapshot also marks the shallower ids of its prompt as held. Two sessions that share a system prompt of `S` tokens and ran on two instances therefore give a third session `m_hbm = floor_g(S)` on both. This costs `O(n/g)` per request, and the table holds about one id per grid position of each distinct prefix.
 - **Reported positions only (`state` layouts).** A hybrid engine resumes only where it saved a state (e.g. at the end of a prompt), not at every grid position. The table records only the dispatch estimate and the reported `deepest`, so a prefix shared across sessions is found once some request was recorded at its end.
-- **Reads.** `match(candidates)` returns, per instance, the deepest of the request's candidate ids it holds: `m_hbm(i)`.
+- **Reads.** `match(candidates)` returns, per instance, the deepest of the request's candidate ids it holds: `m_hbm(i)`. This is where the router expects the instance to resume, not an exact view of its HBM: a report's `deepest` can also count what the request commits to a KV connector's store.
 - **Bounds.** Ids are evicted least recently used first beyond `max_snapshots` (default 100,000), and after `ttl` seconds (default 600) without use. Recording a snapshot also refreshes its ancestors, so a prefix is evicted from its end. An instance stops counting as a holder `ttl` seconds after it was last recorded. Size `max_snapshots` to about the HBM token capacity of all instances divided by `g`.
 - **Epochs.** A report (or a layout) with a new epoch drops everything the table holds for that instance; the router then fetches the instance's layout again. With data parallelism behind one API server, the engines' epochs differ and alternate in responses, which drops the instance's entries over and over: give each data parallel rank its own API server (external load balancing) and register each as an instance.
 - **Parents.** In a `kv_prefix` layout each id links to the id one grid step shallower of the same prompt; recording and dropping estimates follow these links. `get(snapshot_id)` returns `(position, parent id)`.
@@ -35,11 +35,11 @@ where `m_remote` is the remote store's hit for the instance's namespace and `loa
 
 The hint sent to the chosen instance is `{"position": max(m_hbm(i), m_remote), "epoch": <the instance's epoch>}`: the engine probes it in its HBM and passes it on to its KV connector. A request without a known snapshot still sends `{"position": 0}`, which asks for the report.
 
-With a [Mooncake store](mooncake_store_connector_usage.md) shared by the instances, `MooncakeSnapshotMatcher` asks the master's read-only `POST /snapshot/match` for `m_remote`, hinted at the deepest HBM hit. The master searches every namespace registered under the model key, so a hit in another namespace, which these instances cannot load, counts as a miss.
+With a [Mooncake store](mooncake_store_connector_usage.md) shared by the instances, `MooncakeSnapshotMatcher` asks the master's read-only `POST /snapshot/match` for `m_remote`, hinted at the deepest HBM hit. It passes the instance's `namespace` as the `model_key`, which the connector registers, so the master answers with the deepest snapshot of that layout only, even when instances of another layout (e.g. another tensor parallel size) of the same model hold deeper ones.
 
 ## Disaggregated prefill
 
-Instances have a role: `both` (colocated), `prefill` or `decode`. Only `both` and `prefill` instances are scored; decode instances are picked by load (`least_loaded("decode")`). The hint goes to the prefill instance, whose response carries the report next to its transfer parameters; the router records it and forwards the remaining parameters to the decode instance.
+Instances have a role: `both` (colocated), `prefill` or `decode`. Only `both` and `prefill` instances are scored; decode instances are picked by load (`least_loaded("decode")`). The hint goes to the prefill instance, whose response carries the report next to its transfer parameters; the router records it and forwards the remaining parameters to the decode instance. The client gets the report unchanged on the decode instance's final output, where a colocated instance puts it.
 
 ## Python API
 
@@ -68,7 +68,7 @@ if dispatcher.record_response(
 ```console
 python -m vllm.distributed.prefix_snapshot_router.advisor --host 127.0.0.1 --port 8300 \
     --instance http://10.0.0.1:8000 --instance http://10.0.0.2:8000,prefill \
-    [--mooncake-url http://10.0.0.9:9003 --mooncake-model-key <key>]
+    [--mooncake-url http://10.0.0.9:9003]
 ```
 
 | Endpoint | Body | Returns |
@@ -85,4 +85,4 @@ The service has no authentication, and `PUT /instances` makes it fetch `GET /sna
 
 ## Reference proxy
 
-`snapshot_router_proxy.py` forwards `/v1/completions` and `/v1/chat/completions` to the instances. It gets the prompt's token ids from the request (token prompts) or from an instance's `/tokenize` (text and text-only chat prompts), routes with the dispatcher, adds the hint to `kv_transfer_params`, and records the report from the response (the last event when streaming). With `--prefill` and `--decode` instances it prefills with `max_tokens=1` on the chosen prefill instance and streams the answer from the least loaded decode instance, like the [disaggregated serving](disagg_prefill.md) proxies. It does not pass LoRA adapters to the dispatcher, so the dispatch estimate of a LoRA request uses the base model's ids, and the estimate of a request that fails or is aborted stays until `ttl` expires: both only cost cache hits.
+`snapshot_router_proxy.py` forwards `/v1/completions` and `/v1/chat/completions` to the instances. It gets the prompt's token ids from the request (token prompts) or from an instance's `/tokenize` (text and text-only chat prompts), routes with the dispatcher, adds the hint to `kv_transfer_params`, and records the report from the response (the last event when streaming). With `--prefill` and `--decode` instances it prefills with `max_tokens=1` on the chosen prefill instance and streams the answer from the least loaded decode instance, like the [disaggregated serving](disagg_prefill.md) proxies, adding the prefill's report to the answer's final output. It does not pass LoRA adapters to the dispatcher, so the dispatch estimate of a LoRA request uses the base model's ids, and the estimate of a request that fails or is aborted stays until `ttl` expires: both only cost cache hits.

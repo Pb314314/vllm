@@ -17,19 +17,19 @@ logger = init_logger(__name__)
 class MooncakeSnapshotMatcher:
     """A `RemoteMatcher` over a Mooncake master's HTTP match endpoint.
 
-    The endpoint never leases, so lookups do not keep snapshots alive. Any
-    error or timeout is a miss.
+    Matches under the layout's namespace, which the engines register as a
+    model key of its own, so the master answers only with snapshots instances
+    of that layout can load. The endpoint never leases, so lookups do not keep
+    snapshots alive. Any error or timeout is a miss.
 
     Args:
         url: The master's HTTP address, e.g. "http://10.0.0.1:9003".
-        model_key: The model key the engines register their snapshots under.
         timeout: Seconds to wait for an answer.
 
     """
 
-    def __init__(self, url: str, model_key: str, timeout: float = 0.05) -> None:
+    def __init__(self, url: str, timeout: float = 0.05) -> None:
         self.url = url.rstrip("/") + "/snapshot/match"
-        self.model_key = model_key
         self.timeout = aiohttp.ClientTimeout(total=timeout)
         self._session: aiohttp.ClientSession | None = None
 
@@ -41,16 +41,11 @@ class MooncakeSnapshotMatcher:
         hint_position: int,
     ) -> tuple[int, str] | None:
         """The deepest `(position, snapshot id)` the master holds for the
-        prompt in `layout.namespace`, or None.
-
-        The master answers with the deepest match over every namespace
-        registered under the model key, so a match in another namespace,
-        which instances of this layout cannot load, is a miss.
-        """
+        prompt in `layout.namespace`, or None."""
         if self._session is None:
             self._session = aiohttp.ClientSession(timeout=self.timeout)
         meta = {
-            "model_key": self.model_key,
+            "model_key": layout.namespace,
             "hash_algo": layout.hash_algo,
             "hash_block_size": layout.hash_block_size,
             "none_hash": layout.none_hash.hex(),

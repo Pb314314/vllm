@@ -152,15 +152,12 @@ def main() -> None:
     parser.add_argument("--max-snapshots", type=int, default=100_000)
     parser.add_argument("--ttl", type=float, default=600.0)
     parser.add_argument("--mooncake-url", help="Mooncake master HTTP address.")
-    parser.add_argument("--mooncake-model-key")
     args = parser.parse_args()
 
     dispatcher = SnapshotDispatcher(
         table=DispatchTable(max_snapshots=args.max_snapshots, ttl=args.ttl),
         remote=(
-            MooncakeSnapshotMatcher(args.mooncake_url, args.mooncake_model_key)
-            if args.mooncake_url
-            else None
+            MooncakeSnapshotMatcher(args.mooncake_url) if args.mooncake_url else None
         ),
     )
     app = build_app(dispatcher)
