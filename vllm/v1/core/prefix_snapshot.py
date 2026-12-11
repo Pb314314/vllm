@@ -28,7 +28,11 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_none_hash_seed,
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroup,
+    get_reusable_prefix_length,
+)
 
 SnapshotResume = Literal["state", "kv_prefix"]
 
@@ -102,11 +106,7 @@ def get_snapshot_layout(
     if hash_fn in _NON_CRYPTO_HASH_FUNCTIONS:
         return None
     none_hash = BlockHash(hash_fn(resolve_none_hash_seed(hash_fn)))
-    resume: SnapshotResume = (
-        "kv_prefix"
-        if all(issubclass(g.manager_cls, FullAttentionManager) for g in groups)
-        else "state"
-    )
+    resume = snapshot_resume(groups)
     model_config = vllm_config.model_config
     parallel_config = vllm_config.parallel_config
     identity = {
@@ -147,6 +147,14 @@ def get_snapshot_layout(
         lookahead=vllm_config.num_hash_lookahead_tokens,
         resume=resume,
     )
+
+
+def snapshot_resume(groups: Sequence[KVCacheGroup]) -> SnapshotResume:
+    """`kv_prefix` if every prefix-cacheable group is full attention, else
+    `state`."""
+    if all(issubclass(g.manager_cls, FullAttentionManager) for g in groups):
+        return "kv_prefix"
+    return "state"
 
 
 def snapshot_id(
@@ -210,6 +218,10 @@ class SnapshotRequest:
     # connector when the request was first scheduled.
     num_hbm_tokens: int = 0
     num_remote_tokens: int = 0
+    # How the local prefix-cache lookup used the hint, if it probed it
+    # (`--prefix-caching-mode snapshot`). Reported only when the request
+    # resumed from the local hit, i.e. no connector loaded tokens.
+    hint_used: str | None = None
 
 
 def parse_snapshot_hint(
@@ -277,6 +289,8 @@ def snapshot_report(
         hint_used = "ignored"
     elif request.hint == 0:
         hint_used = ""
+    elif request.hint_used is not None and not request.num_remote_tokens:
+        hint_used = request.hint_used
     elif hit == request.hint:
         hint_used = "resolved"
     elif hit > request.hint:

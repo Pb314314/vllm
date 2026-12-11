@@ -178,6 +178,7 @@ MambaSSMDType = Literal["auto", "float32", "float16", "bfloat16", "int8", "fp8"]
 QUANTIZED_MAMBA_SSM_DTYPES: tuple[str, ...] = ("int8", "fp8")
 """SSM state dtypes stored with an FP32 scale per state row."""
 PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"]
+PrefixCachingMode = Literal["block", "snapshot"]
 KVOffloadingBackend = Literal["native", "lmcache"]
 
 
@@ -289,6 +290,17 @@ class CacheConfig:
       security risk tolerance against the performance benefits before turning this on.
     - "xxhash_cbor" combines canonical CBOR serialization with xxHash for
       reproducible hashing. Requires the optional `xxhash` package."""
+    prefix_caching_mode: PrefixCachingMode = "block"
+    """How the prefix cache is indexed and evicted:
+
+    - "block": every cached block is an entry; blocks are evicted in LRU order.
+    - "snapshot": the cache is indexed by snapshot, a prefix the engine can
+      resume from (for hybrid models, a prefix with a saved recurrent state).
+      Hits are the deepest snapshot on the request's path (a
+      `kv_transfer_params.snapshot_hint` position is probed first), and
+      eviction frees whole snapshots, leaves first, so no cached block is left
+      that no request can resume from. See the "Snapshot mode" section of
+      `docs/features/automatic_prefix_caching.md` for the supported setups."""
     prefix_cache_retention_interval: int | None = Field(default=0, ge=0)
     """Token interval between retained sliding-window and Mamba prefix-cache
     checkpoints. `0` retains only semantic checkpoints, including the latest
@@ -440,6 +452,7 @@ class CacheConfig:
             "num_gpu_blocks_override",
             "enable_prefix_caching",
             "prefix_caching_hash_algo",
+            "prefix_caching_mode",
             "prefix_cache_retention_interval",
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",

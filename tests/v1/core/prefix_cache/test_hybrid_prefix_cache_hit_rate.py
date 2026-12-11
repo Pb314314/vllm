@@ -13,7 +13,11 @@ from openai.types.chat import ChatCompletionMessageParam
 from prometheus_client.parser import text_string_to_metric_families
 
 from tests.utils import RemoteOpenAIServer
+from vllm import envs
+from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.utils.math_utils import round_down
+from vllm.v1.core.kv_cache_utils import BlockHash, hash_block_tokens
+from vllm.v1.core.prefix_snapshot import snapshot_id
 
 MODEL = "Qwen/Qwen3.5-0.8B"
 NUM_CONVERSATIONS = 8
@@ -96,8 +100,11 @@ async def _wait_for_counters(
 
 @pytest.fixture(scope="module")
 def server(request):
+    mtp, prefix_caching_mode = request.param
     args = ["--enable-prompt-tokens-details"]
-    if request.param:
+    if prefix_caching_mode != "block":
+        args += ["--prefix-caching-mode", prefix_caching_mode]
+    if mtp:
         args += [
             "--speculative-config",
             json.dumps({"method": "mtp", "num_speculative_tokens": 1}),
@@ -109,7 +116,12 @@ def server(request):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "server",
-    [pytest.param(False, id="base"), pytest.param(True, id="mtp")],
+    [
+        pytest.param((False, "block"), id="base"),
+        pytest.param((True, "block"), id="mtp"),
+        pytest.param((False, "snapshot"), id="snapshot"),
+        pytest.param((True, "snapshot"), id="snapshot-mtp"),
+    ],
     indirect=["server"],
 )
 async def test_prefix_cache_hit_rate(server: RemoteOpenAIServer) -> None:
@@ -191,3 +203,91 @@ async def test_prefix_cache_hit_rate(server: RemoteOpenAIServer) -> None:
             queries += sum(prompt for prompt, _ in counts)
             hits += sum(cached for _, cached in counts)
             await _wait_for_counters(metrics, (queries, hits))
+
+
+async def _complete_with_hint(
+    client: httpx.AsyncClient, prompt: list[int], hint: dict
+) -> tuple[dict, int]:
+    """The response's snapshot report and cached prompt tokens."""
+    response = await client.post(
+        "/v1/completions",
+        json={
+            "model": MODEL,
+            "prompt": prompt,
+            "max_tokens": 1,
+            "kv_transfer_params": {"snapshot_hint": hint},
+        },
+    )
+    response.raise_for_status()
+    body = response.json()
+    cached = body["usage"]["prompt_tokens_details"]["cached_tokens"]
+    return body["kv_transfer_params"]["snapshot"], cached
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    envs.VLLM_USE_RUST_FRONTEND,
+    reason="The Rust frontend does not serve /snapshot/layout yet.",
+)
+@pytest.mark.parametrize(
+    "server", [pytest.param((False, "snapshot"), id="snapshot")], indirect=True
+)
+async def test_snapshot_report_follows_the_index(server: RemoteOpenAIServer) -> None:
+    """With `--prefix-caching-mode snapshot`, a hint at the previous turn's
+    deepest snapshot resolves there, and a hint past every cached snapshot or
+    at a position without one falls back to the deepest one on the prompt's
+    path, even when that lies past the hint."""
+    async with httpx.AsyncClient(
+        base_url=server.url_root, timeout=METRICS_TIMEOUT
+    ) as client:
+        response = await client.get("/snapshot/layout")
+        response.raise_for_status()
+        layout = response.json()
+        assert layout["resume"] == "state"
+        g, hash_block_size = layout["granularity"], layout["hash_block_size"]
+        epoch = layout["epoch"]
+        base = uuid4().int % 10000
+        prompt = [base + 1000 + i % 5000 for i in range(3 * g + g // 2)]
+
+        report, cached = await _complete_with_hint(client, prompt, {"position": 0})
+        assert report["hit"] == {"hbm": 0, "remote": 0, "hint_used": ""}
+        assert cached == 0
+        deepest = report["deepest"]["position"]
+        assert deepest == 3 * g, report
+        hash_fn = get_hash_fn_by_name(layout["hash_algo"])
+        block_hashes = [BlockHash(bytes.fromhex(layout["none_hash"]))]
+        for start in range(0, deepest, hash_block_size):
+            block_hashes.append(
+                hash_block_tokens(
+                    hash_fn,
+                    block_hashes[-1],
+                    prompt[start : start + hash_block_size],
+                )
+            )
+        assert report["deepest"]["snapshot_id"] == snapshot_id(
+            layout["namespace"], block_hashes[1:], deepest, hash_block_size
+        )
+        assert report["epoch"] == epoch
+
+        next_turn = prompt + [base + 7000 + i for i in range(2 * g)]
+        report, cached = await _complete_with_hint(
+            client, next_turn, {"position": deepest, "epoch": epoch}
+        )
+        assert report["hit"] == {"hbm": deepest, "remote": 0, "hint_used": "resolved"}
+        assert cached == deepest
+        assert report["deepest"]["position"] > deepest
+
+        fork = prompt + [base + 9000 + i for i in range(2 * g)]
+        top = (len(fork) - 1) // g * g
+        report, cached = await _complete_with_hint(client, fork, {"position": top})
+        assert report["hit"] == {"hbm": deepest, "remote": 0, "hint_used": "fallback"}
+        assert cached == deepest
+
+        # No state was saved at g: the lookup misses the hint, and its full
+        # search finds the state at `deepest`.
+        other = prompt + [base + 8000 + i for i in range(2 * g)]
+        report, cached = await _complete_with_hint(
+            client, other, {"position": g, "epoch": epoch}
+        )
+        assert report["hit"] == {"hbm": deepest, "remote": 0, "hint_used": "fallback"}
+        assert cached == deepest > g

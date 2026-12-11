@@ -67,4 +67,14 @@ The final response (the last chunk when streaming) then carries `kv_transfer_par
 | `hit.hint_used` | `resolved`: the request resumed exactly at the hint. `deeper`: past it. `fallback`: before it, because the hinted snapshot is gone, the request may not read that far into the prefix cache (prompt logprobs, `skip_reading_prefix_cache`), or it finished before it was scheduled. `ignored`: the hint was invalid. Empty when the request sent position 0. A KV connector may also report `walked`. |
 | `epoch` | The engine's epoch when the request finished. |
 
+`hint_used` is the verdict of the layer the request resumed from:
+
+| Request | `hint_used` |
+| --- | --- |
+| No KV connector loaded tokens (`hit.remote` is 0, always the case without a connector), default `--prefix-caching-mode block` | The comparison of `hbm + remote` with the hint in the table above. |
+| No KV connector loaded tokens, [`--prefix-caching-mode snapshot`](automatic_prefix_caching.md#snapshot-mode) | The outcome of the prefix-cache lookup, which probes the hint first, in the Mooncake master's vocabulary: `resolved`: the hinted snapshot is cached. `walked`: it lost its state (hybrid models) and the lookup went back to its nearest ancestor with a state. `deeper`: a deeper snapshot than the resolved or walked one was found, which after a walk can still be short of the hint. `fallback`: neither, so the whole prompt was searched; for hybrid models the hit can then lie past the hint. |
+| A KV connector loaded tokens (`hit.remote` > 0) | The connector's verdict if it returns its own report (`MooncakeStoreConnector` with snapshots: the Mooncake master's, same vocabulary); otherwise the comparison above. |
+
+The prefix cache keeps no record of evicted snapshots, so a hinted snapshot that was evicted whole is `fallback` in snapshot mode, where the Mooncake master, which keeps tombstones, reports `walked` or `deeper`. Both resume at the same position.
+
 Without a KV connector, this is the only key in the response's `kv_transfer_params`. With one, the report sits next to the connector's own keys. In disaggregated prefill, send the hint to the prefill instance: its response carries the report, which the proxy must pass back to the router, since the decode instance gets no hint and returns none. A KV connector can return its own `snapshot` report, which replaces this one. For a streaming-input session, the hint and the hits are those of the first chunk.
