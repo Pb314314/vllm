@@ -11,15 +11,14 @@ from collections import Counter
 from math import lcm
 
 import pytest
-import torch
 
 from tests.v1.core.utils import (
     create_scheduler,
-    full_layer,
     new_kv_cache_group,
-    new_mamba_spec,
+    new_kv_cache_layer,
+    new_mamba_layer,
+    new_sliding_window_layer,
 )
-from tests.v1.core.utils import mamba_layer as _mamba_layer
 from tests.v1.kv_connector.unit import utils as pd_utils
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_events import BlockRemoved, BlockStored
@@ -37,12 +36,11 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.prefix_snapshot import SnapshotRequest, get_snapshot_layout
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.core.snapshot_prefix_cache import (
     SnapshotIndex,
     SnapshotKVCacheCoordinator,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
@@ -58,22 +56,17 @@ def _none_hash():
 
 def _fa_group(block_size: int = BS, name: str = "attn") -> KVCacheGroup:
     return new_kv_cache_group(
-        [name],
-        full_layer(
-            AttentionSpec(
-                block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
-            )
-        ),
+        [name], new_kv_cache_layer(block_size=block_size, num_kv_heads=1, head_size=1)
     )
 
 
 def _mamba_group(name: str = "mamba", block_size: int = BS) -> KVCacheGroup:
     return new_kv_cache_group(
         [name],
-        _mamba_layer(
-            new_mamba_spec(block_size=block_size),
+        new_mamba_layer(
             enable_prefix_caching=True,
             num_speculative_blocks=0,
+            block_size=block_size,
         ),
     )
 
@@ -549,23 +542,14 @@ def _hinted_request(tokens: list[int], position: int, **kwargs) -> Request:
 
 def _report(scheduler: Scheduler, tokens: list[int], position: int, **kwargs) -> dict:
     """Run a request with a snapshot hint; return its snapshot report."""
-    scheduler.add_request(_hinted_request(tokens, position, **kwargs))
+    request = _hinted_request(tokens, position, **kwargs)
+    scheduler.add_request(request)
     for _ in range(100):
-        output = scheduler.schedule()
-        req_ids = list(output.num_scheduled_tokens)
-        outputs = scheduler.update_from_output(
-            output,
-            ModelRunnerOutput(req_ids=req_ids, sampled_token_ids=[[7]] * len(req_ids)),
-        )
-        if isinstance(
-            scheduler.kv_cache_manager.coordinator, SnapshotKVCacheCoordinator
-        ):
-            _index(scheduler).check()
-        for eco in outputs.values():
-            for out in eco.outputs:
-                if out.finish_reason is not None:
-                    assert out.kv_transfer_params is not None
-                    return out.kv_transfer_params["snapshot"]
+        finished = _step(scheduler)[1]
+        if request.request_id in finished:
+            params = finished[request.request_id]
+            assert params is not None
+            return params["snapshot"]
     raise AssertionError("request did not finish")
 
 
@@ -935,12 +919,7 @@ def test_reset_clears_the_index_only_when_the_pool_resets():
 def _swa_group() -> KVCacheGroup:
     return new_kv_cache_group(
         ["swa"],
-        SlidingWindowManager.layer_config(
-            AttentionSpec(
-                block_size=BS, num_kv_heads=1, head_size=1, dtype=torch.float32
-            ),
-            sliding_window=32,
-        ),
+        new_sliding_window_layer(32, block_size=BS, num_kv_heads=1, head_size=1),
     )
 
 

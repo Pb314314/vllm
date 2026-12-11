@@ -357,22 +357,17 @@ class KVCacheManager:
         # num_computed_tokens to be block-size aligned. Removing this limitation
         # could slightly improve performance in the future.
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
-        if isinstance(self.coordinator, SnapshotKVCacheCoordinator):
-            # The snapshot index probes the request's hint first.
-            computed_blocks, num_new_computed_tokens, num_uncached = (
-                self.coordinator.find_longest_cache_hit(
-                    request.block_hashes,
-                    max_cache_hit_length,
-                    request.num_tokens,
-                    request=request,
-                )
+        # The snapshot index probes the request's hint first.
+        extra = (
+            {"request": request}
+            if isinstance(self.coordinator, SnapshotKVCacheCoordinator)
+            else {}
+        )
+        computed_blocks, num_new_computed_tokens, num_uncached = (
+            self.coordinator.find_longest_cache_hit(
+                request.block_hashes, max_cache_hit_length, request.num_tokens, **extra
             )
-        else:
-            computed_blocks, num_new_computed_tokens, num_uncached = (
-                self.coordinator.find_longest_cache_hit(
-                    request.block_hashes, max_cache_hit_length, request.num_tokens
-                )
-            )
+        )
 
         # When kv_cache_report_mode is "full", emit BlockStored events
         # for the reused prefix cache blocks so that external consumers
