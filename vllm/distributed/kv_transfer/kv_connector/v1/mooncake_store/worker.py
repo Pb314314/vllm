@@ -10,6 +10,8 @@ Includes the store worker, transfer threads, lookup server,
 and MooncakeDistributedStore integration.
 """
 
+import bisect
+import collections
 import dataclasses
 import functools
 import itertools
@@ -62,7 +64,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
     ReqMeta,
+    SnapshotCommit,
     TailKeyBoundary,
+    get_store_snapshot_layout,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (  # noqa: E501
     ATTENTION_STORE_LAYOUTS,
@@ -105,6 +109,7 @@ from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
     resolve_kv_cache_block_sizes,
 )
+from vllm.v1.core.prefix_snapshot import snapshot_id
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -120,6 +125,12 @@ from .metrics import MooncakeStoreConnectorStats
 logger = init_logger(__name__)
 
 MOONCAKE_NO_AVAILABLE_HANDLE = -200
+SNAPSHOT_MODEL_NOT_REGISTERED = -1801
+SNAPSHOT_REGISTRY_CONFLICT = -1802
+# Snapshot chains waiting on worker rank 0 for the master; past it the oldest
+# are dropped (a later chain of the request is retried from the master's parent).
+SNAPSHOT_COMMIT_QUEUE_LIMIT = 1024
+SNAPSHOT_WARNING_INTERVAL_S = 60.0
 _T = TypeVar("_T")
 
 
@@ -1628,8 +1639,16 @@ def _reused_transfer_engine() -> SharedMooncakeTransferEngine:
 class MooncakeStoreWorker:
     """Worker-side component for MooncakeStoreConnector."""
 
-    # Bare workers built with __new__ in tests read this default.
+    # Bare workers built with __new__ in tests read these defaults.
     _reuse_pd_transfer_engine: bool = False
+    snapshot_mode = False
+    # Worker rank 0 in snapshot mode: serves snapshot lookups and commits.
+    _snapshot_committer: ThreadPoolExecutor | None = None
+    _snapshot_match_warned_at = -math.inf
+    # The master gave this engine's namespace to an engine with other store
+    # keys (after a master restart): its snapshots cannot be loaded here.
+    _snapshot_rejected = False
+    _snapshot_drop_warned_at = -math.inf
 
     @staticmethod
     def _create_mem_pool(
@@ -1901,6 +1920,8 @@ class MooncakeStoreWorker:
                 extra_config.get("store_pp_size"),
             )
         self._init_lookup_key_prefixes()
+        if extra_config.get("enable_snapshot", False) and parallel_config.rank == 0:
+            self._init_snapshot_mode(vllm_config, extra_config)
         if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE:
             self._selective_lease = SelectiveLookupLease(
                 self.store,
@@ -2618,6 +2639,8 @@ class MooncakeStoreWorker:
         """
         if self._capacity_only or not self.can_put:
             return
+        if self._snapshot_committer is not None and metadata.snapshot_commits:
+            self._queue_snapshot_commits(metadata.snapshot_commits)
 
         # A request may be re-admitted in the step reporting its preemption.
         assert self.kv_send_thread is not None
@@ -2756,8 +2779,321 @@ class MooncakeStoreWorker:
             return None
         return MooncakeStoreWorkerMetadata(completed_saves=completed_saves)
 
+    def _init_snapshot_mode(
+        self, vllm_config: VllmConfig, extra_config: dict[str, Any]
+    ) -> None:
+        missing = [
+            name
+            for name in (
+                "snapshot_register",
+                "snapshot_commit_batch",
+                "snapshot_match",
+                "snapshot_clear",
+            )
+            if not hasattr(self.store, name)
+        ]
+        if missing:
+            raise RuntimeError(
+                "enable_snapshot needs a Mooncake build with the snapshot API; "
+                f"this one lacks {missing}"
+            )
+        self.snapshot_mode = True
+        self._snapshot_layout = layout = get_store_snapshot_layout(
+            vllm_config, self._kv_cache_config
+        )
+        self._snapshot_hash_identity = {
+            "hash_algo": layout.hash_algo,
+            "none_hash": layout.none_hash,
+        }
+        served = vllm_config.model_config.served_model_name
+        self._snapshot_model_key = str(extra_config.get("snapshot_model_key") or served)
+        if self._register_snapshot_namespace():
+            raise RuntimeError(
+                "enable_snapshot: the Mooncake master rejected snapshot_register "
+                "for this engine's snapshot namespace (-1802 "
+                "SNAPSHOT_REGISTRY_CONFLICT: an engine with other store key "
+                "prefixes, e.g. other Store layout settings, registered it; "
+                "other codes: a master without the snapshot API?)"
+            )
+        self._start_snapshot_committer()
+
+    def _start_snapshot_committer(self) -> None:
+        self._snapshot_commit_queue: collections.deque[SnapshotCommit] = (
+            collections.deque(maxlen=SNAPSHOT_COMMIT_QUEUE_LIMIT)
+        )
+        self._snapshot_commit_lock = threading.Lock()
+        self._snapshot_committing = False
+        self._snapshot_committer = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="MooncakeSnapshotCommit"
+        )
+
+    def _queue_snapshot_commits(self, commits: list[SnapshotCommit]) -> None:
+        """Hand `commits` to the committer without blocking the step."""
+        assert self._snapshot_committer is not None
+        with self._snapshot_commit_lock:
+            queue = self._snapshot_commit_queue
+            assert queue.maxlen is not None
+            dropped = max(0, len(queue) + len(commits) - queue.maxlen)
+            queue.extend(commits)
+            start = not self._snapshot_committing
+            self._snapshot_committing = True
+        if start:
+            self._snapshot_committer.submit(self._drain_snapshot_commits)
+        if not dropped:
+            return
+        for _ in range(dropped):
+            self._record_kv_connector_operation(
+                "snapshot_commit", 0.0, 0, status="dropped"
+            )
+        now = time.monotonic()
+        if now - self._snapshot_drop_warned_at >= SNAPSHOT_WARNING_INTERVAL_S:
+            self._snapshot_drop_warned_at = now
+            logger.warning(
+                "Mooncake snapshot commits are %d behind; dropped the oldest %d "
+                "(logged at most once a minute)",
+                len(queue),
+                dropped,
+            )
+
+    def clear_snapshots(self) -> None:
+        """Drop this engine's snapshot namespace from the master, queued
+        commits included, so `remove_all` can remove the objects its
+        snapshots referenced and later lookups do not match them."""
+        if self._snapshot_committer is None:
+            return
+        with self._snapshot_commit_lock:
+            self._snapshot_commit_queue.clear()
+        assert self.store is not None
+        namespace = self._snapshot_layout.namespace
+        # On the committer thread, so a commit in flight lands first.
+        rc = self._snapshot_committer.submit(
+            self.store.snapshot_clear, namespace
+        ).result()
+        if rc != 0:
+            raise RuntimeError(f"Mooncake snapshot_clear({namespace}) failed: {rc}")
+
+    def _drain_snapshot_commits(self) -> None:
+        while True:
+            with self._snapshot_commit_lock:
+                if not self._snapshot_commit_queue:
+                    self._snapshot_committing = False
+                    return
+                job = self._snapshot_commit_queue.popleft()
+            self._commit_snapshots(job)
+
+    def _register_snapshot_namespace(self) -> int:
+        """Register (again, after a master restart) the snapshot namespace.
+        Returns the master's code for the registration under the namespace
+        itself, which the engine's lookups use. The model key registration is only
+        for routers: the master allows one hash identity per model key, so
+        engines that share a served model name but differ in it (e.g.
+        `--block-size`) each still start."""
+        key_prefixes = [
+            PoolKey.build_key_string(prefix, "")
+            for prefixes in self._lookup_key_prefixes
+            for prefix in prefixes
+        ]
+        store = self.store
+        assert store is not None
+        layout = self._snapshot_layout
+
+        def register(model_key: str) -> int:
+            return store.snapshot_register(
+                model_key,
+                layout.namespace,
+                layout.granularity,
+                layout.hash_block_size,
+                layout.lookahead,
+                layout.resume,
+                key_prefixes=key_prefixes,
+                **self._snapshot_hash_identity,
+            )
+
+        if rc := register(layout.namespace):
+            logger.error(
+                "Mooncake snapshot_register(%s) failed: %d", layout.namespace, rc
+            )
+            return rc
+        model_key = self._snapshot_model_key
+        if model_key != layout.namespace and (rc := register(model_key)):
+            logger.warning(
+                "Mooncake snapshot_register(%s, %s) failed: %d; routers that "
+                "match under this model key will not see this engine's "
+                "snapshots (they can match under the namespace)",
+                model_key,
+                layout.namespace,
+                rc,
+            )
+        logger.info(
+            "Mooncake snapshot namespace %s registered (model key %s, "
+            "granularity %d, resume %s)",
+            layout.namespace,
+            model_key,
+            layout.granularity,
+            layout.resume,
+        )
+        return 0
+
+    def _snapshot_lookup(
+        self,
+        num_tokens: int,
+        block_hashes: Sequence[BlockHash],
+        hint_position: int = 0,
+    ) -> MooncakeLookupResult:
+        """The deepest snapshot this engine can resume the request at.
+
+        Every hash is sent (`hash_offset` 0), so the hint only saves probes:
+        the result is the deepest snapshot, hint or not, while the prompt's
+        resumable positions are downward closed (see the docs). A failed
+        match is a miss.
+        """
+        if self._snapshot_rejected:
+            return MooncakeLookupResult(0)
+        assert self.store is not None
+        layout = self._snapshot_layout
+        start = time.perf_counter()
+        result = self.store.snapshot_match(
+            layout.namespace,
+            b"".join(block_hashes),
+            num_tokens,
+            hash_block_size=layout.hash_block_size,
+            hint_position=hint_position,
+            touch=True,
+            **self._snapshot_hash_identity,
+        )
+        error = result["error"]
+        self._record_kv_connector_operation(
+            "snapshot_match",
+            time.perf_counter() - start,
+            len(block_hashes),
+            status="error" if error else "ok",
+            num_failed_keys=len(block_hashes) if error else 0,
+        )
+        if (
+            error == SNAPSHOT_MODEL_NOT_REGISTERED
+            and self._register_snapshot_namespace() == SNAPSHOT_REGISTRY_CONFLICT
+        ):
+            # Lookups would load (and commits would offer) another layout's
+            # keys: stop both, so every request misses the store instead.
+            self._snapshot_rejected = True
+            logger.error(
+                "The Mooncake master registered snapshot namespace %s for "
+                "other store keys; this engine's snapshot lookups and commits "
+                "are off until it restarts",
+                layout.namespace,
+            )
+        if error != 0:
+            now = time.monotonic()
+            if now - self._snapshot_match_warned_at >= SNAPSHOT_WARNING_INTERVAL_S:
+                self._snapshot_match_warned_at = now
+                logger.warning(
+                    "Mooncake snapshot_match failed: %d; lookups that fail are "
+                    "misses (logged at most once a minute)",
+                    error,
+                )
+            return MooncakeLookupResult(0)
+        return MooncakeLookupResult(
+            result["m_tokens"], hint_used=result.get("hint_used", "")
+        )
+
+    def _snapshot_id(self, block_hashes: Sequence[BlockHash], m: int) -> str:
+        layout = self._snapshot_layout
+        return snapshot_id(layout.namespace, block_hashes, m, layout.hash_block_size)
+
+    def _snapshot_keys(
+        self, group_id: int, num_tokens: int, block_hashes: Sequence[BlockHash]
+    ) -> list[str]:
+        """Every rank's store keys of the block keyed at `num_tokens`."""
+        db = self.token_dbs[group_id]
+        block_size = db.store_layout.block_size
+        block_start = (cdiv(num_tokens, block_size) - 1) * block_size
+        keys: list[str] = []
+        for start in range(block_start, num_tokens, db.chunk_size):
+            end = min(start + db.chunk_size, num_tokens)
+            hash_hex = bytes(block_hashes[end // self.hash_block_size - 1]).hex()
+            keys.extend(
+                PoolKey.build_key_string(prefix, hash_hex)
+                for prefix in self._lookup_key_prefixes[group_id]
+            )
+        return keys
+
+    def _commit_snapshot(self, job: SnapshotCommit, parent: int) -> int:
+        """Commit `job`'s positions past `parent` as one chain. Returns the
+        first error code (0: all committed)."""
+        hashes = job.block_hashes
+        ends = [p for p in job.positions if p > parent]
+        if not ends:  # A snapshot at or past the chain's end already exists.
+            return 0
+        kv_blocks: list[list[tuple[int, int]]] = [[] for _ in ends]
+        resume = self._snapshot_layout.resume
+        if resume == "kv_prefix":
+            # Full attention with block-aligned ends: one mask serves every node.
+            for block in self.coord.snapshot_kv_blocks(hashes, parent, ends[-1]):
+                kv_blocks[bisect.bisect_left(ends, block[1])].append(block)
+        else:
+            kv_blocks = [
+                self.coord.snapshot_kv_blocks(hashes, start, end)
+                for start, end in zip([parent, *ends], ends)
+            ]
+        granularity = self._snapshot_layout.granularity
+        nodes: list[dict[str, Any]] = []
+        for end, blocks in zip(ends, kv_blocks):
+            aliases = (
+                range(parent + granularity, end, granularity)
+                if resume == "kv_prefix"
+                else ()
+            )
+            nodes.append(
+                {
+                    "id": self._snapshot_id(hashes, end),
+                    "parent": self._snapshot_id(hashes, parent),
+                    "keys": [
+                        key
+                        for group_id, num_tokens in blocks
+                        for key in self._snapshot_keys(group_id, num_tokens, hashes)
+                    ],
+                    "state_keys": [
+                        key
+                        for group_id in self.coord.mamba_group_ids
+                        for key in self._snapshot_keys(group_id, end, hashes)
+                    ],
+                    "aliases": [self._snapshot_id(hashes, p) for p in aliases],
+                    "position": end,
+                }
+            )
+            parent = end
+        assert self.store is not None
+        rcs = self.store.snapshot_commit_batch(nodes)
+        return next((rc for rc in rcs if rc), 0)
+
+    def _commit_snapshots(self, job: SnapshotCommit) -> None:
+        """Commit `job`'s chain of positions every rank stored. A reject is
+        retried once on the parent looked up again (the chain's parent may
+        have been evicted since). A rejected commit leaves no snapshot; the
+        master expires its unreferenced puts."""
+        if self._snapshot_rejected:
+            return
+        m = job.positions[-1]
+        try:
+            rc = self._commit_snapshot(job, job.parent)
+            if rc != 0:
+                below_m = job.block_hashes[: m // self.hash_block_size - 1]
+                lookahead = self.coord.num_hash_lookahead_tokens
+                parent = self._snapshot_lookup(m + 1 + lookahead, below_m)
+                rc = self._commit_snapshot(job, parent.hit_length)
+        except Exception as e:
+            logger.warning("Mooncake snapshot commit failed: %s", e)
+            return
+        if rc != 0:
+            logger.debug(
+                "Mooncake snapshot at %d of %s rejected: %d", m, job.req_id, rc
+            )
+
     def lookup(
-        self, num_tokens: int, block_hashes: Sequence[BlockHash]
+        self,
+        num_tokens: int,
+        block_hashes: Sequence[BlockHash],
+        hint_position: int = 0,
     ) -> MooncakeLookupResult | None:
         """Check how many prefix tokens exist in the store.
 
@@ -2771,6 +3107,8 @@ class MooncakeStoreWorker:
         token_len = self.coord.align_lookup_length(num_tokens)
         if not block_hashes or token_len <= 0:
             return MooncakeLookupResult(0)
+        if self.snapshot_mode:
+            return self._snapshot_lookup(num_tokens, block_hashes, hint_position)
 
         # Build per-(group, hash) candidate keys expanded across rank namespaces.
         # candidate_meta stores (group, hash_bytes, end_token) for each key slice.
@@ -2983,6 +3321,8 @@ class MooncakeStoreWorker:
         store = getattr(self, "store", None)
         if store is None:
             return
+        if self._snapshot_committer is not None:
+            self._snapshot_committer.shutdown(wait=True)
         self.store = None
         deadline = time.monotonic() + 5.0
         for thread in (self.kv_send_thread, *self.kv_recv_threads):
@@ -3048,13 +3388,26 @@ class LookupKeyServer:
                     hash_len = int.from_bytes(all_frames[2], byteorder="big")
                     blob = all_frames[3].buffer
                     block_hashes = BlobBlockHashes(blob, hash_len)
+                    hint_position = (
+                        int.from_bytes(all_frames[4], byteorder="big")
+                        if len(all_frames) > 4
+                        else 0
+                    )
                     try:
-                        result = self.store_worker.lookup(num_tokens, block_hashes)
-                        self.socket.send(
-                            RESP_ERR
-                            if result is None
-                            else encode_lookup_response(result)
+                        result = self.store_worker.lookup(
+                            num_tokens, block_hashes, hint_position
                         )
+                        if result is None:
+                            self.socket.send(RESP_ERR)
+                        elif result.hint_used and hint_position:
+                            self.socket.send_multipart(
+                                (
+                                    encode_lookup_response(result),
+                                    result.hint_used.encode(),
+                                )
+                            )
+                        else:
+                            self.socket.send(encode_lookup_response(result))
                     except Exception:
                         logger.exception("Mooncake prefix lookup failed")
                         self.socket.send(RESP_ERR)
@@ -3067,6 +3420,8 @@ class LookupKeyServer:
                         # flat key space, clearing every (group_id, hash) entry.
                         if self.store_worker.kv_send_thread is not None:
                             self.store_worker.kv_send_thread.request_queue.join()
+                        # remove_all keeps the objects a snapshot references.
+                        self.store_worker.clear_snapshots()
                         self.store_worker.store.remove_all(force=True)
                         logger.info("Mooncake store reset via remove_all succeeded.")
                         self.socket.send(RESP_OK)
@@ -3189,7 +3544,11 @@ class LookupKeyClient:
         return self.socket.recv(flags=zmq.NOBLOCK)
 
     def _lookup(
-        self, num_tokens: int, block_hashes: list[BlockHash], deadline: float
+        self,
+        num_tokens: int,
+        block_hashes: list[BlockHash],
+        deadline: float,
+        hint_position: int = 0,
     ) -> MooncakeLookupResult:
         if time.monotonic() >= deadline:
             raise self._LookupExpired("Mooncake lookup expired while queued")
@@ -3199,8 +3558,13 @@ class LookupKeyClient:
             num_tokens.to_bytes(4, byteorder="big"),
             hash_len.to_bytes(2, byteorder="big"),
             b"".join(block_hashes),
+            *([hint_position.to_bytes(4, byteorder="big")] if hint_position else []),
         )
-        return decode_lookup_response(self._request(all_frames, deadline))
+        result = decode_lookup_response(self._request(all_frames, deadline))
+        # Only a hinted lookup gets a `hint_used` frame (see LookupKeyServer).
+        if hint_position and self.socket.getsockopt(zmq.RCVMORE):
+            result.hint_used = self.socket.recv(flags=zmq.NOBLOCK).decode()
+        return result
 
     def lookup(
         self,
@@ -3208,6 +3572,7 @@ class LookupKeyClient:
         num_tokens: int,
         block_hashes: list[BlockHash],
         non_block: bool = False,
+        hint_position: int = 0,
     ) -> MooncakeLookupResult | None:
         """If non_block is True, will return None until the result is ready,
         then cache it until expiry or discard()."""
@@ -3230,7 +3595,11 @@ class LookupKeyClient:
             deadline = now + self._lookup_timeout_s
             state = LookupState(
                 future=self.executor.submit(
-                    self._lookup, num_tokens, list(block_hashes), deadline
+                    self._lookup,
+                    num_tokens,
+                    list(block_hashes),
+                    deadline,
+                    hint_position,
                 ),
                 signature=signature,
                 deadline=deadline,
@@ -3258,7 +3627,11 @@ class LookupKeyClient:
         return result
 
     def prefetch(
-        self, req_id: str, num_tokens: int, block_hashes: list[BlockHash]
+        self,
+        req_id: str,
+        num_tokens: int,
+        block_hashes: list[BlockHash],
+        hint_position: int = 0,
     ) -> bool:
         """Start a lookup for a newly added request; a later lookup(req_id)
         reuses it. At most `lookup_prefetch_limit` prefetches are in flight;
@@ -3273,7 +3646,7 @@ class LookupKeyClient:
         try:
             deadline = time.monotonic() + self._lookup_timeout_s
             future = self.executor.submit(
-                self._lookup, num_tokens, list(block_hashes), deadline
+                self._lookup, num_tokens, list(block_hashes), deadline, hint_position
             )
         except RuntimeError:  # executor shut down
             slots.release()

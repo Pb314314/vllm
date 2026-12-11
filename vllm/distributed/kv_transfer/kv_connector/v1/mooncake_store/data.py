@@ -7,7 +7,7 @@
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import torch
 
@@ -25,7 +25,13 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashListWithBlockSize,
+    is_mamba_group,
 )
+from vllm.v1.core.prefix_snapshot import SnapshotLayout, get_snapshot_layout
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
 logger = init_logger(__name__)
 
@@ -211,11 +217,15 @@ class MooncakeLookupResult:
         tail_key_boundaries: Hash boundary used to store each cache group's
             tail block when `hit_length` does not identify its store key.
             There is one entry per group for every nonzero hit.
+        hint_used: Snapshot mode: how the master's match used the request's
+            snapshot hint (`resolved`, `walked`, `deeper`, `fallback`; empty
+            without a hint).
 
     """
 
     hit_length: int
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    hint_used: str = ""
 
 
 @dataclass(slots=True)
@@ -428,6 +438,70 @@ class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
         self.requests: list[ReqMeta] = []
         self.unfinished_request_ids = unfinished_request_ids
         self.preempted_req_ids = preempted_req_ids
+        # Snapshot mode: chains of stored positions for worker rank 0 to commit.
+        self.snapshot_commits: list[SnapshotCommit] = []
 
     def add_request(self, req_meta: ReqMeta) -> None:
         self.requests.append(req_meta)
+
+
+@dataclass
+class SnapshotCommit:
+    """A chain of snapshot nodes at `positions`, rooted at `parent` (0: none),
+    whose keys the request's save jobs have stored on every rank."""
+
+    req_id: str
+    parent: int
+    positions: list[int]
+    # The prefix up to the last position, which only worker rank 0 reads (a
+    # rejected chain is retried on a parent matched from the whole prefix).
+    # The metadata reaches every worker; each save job's `ReqMeta` already
+    # carries the request's full hashes, and a chain follows a finished job.
+    block_hashes: Sequence[BlockHash]
+
+
+def get_store_snapshot_layout(
+    vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+) -> SnapshotLayout:
+    """The engine's snapshot layout, which names the snapshots it commits.
+
+    The master matches snapshots by the layout's namespace, so the store keys a
+    snapshot names must follow from that namespace alone. `cache_prefix`
+    changes the keys but not the namespace: deployments with different
+    prefixes on one master would match each other's snapshots and then fail
+    to load them. A `state` layout without Mamba groups (e.g. sliding-window
+    attention) has no saved state to commit snapshots at. The store as the
+    P/D transport (`kv_producer` / `kv_consumer`) is not supported: a decode
+    instance's lookups would wait for the prefill instance's commits instead
+    of finding its stored keys.
+    """
+    layout = get_snapshot_layout(vllm_config, kv_cache_config)
+    if layout is None:
+        raise ValueError(
+            "enable_snapshot needs a prefix-cacheable KV cache group and a "
+            "cryptographic prefix_caching_hash_algo (sha256 or sha256_cbor)"
+        )
+    if layout.resume == "state" and not any(
+        map(is_mamba_group, kv_cache_config.prefix_cacheable_groups)
+    ):
+        raise ValueError(
+            "enable_snapshot supports full-attention models and models with "
+            "Mamba layers, not sliding-window or chunked-local attention "
+            "without Mamba layers"
+        )
+    assert vllm_config.kv_transfer_config is not None
+    kv_role = vllm_config.kv_transfer_config.kv_role
+    if kv_role != "kv_both":
+        raise ValueError(
+            f"enable_snapshot needs kv_role kv_both, not {kv_role}. For "
+            "disaggregated prefill, run the store as kv_both next to the "
+            "transfer connector on the prefill instance (MultiConnector), or "
+            "use the store as the transfer without enable_snapshot"
+        )
+    extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+    if extra_config.get("cache_prefix"):
+        raise ValueError(
+            "enable_snapshot does not support cache_prefix: snapshot ids do not "
+            "include the store key prefix"
+        )
+    return layout

@@ -5,7 +5,9 @@
 # (vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/).
 """Scheduler-side logic for MooncakeStoreConnector."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any, NamedTuple
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
@@ -15,23 +17,33 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator imp
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
     BoundaryPut,
     LoadSpec,
+    MooncakeLookupResult,
     MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
     ReqMeta,
     RequestTracker,
+    SnapshotCommit,
+    get_store_snapshot_layout,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
     LookupKeyClient,
 )
 from vllm.logger import init_logger
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
     is_mamba_group,
     is_mamba_prefix_caching_group,
     resolve_kv_cache_block_sizes,
+)
+from vllm.v1.core.prefix_snapshot import (
+    SNAPSHOT_HINT_KEY,
+    SnapshotLayout,
+    parse_snapshot_hint,
+    snapshot_report,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
@@ -113,8 +125,38 @@ def _partial_tail_non_mamba_puts(
     return puts
 
 
+class _SnapshotJob(NamedTuple):
+    """What a save job stores, for snapshot commits."""
+
+    req_id: str
+    kv_end: int
+    # Sub-block KV (the prompt's partial tail) stored up to here; 0: none.
+    tail_end: int
+    states: list[tuple[int, int]]
+
+
+@dataclass
+class _SnapshotReq:
+    """A request's stored KV and states, and its committed snapshot chain."""
+
+    block_hashes: Sequence[BlockHash]
+    num_prompt_tokens: int
+    # Deepest committed or matched position: the next chain's parent.
+    parent: int = 0
+    kv_end: int = 0
+    tails: set[int] = field(default_factory=set)
+    # Position -> state groups stored there.
+    states: dict[int, set[int]] = field(default_factory=dict)
+    jobs: set[int] = field(default_factory=set)
+    finished: bool = False
+    # The master's `hint_used` for the lookup the request was scheduled with.
+    hint_used: str = ""
+
+
 class MooncakeStoreScheduler:
     """Scheduler-side component for MooncakeStoreConnector."""
+
+    snapshot_mode = False
 
     def __init__(
         self,
@@ -198,6 +240,37 @@ class MooncakeStoreScheduler:
         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
         self._finished_lookahead_metas: dict[str, ReqMeta] = {}
 
+        # A capacity-only instance transfers no KV; its worker ignores it too.
+        if kvc_extra_config.get("enable_snapshot", False) and not self._capacity_only:
+            kv_unit_tokens = kvc_extra_config.get("snapshot_kv_unit_tokens")
+            self._init_snapshot_mode(
+                get_store_snapshot_layout(vllm_config, kv_cache_config),
+                None if kv_unit_tokens is None else int(kv_unit_tokens),
+            )
+
+    def _init_snapshot_mode(
+        self, layout: SnapshotLayout, kv_unit_tokens: int | None = None
+    ) -> None:
+        """Commit the positions the normal save jobs make resumable."""
+        assert self._store_coord is not None
+        self.snapshot_mode = True
+        self._snapshot_layout = layout
+        granularity = layout.granularity
+        self._snapshot_kv_prefix = layout.resume == "kv_prefix"
+        if kv_unit_tokens is None:
+            kv_unit_tokens = round_up(2048, granularity)
+        elif self._snapshot_kv_prefix and (
+            kv_unit_tokens <= 0 or kv_unit_tokens % granularity
+        ):
+            raise ValueError(
+                f"snapshot_kv_unit_tokens={kv_unit_tokens} must be a positive "
+                f"multiple of the snapshot granularity {granularity}"
+            )
+        self._snapshot_unit = kv_unit_tokens
+        self._snapshot_reqs: dict[str, _SnapshotReq] = {}
+        self._snapshot_jobs: dict[int, _SnapshotJob] = {}
+        self._snapshot_commits: list[SnapshotCommit] = []
+
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         self._gpu_block_pool = gpu_block_pool
 
@@ -220,7 +293,10 @@ class MooncakeStoreScheduler:
         ):
             return
         self.client.prefetch(
-            request.request_id, request.num_tokens, request.block_hashes
+            request.request_id,
+            request.num_tokens,
+            request.block_hashes,
+            self._snapshot_hint(request),
         )
 
     def get_num_new_matched_tokens(
@@ -244,11 +320,14 @@ class MooncakeStoreScheduler:
             request.num_tokens,
             request.block_hashes,
             non_block=self.lookup_async,
+            hint_position=self._snapshot_hint(request),
         )
         if lookup_result is None:
             # Lookup not ready yet; scheduler will retry on a later step.
             return None, False
         num_external_hit_tokens = lookup_result.hit_length
+        if self.snapshot_mode:
+            self._snapshot_matched_at(request, lookup_result)
 
         if num_external_hit_tokens < num_computed_tokens:
             need_to_allocate = 0
@@ -319,6 +398,32 @@ class MooncakeStoreScheduler:
         self, scheduler_output: SchedulerOutput
     ) -> MooncakeStoreConnectorMetadata:
         """Build connector metadata for this scheduler step."""
+        meta = self._build_connector_meta(scheduler_output)
+        if not self.snapshot_mode:
+            return meta
+        for req_id in scheduler_output.preempted_req_ids or ():
+            if (rec := self._snapshot_reqs.get(req_id)) is not None:
+                # The workers drop the queued puts of a preempted request.
+                for job_id in rec.jobs:
+                    self._snapshot_jobs[job_id] = self._snapshot_jobs[job_id]._replace(
+                        kv_end=0, tail_end=0, states=[]
+                    )
+        for req_meta in meta.requests:
+            job_id = req_meta.store_job_id
+            if job_id in self._pinned_saves and job_id not in self._snapshot_jobs:
+                self._snapshot_record_job(req_meta)
+        for req_id in scheduler_output.finished_req_ids:
+            if (rec := self._snapshot_reqs.get(req_id)) is not None:
+                rec.finished = True
+                if not rec.jobs:
+                    self._snapshot_commit(req_id, rec)
+                self._snapshot_maybe_retire(req_id, rec)
+        meta.snapshot_commits, self._snapshot_commits = self._snapshot_commits, []
+        return meta
+
+    def _build_connector_meta(
+        self, scheduler_output: SchedulerOutput
+    ) -> MooncakeStoreConnectorMetadata:
         is_consumer = self.kv_role == "kv_consumer"
         can_process_cached = not is_consumer or self.save_decode_cache
 
@@ -806,6 +911,8 @@ class MooncakeStoreScheduler:
                 f"store job {store_job_id} reported by too many ranks"
             )
             del self._pinned_saves[store_job_id]
+            if self.snapshot_mode:
+                self._snapshot_job_done(store_job_id)
             # Tail-first, as elsewhere, so the shared prefix is evicted last.
             pool.free_blocks(pool.blocks[bid] for bid in reversed(block_ids))
 
@@ -815,9 +922,201 @@ class MooncakeStoreScheduler:
         Completions only reach the scheduler as worker metadata on a step, so an
         engine that quiesced with jobs in flight would leave those references
         held indefinitely. Nothing else keeps it alive now that a finishing
-        request no longer defers its own free.
+        request no longer defers its own free. Snapshot commits ride the next
+        step's metadata, so they keep it stepping too.
         """
-        return bool(self._pinned_saves)
+        return bool(self._pinned_saves) or (
+            self.snapshot_mode and bool(self._snapshot_commits)
+        )
+
+    def _snapshot_hint(self, request: Request) -> int:
+        """The request's validated snapshot hint position for the store
+        match, 0 if none. The engine epoch gates only the HBM side: the
+        master judges the position against its own table."""
+        if not self.snapshot_mode or request.snapshot is None:
+            return 0
+        if not request.snapshot.hint_ignored:
+            return request.snapshot.hint
+        params = request.kv_transfer_params or {}
+        hint = params.get(SNAPSHOT_HINT_KEY)
+        epoch = hint.get("epoch") if isinstance(hint, Mapping) else None
+        if not isinstance(epoch, int):  # Ignored for another reason.
+            return 0
+        snapshot = parse_snapshot_hint(
+            params,
+            request.block_hashes,
+            request.num_tokens,
+            self._snapshot_layout,
+            epoch,
+        )
+        return 0 if snapshot is None else snapshot.hint
+
+    def _snapshot_matched_at(
+        self, request: Request, result: MooncakeLookupResult
+    ) -> None:
+        """Start (or restart, after preemption) the request's chain at its
+        store hit."""
+        rid = request.request_id
+        if (rec := self._snapshot_reqs.get(rid)) is None:
+            rec = self._snapshot_reqs[rid] = _SnapshotReq(
+                request.block_hashes, request.num_prompt_tokens
+            )
+        else:
+            rec.finished = False
+        rec.parent = result.hit_length
+        # The report keeps the hits of the first scheduling (see `Scheduler`).
+        if request.num_preemptions <= 0:
+            rec.hint_used = result.hint_used
+
+    def _snapshot_job(self, req_meta: ReqMeta) -> _SnapshotJob:
+        state_groups = self._boundary_state_group_ids
+        puts = req_meta.boundary_puts or []
+        return _SnapshotJob(
+            req_meta.req_id,
+            req_meta.token_len_chunk,
+            max(
+                (p.num_tokens for p in puts if p.group_id not in state_groups),
+                default=0,
+            ),
+            [(p.group_id, p.num_tokens) for p in puts if p.group_id in state_groups],
+        )
+
+    def _snapshot_record_job(self, req_meta: ReqMeta) -> None:
+        assert req_meta.store_job_id is not None
+        rec = self._snapshot_reqs.get(req_meta.req_id)
+        if rec is None:  # The request was not looked up.
+            rec = self._snapshot_reqs[req_meta.req_id] = _SnapshotReq(
+                req_meta.block_hashes, req_meta.num_prompt_tokens or 0
+            )
+        self._snapshot_jobs[req_meta.store_job_id] = self._snapshot_job(req_meta)
+        rec.jobs.add(req_meta.store_job_id)
+        if len(req_meta.block_hashes) > len(rec.block_hashes):
+            rec.block_hashes = req_meta.block_hashes
+
+    @staticmethod
+    def _snapshot_add_job(rec: _SnapshotReq, job: _SnapshotJob) -> None:
+        rec.kv_end = max(rec.kv_end, job.kv_end)
+        if job.tail_end:
+            rec.tails.add(job.tail_end)
+        for group_id, position in job.states:
+            rec.states.setdefault(position, set()).add(group_id)
+
+    def _snapshot_job_done(self, job_id: int) -> None:
+        job = self._snapshot_jobs.pop(job_id, None)
+        if job is None or (rec := self._snapshot_reqs.get(job.req_id)) is None:
+            return
+        rec.jobs.discard(job_id)
+        self._snapshot_add_job(rec, job)
+        self._snapshot_commit(job.req_id, rec)
+        self._snapshot_maybe_retire(job.req_id, rec)
+
+    def _snapshot_tip(self, request: Request) -> int:
+        """The deepest position the request's chain reaches once its queued
+        save jobs, finish-time ones included, are done."""
+        rid = request.request_id
+        rec = self._snapshot_reqs.get(rid) or _SnapshotReq(
+            request.block_hashes, request.num_prompt_tokens
+        )
+        tip = replace(
+            rec,
+            tails=set(rec.tails),
+            states={p: set(groups) for p, groups in rec.states.items()},
+            jobs=set(),
+            finished=True,
+        )
+        for job_id in rec.jobs:
+            self._snapshot_add_job(tip, self._snapshot_jobs[job_id])
+        for req_meta in (
+            self._finished_partial_tail_metas.get(rid),
+            self._finished_lookahead_metas.get(rid),
+        ):
+            if req_meta is not None:
+                self._snapshot_add_job(tip, self._snapshot_job(req_meta))
+        return max(self._snapshot_positions(tip), default=rec.parent)
+
+    def snapshot_report(
+        self, request: Request, num_cached_tokens: int, epoch: int
+    ) -> dict[str, Any]:
+        """The request's `kv_transfer_params["snapshot"]` (see
+        `vllm.v1.core.prefix_snapshot.snapshot_report`): `deepest` also
+        covers the snapshots the request commits to the store, and a request
+        that resumed from the store reports the master's `hint_used`, the
+        verdict of the probe that found its resume position."""
+        assert request.snapshot is not None
+        report = snapshot_report(
+            request.snapshot,
+            request.block_hashes,
+            max(num_cached_tokens, self._snapshot_tip(request)),
+            self._snapshot_layout,
+            epoch,
+        )
+        rec = self._snapshot_reqs.get(request.request_id)
+        # Empty when the store match got no hint (see `_snapshot_hint`).
+        if request.snapshot.num_remote_tokens and rec is not None and rec.hint_used:
+            report["hit"]["hint_used"] = rec.hint_used
+        return report
+
+    def _snapshot_positions(self, rec: _SnapshotReq) -> list[int]:
+        """Resumable positions past the chain's parent whose KV and states are
+        all stored, i.e. where the normal saves make the prompt resumable.
+
+        kv_prefix: every stored block is resumable inside a node (aliases), so
+        nodes sit only at unit boundaries, at the prompt's end (the last block
+        its own tokens hash) and, once the request finished and its saves are
+        done, at its last stored block (decode KV with `save_decode_cache`).
+        Hybrid: every stored state on the block grid (or at the prompt's
+        partial tail), which includes the decode states the core keeps.
+        """
+        coord = self._store_coord
+        assert coord is not None
+        granularity = self._snapshot_layout.granularity
+        if self._snapshot_kv_prefix:
+            unit = self._snapshot_unit
+            top = rec.kv_end // granularity * granularity
+            ends = [*range((rec.parent // unit + 1) * unit, top + 1, unit)]
+            prompt_end = (
+                max(0, rec.num_prompt_tokens - coord.num_hash_lookahead_tokens)
+                // granularity
+                * granularity
+            )
+            if rec.finished and not rec.jobs:
+                end = top
+            else:
+                end = prompt_end if top >= prompt_end else 0
+            if end > (ends[-1] if ends else rec.parent):
+                ends.append(end)
+            return ends
+        lcm = coord.lcm_block_size
+        num_groups = len(self._boundary_state_group_ids)
+        return sorted(
+            p
+            for p, groups in rec.states.items()
+            if len(groups) == num_groups
+            and p > rec.parent
+            and p % granularity == 0
+            and (
+                (p <= rec.kv_end and p % lcm == 0)
+                or (p in rec.tails and p // lcm * lcm <= rec.kv_end)
+            )
+        )
+
+    def _snapshot_commit(self, req_id: str, rec: _SnapshotReq) -> None:
+        positions = self._snapshot_positions(rec)
+        if not positions:
+            return
+        self._snapshot_commits.append(
+            SnapshotCommit(
+                req_id,
+                rec.parent,
+                positions,
+                rec.block_hashes[: positions[-1] // self._hash_block_size],
+            )
+        )
+        rec.parent = positions[-1]
+
+    def _snapshot_maybe_retire(self, req_id: str, rec: _SnapshotReq) -> None:
+        if rec.finished and not rec.jobs:
+            del self._snapshot_reqs[req_id]
 
     def reset_store(self) -> bool:
         """Trigger a global `remove_all(force=True)` on the Mooncake master.
