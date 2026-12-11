@@ -3,6 +3,7 @@
     "sha256": "066b1e8987e027138e98701c46128929378935f9b6cd1549105ae6b4f0d71198",
     "sha256_cbor": "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0"
   },
+  "snapshot_namespace": "vllm-test",
   "cases": [
     {
       "name": "plain_block_size_16",
@@ -15,7 +16,9 @@
       "block_hashes": [
         "00e88e4087ec88315eb29afe9c001411b274ead7ffbc56e35b824d2c8817b280",
         "70de07ec6eed1e78ee32aa5f2c17e7eddda8068507c29e9562b43e0f0a872fe0"
-      ]
+      ],
+      "snapshot_granularity": 32,
+      "snapshot_ids": []
     },
     {
       "name": "plain_block_size_1",
@@ -29,6 +32,13 @@
         "1876a790824e1c62cc68ce0472a1542ccc7bf2d1d5c9e53827fc516bb9f88601",
         "e66ffb905fd6547fc758c2df71343e839aa7a51f71ad3c7b0770016a493ed7cd",
         "e4b0a447a032eac68f97ed77776d9f506446b12d46ec513801b12717ecaf3c8c"
+      ],
+      "snapshot_granularity": 2,
+      "snapshot_ids": [
+        [
+          2,
+          "vllm-test/e66ffb905fd6547fc758c2df71343e839aa7a51f71ad3c7b0770016a493ed7cd"
+        ]
       ]
     },
     {
@@ -43,6 +53,13 @@
         "588c1268ece56d895e2730c39f59ae5f370f7ea121e4fdaa9569c7bca0ea6a00",
         "27f3c01741e55cd9536e7db68dfba985c5d39f267f66081f50f4de486588e20c",
         "bcfc515ddd274ab841f7c2a32d5b90a6dc4efb881d1c237b89437edafaedb691"
+      ],
+      "snapshot_granularity": 6,
+      "snapshot_ids": [
+        [
+          6,
+          "vllm-test/27f3c01741e55cd9536e7db68dfba985c5d39f267f66081f50f4de486588e20c"
+        ]
       ]
     },
     {
@@ -56,6 +73,13 @@
       "block_hashes": [
         "160d21b10f24f083b8b07babc68f413df4dbedaaf45c1c171057b12b5f6599c7",
         "823d4823d3b4dcc76fe5735ec2cf07ab4d3030d095050db13e783bfb69d7a742"
+      ],
+      "snapshot_granularity": 48,
+      "snapshot_ids": [
+        [
+          48,
+          "vllm-test/823d4823d3b4dcc76fe5735ec2cf07ab4d3030d095050db13e783bfb69d7a742"
+        ]
       ]
     },
     {
@@ -69,6 +93,13 @@
       "block_hashes": [
         "60fc9719c922de9484e11daebe846969dde25dbbfc8975ad9d5a5f52f5be7cd2",
         "a4fb5f1cf7802dcd1ed08aa20ff6f20ce522547ed9931aca73bd94fcb5f2aa2f"
+      ],
+      "snapshot_granularity": 600,
+      "snapshot_ids": [
+        [
+          600,
+          "vllm-test/a4fb5f1cf7802dcd1ed08aa20ff6f20ce522547ed9931aca73bd94fcb5f2aa2f"
+        ]
       ]
     },
     {
@@ -86,6 +117,21 @@
         "edf42ff3730eeeeb310cb85d85779e5e5470500cc3dc7f9656718cca82d655e7",
         "e7c2c67f6e954bd1d0ee70cbab18fe2731ca0841a7de21ec03dd0f24e6316f07",
         "975f6dfd455769cfba2621b0645c8ba660460ceba9162c2cb5a14bf0d25e3e02"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/6a9284439d12381064bae6a95ee7d5cff7101c5d6674fbf49ba3833ef734a750"
+        ],
+        [
+          20,
+          "vllm-test/edf42ff3730eeeeb310cb85d85779e5e5470500cc3dc7f9656718cca82d655e7"
+        ],
+        [
+          30,
+          "vllm-test/975f6dfd455769cfba2621b0645c8ba660460ceba9162c2cb5a14bf0d25e3e02"
+        ]
       ]
     },
     {
@@ -106,6 +152,21 @@
         "162f7a3f81986d782a629a8a4ecf718bd28828023744d12457f464888ff4509b",
         "2dd4479ba655a901a1f4e9e719c1d41ae7f29bc0d45ede4265a3d1bf8195939a",
         "82aa728271e8aaf4228f737222281aefc7e8bb96dfe2507f760295cc646b4a92"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/c07d4a59996cc567b05a1cfd3738d7c1f7de49f293ee0dc69179a38d0e3dcf34"
+        ],
+        [
+          20,
+          "vllm-test/162f7a3f81986d782a629a8a4ecf718bd28828023744d12457f464888ff4509b"
+        ],
+        [
+          30,
+          "vllm-test/82aa728271e8aaf4228f737222281aefc7e8bb96dfe2507f760295cc646b4a92"
+        ]
       ]
     },
     {
@@ -123,6 +184,21 @@
         "ed73f2afc31b85ea1b745bcd37622a6e898905da9a21ce2d3c22471724ce311e",
         "f227e68c3740320b632eab7694f1adf994f84cc3175ee7b312112c390ff85419",
         "f46b061b047585f338cc8ea37c19f3fe634ea9b23d35985d759ba143ff19bc91"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/b2b9513d3e227a005a6bcacecf127ca8aded0ac9848aebe59b8fe6b23addae57"
+        ],
+        [
+          20,
+          "vllm-test/ed73f2afc31b85ea1b745bcd37622a6e898905da9a21ce2d3c22471724ce311e"
+        ],
+        [
+          30,
+          "vllm-test/f46b061b047585f338cc8ea37c19f3fe634ea9b23d35985d759ba143ff19bc91"
+        ]
       ]
     },
     {
@@ -143,6 +219,21 @@
         "83ec7658100ca0bcf28d71c4666f562f62424c5465d2f59ce0ebef549067fc65",
         "1b22570a84168a6c977cdcb9300e939b1a58b157492570313f99cc049d97b2dd",
         "d94930748344c58edfd4a63ebff6c2515a93dd9a952f6ed8d0f0e210e8652093"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/cc6648abcd50d135d1d1736a531654bfdd25143bd2035ab372afca88b299afee"
+        ],
+        [
+          20,
+          "vllm-test/83ec7658100ca0bcf28d71c4666f562f62424c5465d2f59ce0ebef549067fc65"
+        ],
+        [
+          30,
+          "vllm-test/d94930748344c58edfd4a63ebff6c2515a93dd9a952f6ed8d0f0e210e8652093"
+        ]
       ]
     },
     {
@@ -160,6 +251,21 @@
         "09f4c42834d5d79e6cb6cdbbee35595091a99922a94bb63f7798e9a2875306f7",
         "2ae57b2fcab6e3b75e95c747f62b146c5705b2eeeaddc5baf1d9c0652858e423",
         "158d6ea13b7352c92eb0cd1fc2ce1683b2b3ab280351d2901a4f500ee4c032e8"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/c7faac878edccc0bf592933d5c6e0397feb8e38365f2fb5a096f2b1a34d9efe1"
+        ],
+        [
+          20,
+          "vllm-test/09f4c42834d5d79e6cb6cdbbee35595091a99922a94bb63f7798e9a2875306f7"
+        ],
+        [
+          30,
+          "vllm-test/158d6ea13b7352c92eb0cd1fc2ce1683b2b3ab280351d2901a4f500ee4c032e8"
+        ]
       ]
     },
     {
@@ -180,6 +286,21 @@
         "5899a58c6775cad2c5254dc4b3da428c90236f17670947efbad316df503e4ad5",
         "0406c605fc0736ba6b3d5f7461bf721949b91a43ee7f16431203639da1dd1039",
         "1809ea41c760099ad91a5b028e2fd78bce9207f882df3a8e52616ab247db4baf"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/78cfc368b6cf8de5d4be1af33f8d810fd70abb727c4656ee76678c5572f7daef"
+        ],
+        [
+          20,
+          "vllm-test/5899a58c6775cad2c5254dc4b3da428c90236f17670947efbad316df503e4ad5"
+        ],
+        [
+          30,
+          "vllm-test/1809ea41c760099ad91a5b028e2fd78bce9207f882df3a8e52616ab247db4baf"
+        ]
       ]
     },
     {
@@ -197,6 +318,21 @@
         "8ac8982774427c5f8bde9b7b4b8508a3b8e17d77ecd6de0d6752c201ff8afab0",
         "a04eacb3f55cfb17e044f47c3bbb9225f30ece6e7c490663939d3f90c7df3b19",
         "e4fa8639fc4ed687dbca1b7b398621403d4945efb58802f1bcb49825d339cd53"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/35a17d302ccfb3065bd3c29f816e8e477c8c22486f34e7c21806db04c14319c9"
+        ],
+        [
+          20,
+          "vllm-test/8ac8982774427c5f8bde9b7b4b8508a3b8e17d77ecd6de0d6752c201ff8afab0"
+        ],
+        [
+          30,
+          "vllm-test/e4fa8639fc4ed687dbca1b7b398621403d4945efb58802f1bcb49825d339cd53"
+        ]
       ]
     },
     {
@@ -217,6 +353,21 @@
         "61dbb5cd7782148f4e0bed242ad56ff82ea2283279ce7dfa1fef87b991b7133e",
         "b93c4c36d6b6edd65db43841b0ca7fc1f7ee2aed3c1ce0d8afe0081475fa3bcb",
         "3109559a165cba4f5adda0d5d9f54c4472ca23df2a354d19fe687df14d6c9be7"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/89a854fb90b44c0945c71d7257699cdbfd12921d7757f2a819503fe985dd5676"
+        ],
+        [
+          20,
+          "vllm-test/61dbb5cd7782148f4e0bed242ad56ff82ea2283279ce7dfa1fef87b991b7133e"
+        ],
+        [
+          30,
+          "vllm-test/3109559a165cba4f5adda0d5d9f54c4472ca23df2a354d19fe687df14d6c9be7"
+        ]
       ]
     },
     {
@@ -233,6 +384,17 @@
         "6909f6c3c43b89f16f3562d8716bd3689309fe7f06843a874e7ed0119f56a6d0",
         "7fc9cb8fa98603defe464f51934f6d77bb66e8be9d6f3d9902fb75d4de9c3be6",
         "158e0f4eb727ddc8eded92a45b77e328220b892f296fe8c6d304b3bd3cadb67b"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/ee46c224e6ae5cdbb0595306876642b8c322d00f5fcfdfc5087790b790810c2d"
+        ],
+        [
+          20,
+          "vllm-test/7fc9cb8fa98603defe464f51934f6d77bb66e8be9d6f3d9902fb75d4de9c3be6"
+        ]
       ]
     },
     {
@@ -252,6 +414,17 @@
         "3236351da2cacef60579aed7d3864517af8c087f30a1f5b3e978f46448be91ba",
         "a1ae73f215cf4870326e6b6d56e8ed3ee8fe36623b2a231c8c2d2536df2a2fc3",
         "e644ef52f092cc1f4b27d340e1a114df1d9d65ebd54be016303b61f6d6c65df4"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/5980cd32fcbf79d2ee8d5b78ccd7bba91e9713e91dc0a173cfb9244f3b531753"
+        ],
+        [
+          20,
+          "vllm-test/a1ae73f215cf4870326e6b6d56e8ed3ee8fe36623b2a231c8c2d2536df2a2fc3"
+        ]
       ]
     },
     {
@@ -268,6 +441,17 @@
         "d223c14405bf7eede019a0eeed5a656bff4bfd2a03bc37e265e0362c644a783b",
         "948bb51f39172864dcc38c94e4b62a4580ac190bf00aa9f3cd173efc90617db3",
         "08d9d549413cdfe0a3f552adddb1ca025928b2ec4eca1d76365d872370506ea0"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/f7f9a663ce12d9bb02822c275c0c06c5969383acfbaf58db6a2ae8645cc08f97"
+        ],
+        [
+          20,
+          "vllm-test/948bb51f39172864dcc38c94e4b62a4580ac190bf00aa9f3cd173efc90617db3"
+        ]
       ]
     },
     {
@@ -287,6 +471,17 @@
         "7d944508506bd46ef2e2418352849886e2396d3b458ea57f7c7580a5d54a4885",
         "bc54bb8fd64a0b2cb7162b92b9eda3cdb72eadfc675ff66f5f462520cd2495e2",
         "db3c933bf37e992760e0ce1083e9944ea25e218491bf06a75c2dd284e541fe3c"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/de21a65cb5fc93aec3e2032f5eaffeb2857a706b2a1d71662df5c6665a16e730"
+        ],
+        [
+          20,
+          "vllm-test/bc54bb8fd64a0b2cb7162b92b9eda3cdb72eadfc675ff66f5f462520cd2495e2"
+        ]
       ]
     },
     {
@@ -300,7 +495,9 @@
       "block_hashes": [
         "b4e3d7f45cf989fa34b8f87e41e8da20296ed03ac04537e363d47ede8f6910aa",
         "ab9339ba27613a3dbdd8ad445cd43a3f8175baca60c547911cc500c3ec5b409d"
-      ]
+      ],
+      "snapshot_granularity": 32,
+      "snapshot_ids": []
     },
     {
       "name": "plain_block_size_1",
@@ -314,6 +511,13 @@
         "493f37dcda994a276ed9f9f27341b870a0da995cb22a36dc0e43fbf55d0cd662",
         "6edeb0b0002590ff50d03ea30340c737c56ec7670d25b43e727800e1b2b37514",
         "5b6d403bb7875016220be9de56c3271affb85e0a77f6e4b6ac442523277bad78"
+      ],
+      "snapshot_granularity": 2,
+      "snapshot_ids": [
+        [
+          2,
+          "vllm-test/6edeb0b0002590ff50d03ea30340c737c56ec7670d25b43e727800e1b2b37514"
+        ]
       ]
     },
     {
@@ -328,6 +532,13 @@
         "a8419a131ade760fe7db6f193dd8ea7b0d898acd29aa35ab89176221482e24ac",
         "081c7b465759791d54990230b455781b5cc69bc5f2454b055ac2f49c4e7baf87",
         "ddc37216453bcfcd78ceb2903a6a2fe1e9694b11892ecff48cdad33f9a3aeccd"
+      ],
+      "snapshot_granularity": 6,
+      "snapshot_ids": [
+        [
+          6,
+          "vllm-test/081c7b465759791d54990230b455781b5cc69bc5f2454b055ac2f49c4e7baf87"
+        ]
       ]
     },
     {
@@ -341,6 +552,13 @@
       "block_hashes": [
         "4100327c81de908bc85378ee3ed53eb3a25961ff3cad70b6f45a8a2973426f63",
         "4962a3803c42d379a6976da0ccf67f1f0e17e9cc72d57c5080804866e5e6c2e1"
+      ],
+      "snapshot_granularity": 48,
+      "snapshot_ids": [
+        [
+          48,
+          "vllm-test/4962a3803c42d379a6976da0ccf67f1f0e17e9cc72d57c5080804866e5e6c2e1"
+        ]
       ]
     },
     {
@@ -354,6 +572,13 @@
       "block_hashes": [
         "f8d904340e7699f0e56074debe137e5c25c91fae8e2c20b77d0a34f9dd0aee23",
         "5c579410ecd94807db1dd87e335a1c9467b20bafbbc50f5d981e8abd9bfc1eaf"
+      ],
+      "snapshot_granularity": 600,
+      "snapshot_ids": [
+        [
+          600,
+          "vllm-test/5c579410ecd94807db1dd87e335a1c9467b20bafbbc50f5d981e8abd9bfc1eaf"
+        ]
       ]
     },
     {
@@ -371,6 +596,21 @@
         "351f10c51c199624768e861dab09dde15546a40eeaf80add7275c0501c033c8c",
         "8493ac9bc37e64cb8430441f79c882114a34c341d19a8c9656417102a3387bb5",
         "f60a875b5ea76b5d48f036138ee14ecd08c723e23756794bd57295cb229fe5a8"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/823175a0e66a40f5b0d974e2b9f9b3c2894e4555c53dbd6088602a23b41eb90e"
+        ],
+        [
+          20,
+          "vllm-test/351f10c51c199624768e861dab09dde15546a40eeaf80add7275c0501c033c8c"
+        ],
+        [
+          30,
+          "vllm-test/f60a875b5ea76b5d48f036138ee14ecd08c723e23756794bd57295cb229fe5a8"
+        ]
       ]
     },
     {
@@ -391,6 +631,21 @@
         "0cd5ba89d6850a7b0efe0b6615fa5dcab7777dc69614290430c31ee708142e3c",
         "90ec760108fb12b6c2be881ecae3a3a74ab4e8fb6d93e382f6aa1b839e402ca0",
         "5663159167f01a066ce2482a2155247542adaebe7eab0ed01f29d71317176693"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/2a6b9a8ce9937b57db421677b7ed6fa110438660da9c06aceb166444e3cf8da0"
+        ],
+        [
+          20,
+          "vllm-test/0cd5ba89d6850a7b0efe0b6615fa5dcab7777dc69614290430c31ee708142e3c"
+        ],
+        [
+          30,
+          "vllm-test/5663159167f01a066ce2482a2155247542adaebe7eab0ed01f29d71317176693"
+        ]
       ]
     },
     {
@@ -408,6 +663,21 @@
         "dd26988b757ea027a78a6ea74403c5926f126864301a30fdbe4c4d59c266ea7f",
         "f21321f2b5d3b43cdc43b10c86d7cb05053e2041987489f3b2aee320462d4873",
         "7acf3ac9e258df746a17015fc5b8aeac00511f599028d2b670fe20b2b92eaaa7"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/c99bd81e931ab2ffd35e2a9990cc0aef3c237591cc90820441b89faf1755a918"
+        ],
+        [
+          20,
+          "vllm-test/dd26988b757ea027a78a6ea74403c5926f126864301a30fdbe4c4d59c266ea7f"
+        ],
+        [
+          30,
+          "vllm-test/7acf3ac9e258df746a17015fc5b8aeac00511f599028d2b670fe20b2b92eaaa7"
+        ]
       ]
     },
     {
@@ -428,6 +698,21 @@
         "5473c762b8ea057df489bd23f3f8678e13799566ac80985e7132a888c73d63bd",
         "49e9bd622f10fd84bf318d1f21fd2e952503c50fb5be1655cc9a93c394a90482",
         "a01f56a47079cb79fa8d8edf9acf11aafbea3f417baf708b0fd06d5c64b75da9"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/c5e2dedb410e2a7661063e9f5e3027734dca589e7f27fd3bfbce7616ac56d04c"
+        ],
+        [
+          20,
+          "vllm-test/5473c762b8ea057df489bd23f3f8678e13799566ac80985e7132a888c73d63bd"
+        ],
+        [
+          30,
+          "vllm-test/a01f56a47079cb79fa8d8edf9acf11aafbea3f417baf708b0fd06d5c64b75da9"
+        ]
       ]
     },
     {
@@ -445,6 +730,21 @@
         "b4139498ecdcb5acd651e0fda8abd3cd3815379c8f77263f1f755d7a5065c9e8",
         "5c54ad3e1bcdb973d01ff5ca4a7a8a55d07e83cc0baa3011150af49bd8be3767",
         "a7f254fe782288d4a742c4fb9057e94edb970e8584c3e3b958baae0b259614ad"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/773c3ba2cfb414d212b313cee38840e6cdb0e8f4d28aed50194dfb99e5b7b573"
+        ],
+        [
+          20,
+          "vllm-test/b4139498ecdcb5acd651e0fda8abd3cd3815379c8f77263f1f755d7a5065c9e8"
+        ],
+        [
+          30,
+          "vllm-test/a7f254fe782288d4a742c4fb9057e94edb970e8584c3e3b958baae0b259614ad"
+        ]
       ]
     },
     {
@@ -465,6 +765,21 @@
         "3d1bc40af524f03d0d597715cc3fe9822b720a969837dd7e90d401837a59dc1c",
         "5f7da2ce93b3132b29675cc045d322435a5f0f78631836a8f98dff930c68de1e",
         "1f4d67a4d69c9d6b9ba2f374c6a84db0a81893195fdf527d9e7715c4b073aebf"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/c2f8cab4b889d484aa6a4c5c5fbd235222b0dd1054e13f9fe7a65510df5910f2"
+        ],
+        [
+          20,
+          "vllm-test/3d1bc40af524f03d0d597715cc3fe9822b720a969837dd7e90d401837a59dc1c"
+        ],
+        [
+          30,
+          "vllm-test/1f4d67a4d69c9d6b9ba2f374c6a84db0a81893195fdf527d9e7715c4b073aebf"
+        ]
       ]
     },
     {
@@ -482,6 +797,21 @@
         "c4ae8b9bc29e6d4a23dbe7ded0b3bdc5291193e56020c43803ccdf075fe3d04c",
         "2d551d04128267ea64a02e1d8d77d5df7e0b6a681c0d7b475b835aed5a06512e",
         "d172f715798145183e406ab09bb7aaaaa484aec2099653e192cc6ed94d14dbeb"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/a78e0618d987f8a9d0e28027611a726890df0d759c626d0ae2a1dd4244feb83c"
+        ],
+        [
+          20,
+          "vllm-test/c4ae8b9bc29e6d4a23dbe7ded0b3bdc5291193e56020c43803ccdf075fe3d04c"
+        ],
+        [
+          30,
+          "vllm-test/d172f715798145183e406ab09bb7aaaaa484aec2099653e192cc6ed94d14dbeb"
+        ]
       ]
     },
     {
@@ -502,6 +832,21 @@
         "550b2d3f46e9b89e01c8f3eaf3f9637fb86bf2ed9641d24cd35937934b32c0fc",
         "bd8707578b7be2ee143be3e2165eafb6cc6e092577ef2ab5216b7b45b1155007",
         "43ec7a88990016de65d464768e3265259c41c550b5af2a56360413db52e1894b"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/3ca41ac5336e878f02eeaf2d470d72e6b5291e03a1c8563e6e79d32880ab7583"
+        ],
+        [
+          20,
+          "vllm-test/550b2d3f46e9b89e01c8f3eaf3f9637fb86bf2ed9641d24cd35937934b32c0fc"
+        ],
+        [
+          30,
+          "vllm-test/43ec7a88990016de65d464768e3265259c41c550b5af2a56360413db52e1894b"
+        ]
       ]
     },
     {
@@ -518,6 +863,17 @@
         "70362d9102cb050b4accf4f0558d076d60eebb2d1367a1c32ade73598f629578",
         "28290effb9f23c528780b3430bf3f68da8c517e7086364774d3d8ab0b51dbb50",
         "d5d56edf84af5784f508a9157f1979425c3e491f1c1824abf0a9986c4307041e"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/f1d81991a4dbba087a7f051e64dfe029aac3f8b39f0d42cc45dc39c8e2a91619"
+        ],
+        [
+          20,
+          "vllm-test/28290effb9f23c528780b3430bf3f68da8c517e7086364774d3d8ab0b51dbb50"
+        ]
       ]
     },
     {
@@ -537,6 +893,17 @@
         "957dc13d51b2489fc56ce3744e5ba45bfb24eab4ba02f8665cc3841c184311b1",
         "e4b5d8d814a6146da674e40579dc2aa60329d540b47d5435dfc108094bf89944",
         "9d5d87932ca2c41207ecadc63d39c9335d48b84e6be33a64aa02453768624cb5"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/5e7fe7c71803c5d4c5c9af4cb45dd40b39f84f11f12030c271b6e7dbe5c3b7bc"
+        ],
+        [
+          20,
+          "vllm-test/e4b5d8d814a6146da674e40579dc2aa60329d540b47d5435dfc108094bf89944"
+        ]
       ]
     },
     {
@@ -553,6 +920,17 @@
         "f2a9ffd77b13a777998504e2ebcda27a964ee857964bfbce9f10aa3abdb28d25",
         "65541a79ee789b6f09e34a1619430402e6884bf2b1cfc04acb0e346baafb7e26",
         "798b35d9c87d9e14182d410b87757a5c90fd3b3054204af3b0a0e014646deb01"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/65f8d7ae0df13ce22ffe42343e0376664363cb41382f553263c79d3ab3aff18a"
+        ],
+        [
+          20,
+          "vllm-test/65541a79ee789b6f09e34a1619430402e6884bf2b1cfc04acb0e346baafb7e26"
+        ]
       ]
     },
     {
@@ -572,6 +950,17 @@
         "64c300bd2dd2c0eb8739dbc15aee77888bf2791fdd717b13592ff0f6dc762e92",
         "4a43f99d50833c3d1beacd5f5fd0e2de0c246f8ec4f6d5cbd86b35e306f3bbbf",
         "04ef0e5cc97bb4382dba452903f6af733972ff16582a1e6ca446269b52122d14"
+      ],
+      "snapshot_granularity": 10,
+      "snapshot_ids": [
+        [
+          10,
+          "vllm-test/e0f7590a34be191bbfd8f1ab89150a19508053dff39ee1d9544e5435604c1de3"
+        ],
+        [
+          20,
+          "vllm-test/4a43f99d50833c3d1beacd5f5fd0e2de0c246f8ec4f6d5cbd86b35e306f3bbbf"
+        ]
       ]
     }
   ]
