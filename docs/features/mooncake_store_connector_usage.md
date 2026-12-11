@@ -451,6 +451,17 @@ reset waits at most 60 seconds.
 - `store_pp_size` (int | list[int]): Layer ranges of Store objects for sharing
   one Store across PP sizes, as a PP size or per-range layer counts. See
   [Sharing one Store across PP sizes](#sharing-one-store-across-pp-sizes). Unset by default.
+- `enable_snapshot` (bool): Index stored prefixes as snapshots on the Mooncake
+  master, so a lookup (or a router, via the master's `POST /snapshot/match`) checks
+  a few snapshot ids instead of every block key, and only the matched snapshot is
+  leased. What is saved and when is unchanged. Needs a Mooncake build with the
+  snapshot API for both the Python package and the master; for hybrid models, start
+  the master with `--snapshot_pending_timeout_ms=10000`. Default: `false`.
+- `snapshot_model_key` (str): Name routers use to match this model's snapshots.
+  Default: the served model name.
+- `snapshot_kv_unit_tokens` (int): With `enable_snapshot` on a full-attention model,
+  tokens between committed snapshots (a multiple of the snapshot granularity).
+  Default: `2048`.
 
 #### Automatic cache prefix
 
