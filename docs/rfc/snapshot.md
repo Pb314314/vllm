@@ -8,6 +8,7 @@ Make the **resumable prefix** ("snapshot") the unit of KV cache reuse and evicti
 - **snapshot id(m)** = namespace + chained block hash of the tokens before `m`. Same prefix ⇒ same id, with no coordination or allocator.
 - The only thing that crosses layers is this id (plus the position `m`).
 - Routers learn what each instance holds from **snapshot events**, not per-block KV events: one event per snapshot, enough for KV-aware routing.
+- So **before dispatch the router knows, per instance, both hits**: the HBM hit (snapshot events / dispatch table) and the Mooncake hit (one match RPC on the same ids), so uncached tokens `u = L − max(m_hbm, m_remote)`. This is a routing estimate; the engine still verifies and reports the actual `hit {hbm, remote}`.
 
 This RFC asks for agreement on the **engine-facing contract** (PR #45). Everything else (connector, router, HBM mode) builds on it and can land independently.
 
