@@ -3,7 +3,7 @@
 import enum
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 
@@ -292,4 +292,9 @@ class SchedulerInterface(ABC):
         return None
 
     def get_kv_event_publisher_config(self) -> "KVEventsConfig | None":
+        return None
+
+    def get_snapshot_layout(self) -> dict[str, Any] | None:
+        """The `GET /snapshot/layout` body, or None if the engine has no
+        snapshots (see `get_snapshot_layout` in `vllm.v1.core.prefix_snapshot`)."""
         return None

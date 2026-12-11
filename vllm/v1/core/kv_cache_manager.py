@@ -15,6 +15,7 @@ from vllm.v1.core.kv_cache_coordinator import (
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
+from vllm.v1.core.prefix_snapshot import next_snapshot_epoch
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
@@ -161,6 +162,9 @@ class KVCacheManager:
         # this comment because when the log stats is enabled there are still
         # potential configs we could expose in the future.
         self.prefix_cache_stats = PrefixCacheStats() if collect_stats else None
+        # Changes whenever the cached prefixes are dropped, so that routers
+        # can tell which snapshots they saw are gone.
+        self.prefix_cache_epoch = next_snapshot_epoch()
 
         self.coordinator = get_kv_cache_coordinator(
             kv_cache_config=kv_cache_config,
@@ -771,6 +775,8 @@ class KVCacheManager:
             False otherwise.
 
         """
+        # Before the check: a failed reset may have cleared some groups' pools.
+        self.prefix_cache_epoch = next_snapshot_epoch(self.prefix_cache_epoch)
         if not self.coordinator.reset_prefix_cache():
             return False
         if self.collect_stats:
