@@ -508,7 +508,18 @@ def test_match_equals_main_finder(hybrid: bool, seed: int):
             ]
             hints = [(hit, "resolved")] if hit else []
             hints += [(p, "deeper") for p in path if p < hit]
-            hints += [(p, "fallback") for p in range(g, top + 1, g) if p not in path]
+            for p in range(g, top + 1, g):
+                if p in path:
+                    continue
+                # A hinted node without a state walks back to the nearest
+                # ancestor with one (Mooncake's `walked`), then searches deeper.
+                node = index.nodes.get(hashes[p // BS - 1])
+                while node is not None and (node.position == p or not node.state):
+                    node = node.parent
+                if node is None:
+                    hints.append((p, "fallback"))
+                else:
+                    hints.append((p, "deeper" if hit > node.position else "walked"))
             for position, hint_used in hints:
                 request.snapshot = SnapshotRequest(hint=position, hint_ignored=False)
                 _, hit_with_hint, _ = coordinator.find_longest_cache_hit(
@@ -559,27 +570,50 @@ def _report(scheduler: Scheduler, tokens: list[int], position: int, **kwargs) ->
 
 
 def test_report_carries_the_lookup_s_hint_outcome():
-    """A hybrid hint at a position without a state falls back to a full
-    search, which finds a deeper state: the report says `fallback` (as the
-    Mooncake master does), not `deeper` as comparing the hit with the hint
-    would."""
+    """The report labels the hint as the Mooncake master does: a hinted
+    snapshot that lost its state is `walked` back to its nearest ancestor
+    with a state, or `deeper` if a deeper state is found; with no such
+    ancestor (or no node at all) it is `fallback`, even when a deeper state
+    is hit. Comparing the hit with the hint would say `fallback` or `deeper`
+    instead."""
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=64)
     _enable_reports(scheduler)
-    g = _index(scheduler).g
-    prompt = list(range(3 * g + g // 2))
-    _run(scheduler, _request(prompt))
-    tokens = prompt + list(range(1000, 1000 + 2 * g))
-    assert _report(scheduler, tokens, g)["hit"] == {
+    pool = scheduler.kv_cache_manager.block_pool
+    index = _index(scheduler)
+    g = index.g
+    prompt = list(range(4 * g + g // 2))
+    # Chain g -> 2g -> 4g; a fork from g makes 2g the least recently used.
+    for n in (g + g // 2, 2 * g + g // 2, len(prompt)):
+        _run(scheduler, _request(prompt[:n]))
+    _run(scheduler, _request(prompt[:g] + [9000] * (g + g // 2)))
+    n2 = index.nodes[_request(prompt).block_hashes[2 * g // BS - 1]]
+    assert n2.position == 2 * g and n2.children
+    held = _pop_uncached(scheduler)
+    held += pool.get_new_blocks(1)
+    assert n2.alive and n2.state is None
+    pool.free_blocks(held)
+
+    def hit(tokens: list[int], hint: int) -> dict:
+        return _report(scheduler, tokens, hint)["hit"]
+
+    assert hit(prompt + [1] * g, 2 * g) == {
+        "hbm": 4 * g,
+        "remote": 0,
+        "hint_used": "deeper",
+    }
+    assert hit(prompt[: 3 * g] + [2] * g, 2 * g) == {
+        "hbm": g,
+        "remote": 0,
+        "hint_used": "walked",
+    }
+    other = list(range(5000, 5000 + 3 * g + g // 2))
+    _run(scheduler, _request(other))
+    assert hit(other + [3] * g, g) == {
         "hbm": 3 * g,
         "remote": 0,
         "hint_used": "fallback",
     }
-    fork = prompt + list(range(2000, 2000 + 2 * g))
-    assert _report(scheduler, fork, 3 * g)["hit"] == {
-        "hbm": 3 * g,
-        "remote": 0,
-        "hint_used": "resolved",
-    }
+    assert hit(other + [4] * g, 3 * g)["hint_used"] == "resolved"
 
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])

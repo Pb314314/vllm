@@ -181,6 +181,15 @@ class SnapshotIndex:
             best = ok(h)
             used = "resolved" if best is not None else "fallback"
             lo = h if best is not None else 0
+            if best is None:
+                # As the Mooncake master: a hinted snapshot that lost its
+                # state walks back to the nearest ancestor with a state.
+                node = self.nodes.get(self._key(block_hashes, h * g))
+                node = node.parent if node is not None else None
+                while node is not None and not self._resumable(node):
+                    node = node.parent
+                if node is not None:
+                    lo, best, used = node.position // g, node, "walked"
         start = lo
         if not self.hybrid:
             # Downward-closed along the path: gallop, then bisect.
@@ -200,7 +209,7 @@ class SnapshotIndex:
                 if (node := ok(k)) is not None:
                     lo, best = k, node
                     break
-        if used == "resolved" and lo > start:
+        if used in ("resolved", "walked") and lo > start:
             used = "deeper"
         return best, used
 
