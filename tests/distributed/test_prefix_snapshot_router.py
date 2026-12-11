@@ -269,42 +269,35 @@ def test_instance_without_snapshots_gets_no_hint():
     assert (a.hint, a.dispatch, a.m_hbm) == (None, (0, ""), 0)
 
 
-def test_dispatch_position_stops_before_lookahead():
-    """A prompt of at most `lookahead` tokens dispatches nothing, and the
-    last block is expected only once its lookahead tokens exist."""
-    layout = replace(LAYOUT, lookahead=3)
-    dispatcher = SnapshotDispatcher()
-    dispatcher.set_instance("a", layout=layout.to_json(epoch=1))
-    for n, position in ((1, 0), (2, 0), (G + 2, 0), (G + 3, G)):
-        prompt = list(range(n))
-        (a,) = asyncio.run(dispatcher.advise(prompt))
-        expected = snapshot_id(
-            layout.namespace, prompt_block_hashes(prompt, layout), position, G
-        )
-        assert a.dispatch == (position, expected)
-
-
 @pytest.mark.parametrize(
-    "lookahead, n, position",
-    [(0, 4 * G, 4 * G), (1, 4 * G + 1, 4 * G), (1, 4 * G, 0), (2, 4 * G, 3 * G)],
+    "resume, lookahead, n, position",
+    [
+        ("kv_prefix", 3, 1, 0),
+        ("kv_prefix", 3, 2, 0),
+        ("kv_prefix", 3, G + 2, 0),
+        ("kv_prefix", 3, G + 3, G),
+        ("state", 0, 4 * G, 4 * G),
+        ("state", 1, 4 * G + 1, 4 * G),
+        ("state", 1, 4 * G, 0),
+        ("state", 2, 4 * G, 3 * G),
+    ],
 )
-def test_state_dispatch_is_the_state_the_engine_saves(
-    lookahead: int, n: int, position: int
+def test_dispatch_is_the_snapshot_the_engine_saves(
+    resume: str, lookahead: int, n: int, position: int
 ):
-    """A hybrid engine saves the prompt's state at `floor_g(n)` with lookahead
-    <= 1, else at `floor_g(n - lookahead)`. With lookahead 1 and `n` on the
-    grid its id needs the first generated token, so the router records
-    nothing rather than a state a grid step earlier that no engine has."""
-    layout = replace(LAYOUT, resume="state", lookahead=lookahead)
+    """A prompt of at most `lookahead` tokens dispatches nothing, and the
+    last block is expected only once its lookahead tokens exist. A hybrid
+    engine saves the prompt's state at `floor_g(n)` with lookahead <= 1, else
+    at `floor_g(n - lookahead)`. With lookahead 1 and `n` on the grid its id
+    needs the first generated token, so the router records nothing rather
+    than a state a grid step earlier that no engine has."""
+    layout = replace(LAYOUT, resume=resume, lookahead=lookahead)
     dispatcher = SnapshotDispatcher()
     dispatcher.set_instance("a", layout=layout.to_json(epoch=1))
     prompt = list(range(n))
     (a,) = asyncio.run(dispatcher.advise(prompt))
     hashes = prompt_block_hashes(prompt, layout)
-    assert a.dispatch == (
-        position,
-        snapshot_id(layout.namespace, hashes, position, G),
-    )
+    assert a.dispatch == (position, snapshot_id(layout.namespace, hashes, position, G))
 
 
 class FakeEngine:

@@ -199,6 +199,7 @@ async def handle(request: web.Request) -> web.StreamResponse:
                 return line
 
             rewrite = unsent is not None and upstream.status == 200
+            collect = decode is None and upstream.status == 200
             pending = b""
             async for chunk in upstream.content.iter_any():
                 *lines, pending = (pending + chunk).split(b"\n")
@@ -206,11 +207,11 @@ async def handle(request: web.Request) -> web.StreamResponse:
                     await response.write(b"".join(add_report(x) + b"\n" for x in lines))
                 else:
                     await response.write(chunk)
-                if decode is None and upstream.status == 200:
+                if collect:
                     reports += filter(None, map(snapshot_report, lines))
             if rewrite:
                 await response.write(add_report(pending))
-            if decode is None and upstream.status == 200:
+            if collect:
                 reports += filter(None, [snapshot_report(pending)])
     finally:
         target.load -= booked
