@@ -444,17 +444,3 @@ class SnapshotCommit:
     parent: int
     positions: list[int]
     block_hashes: Sequence[BlockHash]
-    # Wall time its last save job was created (experiments only).
-    created: float = 0.0
-
-
-def latency_summary(name: str, secs: list[float]) -> dict[str, float]:
-    """p50 / p99 / p99.9 / max of `secs` in ms (experiments only)."""
-    if not secs:
-        return {}
-    secs = sorted(secs)
-    quantiles = (("p50", 0.5), ("p99", 0.99), ("p999", 0.999), ("max", 1.0))
-    return {
-        f"{name}_{label}_ms": round(secs[int(q * (len(secs) - 1))] * 1e3, 3)
-        for label, q in quantiles
-    }

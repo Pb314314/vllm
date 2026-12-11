@@ -1,14 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Snapshot mode of MooncakeStoreConnector (`VLLM_MOONCAKE_STORE_SNAPSHOT=1`).
+"""Snapshot mode of MooncakeStoreConnector (`"enable_snapshot": true`).
 
 The `real_store` tests need a Mooncake master with the snapshot API at
 `VLLM_TEST_MC_SNAP_MASTER=host:port` and its Python package on `PYTHONPATH`.
 """
 
-import collections
 import os
-import time
 import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -55,11 +53,6 @@ from vllm.v1.request import RequestStatus
 
 TABLES = ([1, 2, 3, 4, 5], [0, 7, 8, 9, 10])
 FULL_TABLES = ([1, 2, 3, 4, 5],)
-
-
-@pytest.fixture(autouse=True)
-def _commit_every_position(monkeypatch):
-    monkeypatch.setenv("VLLM_MC_SNAP_COMMIT_EVERY_CHUNK", "1")
 
 
 def _scheduler(*, snapshot=True, hit=0, full_attention=False, kv_unit=2048):
@@ -148,22 +141,18 @@ def _prefill(scheduler, tables=TABLES):
     return first, second
 
 
-@pytest.mark.parametrize("every_position", [True, False])
-def test_hybrid_commits_the_stored_states(monkeypatch, every_position):
+def test_hybrid_commits_the_stored_states():
     """Each stored chunk-end state is committed once its job finished on every
-    rank, or only the deepest one once the prompt is stored."""
-    monkeypatch.setenv("VLLM_MC_SNAP_COMMIT_EVERY_CHUNK", str(int(every_position)))
+    rank, chained onto the previous one."""
     scheduler = _scheduler()
     first = _step(scheduler, 0, 32, offers=[(1, 7, 32)])
     assert not _step(scheduler).snapshot_commits
     _done(scheduler, first)
     second = _step(scheduler, 32, 38, offers=[(1, 9, 64)])
-    assert _chains(second) == ([(0, [32])] if every_position else [])
+    assert _chains(second) == [(0, [32])]
     _done(scheduler, second)
     last = _step(scheduler, done=True)
-    assert _chains(last) == ([(32, [64])] if every_position else [(0, [64])])
-    stats = scheduler._snapshot_stats
-    assert stats["missed_positions"] == (0 if every_position else 1)
+    assert _chains(last) == [(32, [64])]
     assert not scheduler._snapshot_reqs and not scheduler.has_pending_push_work()
 
 
@@ -206,9 +195,9 @@ def test_finish_retires_the_request_after_its_jobs(job_in_flight):
 
 def test_chain_starts_at_the_store_hit():
     scheduler = _scheduler(hit=32)
-    _prefill(scheduler)
-    commits = scheduler._snapshot_stats["commit_positions"]
-    assert commits == 1 and scheduler._snapshot_reqs["req-0"].parent == 64
+    _, second = _prefill(scheduler)
+    assert not second.snapshot_commits
+    assert _chains(_step(scheduler)) == [(32, [64])]
 
 
 def test_full_attention_commits_units_and_the_prompt_end():
@@ -230,16 +219,9 @@ def test_full_attention_prompt_shorter_than_a_unit():
     assert _chains(_step(scheduler)) == [(0, [64])]
 
 
-def test_block_floored_junction_is_committed():
-    scheduler = _scheduler()
-    scheduler._snapshot_reqs["req-0"].junction = 32
-    _prefill(scheduler)
-    assert scheduler._snapshot_stats["junction_commits"] == 1
-
-
 def test_sub_block_state_stays_in_hbm():
     """A state the core offers off the block grid (an exact shared-prefix
-    junction) has no stored KV ending there: no node, and not missed."""
+    junction) has no stored KV ending there: no node."""
     scheduler = _scheduler()
     scheduler._snapshot_granularity = 8
     meta = _step(scheduler, 0, 40, offers=[(1, 8, 40)])
@@ -247,7 +229,6 @@ def test_sub_block_state_stays_in_hbm():
     _done(scheduler, meta)
     _done(scheduler, _step(scheduler, 40, 30, offers=[(1, 9, 64)]))
     assert _chains(_step(scheduler, done=True)) == [(0, [64])]
-    assert scheduler._snapshot_stats["missed_positions"] == 0
 
 
 def _replay(snapshot):
@@ -292,7 +273,7 @@ def test_snapshot_mode_keeps_the_save_path():
         dbs = []
         for group_id in (0, 1):
             db = ChunkedTokenDatabase(
-                KeyMetadata("test-model", 0, 0, 0, 0, group_id=group_id),
+                KeyMetadata("test-model", 0, 0, 0, (0, 1), group_id=group_id),
                 chunk_size=16,
                 hash_block_size=16,
             )
@@ -310,29 +291,6 @@ def test_snapshot_mode_keeps_the_save_path():
 
     keys = put_keys(metas)
     assert keys and put_keys(snap_metas) == keys
-
-
-def test_match_counters_by_reason():
-    scheduler = _scheduler()
-    request = scheduler._unfinished_requests["req-0"][0]
-    for preemptions in (0, 1):
-        request.num_preemptions = preemptions
-        scheduler.get_num_new_matched_tokens(request, 0)
-    stats = scheduler._snapshot_stats
-    assert (stats["match_first"], stats["match_readmission"]) == (1, 1)
-    assert stats["match_preemption"] == 1
-
-
-def test_step_profile_tracks_pins():
-    scheduler = _scheduler()
-    meta = _step(scheduler, 0, 32, offers=[(1, 7, 32)])
-    assert scheduler._pinned_blocks == len(scheduler._pinned_saves[0][0])
-    _done(scheduler, meta)
-    assert scheduler._pinned_blocks == 0
-    assert scheduler._snapshot_prof["pin_jobs"] == 1
-    scheduler._snapshot_stats_logged = 0.0
-    _step(scheduler)
-    assert scheduler._snapshot_prof["steps"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -380,7 +338,7 @@ def _snapshot_worker(store, *, full_attention=False, ns="ns"):
     worker.coord = MooncakeStoreCoordinator(groups, 16, 4)
     worker.token_dbs = thread.token_databases
     worker._lookup_key_prefixes = tuple(
-        db.store_layout.lookup_key_prefixes([(0, 0, 0, 0)]) for db in worker.token_dbs
+        db.store_layout.lookup_key_prefixes([(0, 0, 0)]) for db in worker.token_dbs
     )
     worker.snapshot_mode = True
     worker._snapshot_namespace = ns
@@ -388,12 +346,6 @@ def _snapshot_worker(store, *, full_attention=False, ns="ns"):
     worker._snapshot_granularity = 4 if full_attention else 16
     worker._snapshot_resume = "kv_prefix" if full_attention else "state"
     worker._snapshot_hash_identity = {"hash_algo": "sha256", "none_hash": bytes(32)}
-    worker._snapshot_stats = collections.Counter()
-    worker._snapshot_stats_logged = time.monotonic()
-    worker._snapshot_match_secs = []
-    worker._snapshot_commit_secs = []
-    worker._snapshot_build_secs = []
-    worker._snapshot_delay_secs = []
     return worker
 
 
@@ -406,9 +358,7 @@ def test_commit_names_the_stored_kv_and_states():
     store.snapshot_commit_batch.return_value = [0, 0]
     worker = _snapshot_worker(store)
     hashes = _hashes()
-    worker._commit_snapshots(
-        [SnapshotCommit("req-a", 16, [32, 48], hashes[:12], time.time())]
-    )
+    worker._commit_snapshots([SnapshotCommit("req-a", 16, [32, 48], hashes[:12])])
     (nodes,) = store.snapshot_commit_batch.call_args.args
 
     def node_id(n):
@@ -429,7 +379,6 @@ def test_commit_names_the_stored_kv_and_states():
         worker._snapshot_keys(1, 32, hashes),
         worker._snapshot_keys(1, 48, hashes),
     ]
-    assert len(worker._snapshot_delay_secs) == 2
 
 
 def test_full_attention_nodes_split_one_mask():
@@ -466,16 +415,18 @@ def test_lookup_answers_from_snapshot_match(error):
     assert store.snapshot_register.call_count == (2 if error == -1801 else 0)
 
 
-def test_latencies_are_logged_per_minute():
+def test_a_master_rejecting_the_namespace_fails_at_startup():
+    """A master without the snapshot API would otherwise cache nothing."""
     store = MagicMock()
-    store.snapshot_match.return_value = {"error": 0, "m_tokens": 16}
-    store.snapshot_commit_batch.return_value = [0]
+    store.snapshot_register.return_value = -1
     worker = _snapshot_worker(store)
-    worker._snapshot_lookup(40, [b"h" * 32] * 8)
-    worker._commit_snapshots([SnapshotCommit("req-a", 0, [16], _hashes(), 1.0)])
-    worker._snapshot_stats_logged = 0.0
-    worker._maybe_log_snapshot_stats()
-    assert worker._snapshot_match_secs == worker._snapshot_delay_secs == []
+    worker._kv_cache_config = SimpleNamespace(cache_hit_alignment_tokens=None)
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(prefix_caching_hash_algo="sha256_cbor"),
+        model_config=SimpleNamespace(served_model_name="model"),
+    )
+    with pytest.raises(RuntimeError, match="rejected snapshot_register"):
+        worker._init_snapshot_mode(vllm_config, {})
 
 
 # ---------------------------------------------------------------------------
@@ -530,7 +481,7 @@ def test_real_master_commit_and_match(real_store):
     missing = worker._snapshot_keys(0, 20, hashes)[0]
     _store_positions(worker, hashes, [32], skip={missing})
     worker._commit_snapshots([SnapshotCommit("r", 16, [32], hashes)])
-    assert lookup() == 16 and worker._snapshot_stats["failed_positions"] == 1
+    assert lookup() == 16
     _store_positions(worker, hashes, [32])
     worker._commit_snapshots([SnapshotCommit("r", 16, [32], hashes)])
     assert lookup() == 32

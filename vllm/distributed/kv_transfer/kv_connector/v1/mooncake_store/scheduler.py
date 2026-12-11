@@ -5,13 +5,10 @@
 # (vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/).
 """Scheduler-side logic for MooncakeStoreConnector."""
 
-import time
-from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
-from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
@@ -25,7 +22,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     ReqMeta,
     RequestTracker,
     SnapshotCommit,
-    latency_summary,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
     LookupKeyClient,
@@ -130,7 +126,6 @@ class _SnapshotJob(NamedTuple):
     tail_end: int
     states: list[tuple[int, int]]
     prompt_done: bool
-    created: float
 
 
 @dataclass
@@ -140,9 +135,6 @@ class _SnapshotReq:
     block_hashes: Sequence[BlockHash]
     # Deepest committed or matched position: the next chain's parent.
     parent: int = 0
-    # Store hit at the last match; resumable positions past it are counted.
-    start: int = 0
-    junction: int = 0
     kv_end: int = 0
     tails: set[int] = field(default_factory=set)
     # Position -> state groups stored there.
@@ -150,16 +142,12 @@ class _SnapshotReq:
     jobs: set[int] = field(default_factory=set)
     prompt_done: bool = False
     finished: bool = False
-    created: float = 0.0
-    seen: set[int] = field(default_factory=set)
-    committed: set[int] = field(default_factory=set)
 
 
 class MooncakeStoreScheduler:
     """Scheduler-side component for MooncakeStoreConnector."""
 
     snapshot_mode = False
-    _pinned_blocks = 0
 
     def __init__(
         self,
@@ -243,7 +231,7 @@ class MooncakeStoreScheduler:
         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
         self._finished_lookahead_metas: dict[str, ReqMeta] = {}
 
-        if envs.VLLM_MOONCAKE_STORE_SNAPSHOT:
+        if kvc_extra_config.get("enable_snapshot", False):
             self._init_snapshot_mode(
                 kv_cache_config,
                 int(kvc_extra_config.get("snapshot_kv_unit_tokens", 2048)),
@@ -265,21 +253,9 @@ class MooncakeStoreScheduler:
                 f"the snapshot granularity {self._snapshot_granularity}"
             )
         self._snapshot_unit = kv_unit_tokens
-        # Commit as positions are stored (else the deepest, once the prompt is).
-        self._snapshot_interim = envs.VLLM_MC_SNAP_COMMIT_EVERY_CHUNK
         self._snapshot_reqs: dict[str, _SnapshotReq] = {}
         self._snapshot_jobs: dict[int, _SnapshotJob] = {}
         self._snapshot_commits: list[SnapshotCommit] = []
-        self._snapshot_stats: Counter[str] = Counter()
-        self._snapshot_stats_logged = time.monotonic()
-        # Per request: its preemption count at its last match; requests matched
-        # in the current stats minute.
-        self._snapshot_matched: dict[str, int] = {}
-        self._snapshot_matched_reqs: set[str] = set()
-        self._snapshot_prof = self._new_snapshot_prof()
-        self._snapshot_last_step = 0.0
-        self._pin_started: dict[int, float] = {}
-        self._pin_tables: dict[int, list[list[int]]] = {}
 
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         self._gpu_block_pool = gpu_block_pool
@@ -333,9 +309,7 @@ class MooncakeStoreScheduler:
             return None, False
         num_external_hit_tokens = lookup_result.hit_length
         if self.snapshot_mode:
-            self._snapshot_matched_at(
-                request, num_external_hit_tokens, num_computed_tokens
-            )
+            self._snapshot_matched_at(request, num_external_hit_tokens)
 
         if num_external_hit_tokens < num_computed_tokens:
             need_to_allocate = 0
@@ -408,8 +382,6 @@ class MooncakeStoreScheduler:
         """Build connector metadata for this scheduler step."""
         if not self.snapshot_mode:
             return self._build_connector_meta(scheduler_output)
-        start = time.perf_counter()
-        nodes_before = self._snapshot_stats["commit_positions"]
         meta = self._build_connector_meta(scheduler_output)
         for req_id in scheduler_output.preempted_req_ids or ():
             if (rec := self._snapshot_reqs.get(req_id)) is not None:
@@ -427,9 +399,6 @@ class MooncakeStoreScheduler:
                 rec.finished = True
                 self._snapshot_maybe_retire(req_id, rec)
         meta.snapshot_commits, self._snapshot_commits = self._snapshot_commits, []
-        self._snapshot_profile_step(
-            start, self._snapshot_stats["commit_positions"] - nodes_before
-        )
         return meta
 
     def _build_connector_meta(
@@ -710,8 +679,6 @@ class MooncakeStoreScheduler:
                 continue
             self._pinned_saves[store_job_id] = (block_ids, self._num_workers)
             pool.touch([pool.blocks[block_id] for block_id in block_ids])
-            if self.snapshot_mode:
-                self._snapshot_profile_pin(store_job_id, block_ids, req_meta.block_ids)
 
     def register_finished_lookahead_save(
         self,
@@ -826,10 +793,6 @@ class MooncakeStoreScheduler:
         self._next_store_job_id += 1
         self._pinned_saves[store_job_id] = (pinned_block_ids, self._num_workers)
         pool.touch([pool.blocks[block_id] for block_id in pinned_block_ids])
-        if self.snapshot_mode:
-            self._snapshot_profile_pin(
-                store_job_id, pinned_block_ids, req_meta.block_ids
-            )
 
         req_meta.store_job_id = store_job_id
         self._finished_partial_tail_metas[request.request_id] = req_meta
@@ -929,7 +892,6 @@ class MooncakeStoreScheduler:
             )
             del self._pinned_saves[store_job_id]
             if self.snapshot_mode:
-                self._snapshot_profile_release(store_job_id, block_ids)
                 self._snapshot_job_done(store_job_id)
             # Tail-first, as elsewhere, so the shared prefix is evicted last.
             pool.free_blocks(pool.blocks[bid] for bid in reversed(block_ids))
@@ -947,40 +909,15 @@ class MooncakeStoreScheduler:
             self.snapshot_mode and bool(self._snapshot_commits)
         )
 
-    def _snapshot_matched_at(self, request: Request, hit: int, local_hit: int) -> None:
+    def _snapshot_matched_at(self, request: Request, hit: int) -> None:
         """Start (or restart, after preemption) the request's chain at its
         store hit."""
         rid = request.request_id
         if (rec := self._snapshot_reqs.get(rid)) is None:
             rec = self._snapshot_reqs[rid] = _SnapshotReq(request.block_hashes)
         else:
-            self._snapshot_count_missed(rec)
-            rec.seen.clear()
-            rec.committed.clear()
             rec.finished = False
-        rec.parent = rec.start = hit
-        junction = getattr(request, "shared_prefix_boundary", 0)
-        rec.junction = junction // self._block_size * self._block_size
-        preemptions = request.num_preemptions
-        last = self._snapshot_matched.get(rid)
-        reason = (
-            "first"
-            if last is None
-            else "preemption"
-            if preemptions > last
-            else "readmission"
-        )
-        self._snapshot_stats[f"match_{reason}"] += 1
-        self._snapshot_matched[rid] = preemptions
-        self._snapshot_matched_reqs.add(rid)
-        logger.info(
-            "Mooncake snapshot req: req=%s n=%d m_eng=%d v=%d t=%.3f",
-            rid,
-            request.num_tokens,
-            hit,
-            local_hit,
-            time.time(),
-        )
+        rec.parent = hit
 
     def _snapshot_record_job(self, req_meta: ReqMeta) -> None:
         assert req_meta.store_job_id is not None
@@ -1002,7 +939,6 @@ class MooncakeStoreScheduler:
             [(p.group_id, p.num_tokens) for p in puts if p.group_id in state_groups],
             prompt_len is not None
             and (req_meta.completed_token_len or 0) >= prompt_len,
-            time.time(),
         )
         rec.jobs.add(req_meta.store_job_id)
         if len(req_meta.block_hashes) > len(rec.block_hashes):
@@ -1019,13 +955,7 @@ class MooncakeStoreScheduler:
         for group_id, position in job.states:
             rec.states.setdefault(position, set()).add(group_id)
         rec.prompt_done |= job.prompt_done
-        rec.created = job.created
-        positions = self._snapshot_positions(rec)
-        rec.seen.update(positions)
-        if self._snapshot_interim:
-            self._snapshot_commit(job.req_id, rec, positions)
-        elif rec.prompt_done and not rec.jobs:
-            self._snapshot_commit(job.req_id, rec, positions[-1:])
+        self._snapshot_commit(job.req_id, rec, self._snapshot_positions(rec))
         self._snapshot_maybe_retire(job.req_id, rec)
 
     def _snapshot_positions(self, rec: _SnapshotReq) -> list[int]:
@@ -1068,123 +998,13 @@ class MooncakeStoreScheduler:
                 rec.parent,
                 positions,
                 rec.block_hashes[: positions[-1] // self._hash_block_size],
-                rec.created,
             )
         )
         rec.parent = positions[-1]
-        rec.committed.update(positions)
-        self._snapshot_stats["commit_sent"] += 1
-        self._snapshot_stats["commit_positions"] += len(positions)
-        if rec.junction in positions:
-            self._snapshot_stats["junction_commits"] += 1
 
     def _snapshot_maybe_retire(self, req_id: str, rec: _SnapshotReq) -> None:
-        if not rec.finished or rec.jobs:
-            return
-        if not self._snapshot_interim:
-            self._snapshot_commit(req_id, rec, self._snapshot_positions(rec)[-1:])
-        self._snapshot_count_missed(rec)
-        del self._snapshot_reqs[req_id]
-        self._snapshot_matched.pop(req_id, None)
-
-    def _snapshot_count_missed(self, rec: _SnapshotReq) -> None:
-        """Count stored resumable positions no commit covers (a kv_prefix
-        node covers the positions below it)."""
-        top = max(rec.committed, default=0) if self._snapshot_kv_prefix else 0
-        missed = [p for p in rec.seen - rec.committed if p > top]
-        self._snapshot_stats["missed_positions"] += len(missed)
-        if rec.junction and rec.junction in missed:
-            self._snapshot_stats["junction_missed"] += 1
-
-    # Experiments only: per-minute profile of the scheduler step and pins.
-
-    @staticmethod
-    def _new_snapshot_prof() -> dict:
-        return {
-            "step": [],
-            "gap": [],
-            "steps": 0,
-            "nodes": 0,
-            "nodes_max": 0,
-            "pinned": 0,
-            "pinned_max": 0,
-            "pin_secs": 0.0,
-            "pin_jobs": 0,
-            "freed_at_release": 0,
-            "inversions": 0,
-        }
-
-    def _snapshot_profile_step(self, start: float, nodes: int) -> None:
-        prof = self._snapshot_prof
-        if len(prof["step"]) < 1 << 16:
-            prof["step"].append(time.perf_counter() - start)
-            if self._snapshot_last_step:
-                prof["gap"].append(start - self._snapshot_last_step)
-        self._snapshot_last_step = start
-        prof["steps"] += 1
-        prof["nodes"] += nodes
-        prof["nodes_max"] = max(prof["nodes_max"], nodes)
-        prof["pinned"] += self._pinned_blocks
-        prof["pinned_max"] = max(prof["pinned_max"], self._pinned_blocks)
-        if time.monotonic() - self._snapshot_stats_logged <= 60:
-            return
-        self._snapshot_stats_logged = time.monotonic()
-        self._snapshot_stats["match_requests"] = len(self._snapshot_matched_reqs)
-        self._snapshot_matched_reqs.clear()
-        steps = max(prof["steps"], 1)
-        logger.info(
-            "Mooncake snapshot stats: %s step(last min): %s",
-            dict(self._snapshot_stats),
-            {
-                **latency_summary("connector", prof["step"]),
-                **latency_summary("step_interval", prof["gap"]),
-                "nodes_per_step_mean": round(prof["nodes"] / steps, 3),
-                "nodes_per_step_max": prof["nodes_max"],
-                "pinned_blocks_mean": round(prof["pinned"] / steps, 1),
-                "pinned_blocks_max": prof["pinned_max"],
-                "pin_secs_mean": round(prof["pin_secs"] / max(prof["pin_jobs"], 1), 4),
-                "pin_jobs_released": prof["pin_jobs"],
-                "blocks_freed_by_pin_release": prof["freed_at_release"],
-                "pin_release_inversions": prof["inversions"],
-            },
-        )
-        self._snapshot_prof = self._new_snapshot_prof()
-
-    def _snapshot_profile_pin(
-        self,
-        store_job_id: int,
-        block_ids: list[int],
-        tables: Sequence[list[int]],
-    ) -> None:
-        self._pinned_blocks += len(block_ids)
-        self._pin_started[store_job_id] = time.monotonic()
-        self._pin_tables[store_job_id] = [
-            table
-            for group_id, table in enumerate(tables)
-            if group_id not in self._boundary_state_group_ids
-        ]
-
-    def _snapshot_profile_release(
-        self, store_job_id: int, block_ids: list[int]
-    ) -> None:
-        if (started := self._pin_started.pop(store_job_id, None)) is None:
-            return
-        pool = self._gpu_block_pool
-        assert pool is not None
-        prof = self._snapshot_prof
-        self._pinned_blocks -= len(block_ids)
-        prof["pin_secs"] += time.monotonic() - started
-        prof["pin_jobs"] += 1
-        freed = {bid for bid in block_ids if pool.blocks[bid].ref_cnt == 1}
-        prof["freed_at_release"] += len(freed)
-        # An inversion frees a block after a lower one of its table.
-        for table in self._pin_tables.pop(store_job_id):
-            first = next((i for i, b in enumerate(table) if b in freed), 0)
-            if any(
-                pool.blocks[b].ref_cnt == 0 for b in table[:first] if b != NULL_BLOCK_ID
-            ):
-                prof["inversions"] += 1
-                break
+        if rec.finished and not rec.jobs:
+            del self._snapshot_reqs[req_id]
 
     def reset_store(self) -> bool:
         """Trigger a global `remove_all(force=True)` on the Mooncake master.
