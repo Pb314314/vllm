@@ -1040,8 +1040,8 @@ class MooncakeStoreScheduler:
         """The request's `kv_transfer_params["snapshot"]` (see
         `vllm.v1.core.prefix_snapshot.snapshot_report`): `deepest` also
         covers the snapshots the request commits to the store, and a request
-        that resumed from the store short of its hint reports `walked` if the
-        master walked back to that snapshot from the evicted hinted one."""
+        that resumed from the store reports the master's `hint_used`, the
+        verdict of the probe that found its resume position."""
         assert request.snapshot is not None
         report = snapshot_report(
             request.snapshot,
@@ -1050,15 +1050,10 @@ class MooncakeStoreScheduler:
             self._snapshot_layout,
             epoch,
         )
-        hit = report["hit"]
         rec = self._snapshot_reqs.get(request.request_id)
-        if (
-            hit["hint_used"] == "fallback"
-            and request.snapshot.num_remote_tokens
-            and rec is not None
-            and rec.hint_used == "walked"
-        ):
-            hit["hint_used"] = "walked"
+        # Empty when the store match got no hint (see `_snapshot_hint`).
+        if request.snapshot.num_remote_tokens and rec is not None and rec.hint_used:
+            report["hit"]["hint_used"] = rec.hint_used
         return report
 
     def _snapshot_positions(self, rec: _SnapshotReq) -> list[int]:

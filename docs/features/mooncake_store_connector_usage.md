@@ -459,6 +459,9 @@ reset waits at most 60 seconds.
   capacity-only `kv_consumer`. See [Snapshot mode](#snapshot-mode).
   Default: `false`.
 - `snapshot_model_key` (str): Name routers use to match this model's snapshots.
+  The master allows one hash identity per model key, so an engine whose hash
+  parameters differ from another one's under the same key (e.g. another
+  `--block-size`) logs a warning and can be matched only under its namespace.
   Default: the served model name.
 - `snapshot_kv_unit_tokens` (int): With `enable_snapshot` on a full-attention model,
   tokens between snapshot nodes committed while a request runs (a positive
@@ -486,6 +489,12 @@ registered under it.
       finished (decode blocks with `save_decode_cache`). Every stored block in
       between is resumable inside a node, so once a request finished, the
       blocks main stores for it are resumable.
+    - Without `save_decode_cache` the store, as on main, holds no decode
+      tokens, while the engine's prefix cache keeps them (full attention: the
+      decode blocks; hybrid: the last state the decode crossed). A follow-up
+      turn can then hit deeper in HBM than in the store, by up to the previous
+      turn's output length. With `save_decode_cache` both hold the same
+      positions.
 - A request's `snapshot_hint` position is the `hint_position` of the engine's
   match once it passes the checks of
   [Prefix Snapshots for Routers](prefix_snapshots.md) other than the epoch: the
@@ -508,16 +517,38 @@ registered under it.
   the deepest snapshot the master has for the request.
 - The response's `snapshot` report covers the store: `deepest` is also at least the
   last position this request commits to the master (commits are asynchronous, so
-  it may not be there yet), `hit.remote` counts the tokens loaded from the store,
-  and `hit.hint_used` is `walked` instead of `fallback` when the request resumed
-  from the store short of its hint because the hinted snapshot was evicted and
-  the master found a shorter one along its parents.
+  it may not be there yet), and `hit.remote` counts the tokens loaded from the
+  store. When the request loaded tokens from the store, `hit.hint_used` is the
+  master's verdict for its match, as a router matching the same prompt gets it:
+  `resolved`, `walked` (the hinted snapshot was evicted and the master found an
+  ancestor), `deeper` (a deeper snapshot than the resolved or walked one, which
+  after a walk can still be short of the hint) or `fallback` (neither the hint
+  nor its ancestors are there; the search may still find a deeper one). This
+  also holds for a hint whose epoch is stale: only the engine's prefix cache
+  ignores it. Otherwise `hit.hint_used` is the engine's (`ignored` for a stale
+  epoch).
+- `POST /reset_prefix_cache?reset_external=true` first drops this engine's
+  snapshots from the master (`snapshot_clear` of its namespace, queued commits
+  included), since `remove_all` keeps every object a snapshot references; the
+  reset fails if the master refuses. A reset without `reset_external` leaves the
+  store's snapshots matchable. The namespace has no weight version: after a
+  weight update, reset with `reset_external=true`.
 - Startup fails for a non-cryptographic `--prefix-caching-hash-algo` (`xxhash`,
   `xxhash_cbor`), which has no snapshot layout, and for a `cache_prefix`, which
   changes the store keys but not the snapshot namespace. For the same reason,
   instances that share a master and a namespace must use the same Store layout
   settings (`store_tp_size`, `enable_store_tp_lcm`, `store_chunk_size`,
-  `store_pp_size`).
+  `store_pp_size`): the master refuses to register a namespace for other store
+  keys, so an instance that differs fails at startup. If the master restarts
+  and another instance registers the namespace first, the instance that differs
+  logs an error and stops using snapshots (every lookup misses).
+- Startup fails for `kv_role` `kv_producer` or `kv_consumer`, i.e. the store as
+  the P/D transport, which is not tested with snapshots: a decode instance would
+  find the prefill instance's KV only once its commits reached the master, where
+  main's per-key lookup finds the stored keys. For disaggregated prefill, run the store as `kv_both` next to the
+  transfer connector on the prefill instance (`MultiConnector`, e.g. with
+  `NixlConnector` as `kv_producer`), or use the store as the transport without
+  `enable_snapshot`.
 - Startup also fails for models with sliding-window or chunked-local attention
   and no Mamba layers (e.g. gpt-oss, Gemma 3). Their snapshots resume at saved
   states, and the store commits snapshots only where it saves a Mamba state.

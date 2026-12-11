@@ -470,7 +470,10 @@ def get_store_snapshot_layout(
     changes the keys but not the namespace: deployments with different
     prefixes on one master would match each other's snapshots and then fail
     to load them. A `state` layout without Mamba groups (e.g. sliding-window
-    attention) has no saved state to commit snapshots at.
+    attention) has no saved state to commit snapshots at. The store as the
+    P/D transport (`kv_producer` / `kv_consumer`) is not supported: a decode
+    instance's lookups would wait for the prefill instance's commits instead
+    of finding its stored keys.
     """
     layout = get_snapshot_layout(vllm_config, kv_cache_config)
     if layout is None:
@@ -487,6 +490,14 @@ def get_store_snapshot_layout(
             "without Mamba layers"
         )
     assert vllm_config.kv_transfer_config is not None
+    kv_role = vllm_config.kv_transfer_config.kv_role
+    if kv_role != "kv_both":
+        raise ValueError(
+            f"enable_snapshot needs kv_role kv_both, not {kv_role}. For "
+            "disaggregated prefill, run the store as kv_both next to the "
+            "transfer connector on the prefill instance (MultiConnector), or "
+            "use the store as the transfer without enable_snapshot"
+        )
     extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
     if extra_config.get("cache_prefix"):
         raise ValueError(

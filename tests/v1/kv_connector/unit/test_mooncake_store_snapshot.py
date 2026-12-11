@@ -592,22 +592,26 @@ def test_store_match_gets_the_engine_validated_hint(hint, sent):
 
 
 @pytest.mark.parametrize(
-    "master_hit,master_hint_used,hint_used",
+    "hint,master_hit,master_hint_used,hint_used",
     [
+        (64, 64, "resolved", "resolved"),
         # The hinted snapshot was evicted; the master walked back to 32.
-        (32, "walked", "walked"),
-        # The values the contract defines from the hit, whatever the master says.
-        (64, "fallback", "resolved"),
-        (32, "", "fallback"),
+        (64, 32, "walked", "walked"),
+        # It walked back to 16, then found 32, still short of the hint.
+        (64, 32, "deeper", "deeper"),
+        # No snapshot at the hint and none along its parents; the search found
+        # one past it (snap/api's position comparison would say `deeper`).
+        (32, 48, "fallback", "fallback"),
+        # No verdict from the master (no hint frame): snap/api's comparison.
+        (64, 32, "", "fallback"),
     ],
 )
-def test_report_deepest_is_the_chain_tip_and_hint_used_the_contracts(
-    master_hit, master_hint_used, hint_used
+def test_report_deepest_is_the_chain_tip_and_hint_used_the_masters(
+    hint, master_hit, master_hint_used, hint_used
 ):
-    """`deepest` is the last position the request commits. `hint_used` keeps
-    the contract's meaning, and a request resumed from the store short of its
-    hint reports `walked` when the master walked back from the evicted hinted
-    snapshot, which the engine alone cannot tell from `fallback`."""
+    """`deepest` is the last position the request commits. A request resumed
+    from the store reports the master's `hint_used` as is, the same verdict
+    the master gives a router for that match."""
     prompt = list(range(70))
     client = _HintLookupClient(
         {"r1": MooncakeLookupResult(master_hit, hint_used=master_hint_used)}
@@ -616,17 +620,39 @@ def test_report_deepest_is_the_chain_tip_and_hint_used_the_contracts(
         True,
         [prompt, prompt],
         0,
-        hints=[{"position": 0}, {"position": 64}],
+        hints=[{"position": 0}, {"position": hint}],
         client=client,
         reset=True,
         load_async=False,
     )
-    assert client.hints == [0, 64]
+    assert client.hints == [0, hint]
     first, second = reports["r0"]["snapshot"], reports["r1"]["snapshot"]
     assert first["deepest"]["position"] == max(p for c in commits for p in c[2])
     assert first["hit"] == {"hbm": 0, "remote": 0, "hint_used": ""}
     assert second["deepest"] == first["deepest"]
     assert second["hit"] == {"hbm": 0, "remote": master_hit, "hint_used": hint_used}
+
+
+@pytest.mark.parametrize("master_hit", [0, 32])
+def test_stale_epoch_hint_reports_the_layer_that_resumed(master_hit):
+    """A hint from an older engine epoch is ignored by the HBM side but still
+    sent to the master: the report says `ignored` only when the store did not
+    serve the resume, and otherwise the master's verdict."""
+    client = _HintLookupClient(
+        {"r0": MooncakeLookupResult(master_hit, hint_used="resolved")}
+    )
+    *_, reports = _engine_run(
+        True,
+        [list(range(70))],
+        0,
+        hints=[{"position": 32, "epoch": 1}],
+        client=client,
+        load_async=False,
+    )
+    assert client.hints == [32]
+    hit = reports["r0"]["snapshot"]["hit"]
+    assert hit["remote"] == master_hit
+    assert hit["hint_used"] == ("resolved" if master_hit else "ignored")
 
 
 def test_report_deepest_covers_what_the_store_commits():
@@ -677,6 +703,18 @@ def test_capacity_only_instance_ignores_snapshot_mode():
     assert not scheduler.connector.connector_scheduler.snapshot_mode
 
 
+@pytest.mark.parametrize("kv_role", ["kv_producer", "kv_consumer"])
+def test_snapshot_mode_refuses_the_store_as_pd_transport(kv_role):
+    """A decode instance's snapshot lookup would miss the prefill instance's
+    stored KV until its commits land, where main's per-key lookup finds it:
+    snapshot mode runs only as kv_both (e.g. next to NIXL on a prefill
+    instance), and says so at startup."""
+    config = _engine_config(enable_snapshot=True)
+    config.kv_transfer_config.kv_role = kv_role
+    with pytest.raises(ValueError, match="kv_both"):
+        _engine_scheduler(config)
+
+
 def test_lookup_channel_carries_the_hint_and_its_use(monkeypatch):
     """The scheduler's lookup reaches worker rank 0 with the hint, and the
     master's `hint_used` comes back; without a hint the frames are main's."""
@@ -713,6 +751,44 @@ def test_lookup_channel_carries_the_hint_and_its_use(monkeypatch):
             server.thread.join(5)
             client.close()
             server.close()
+
+
+@pytest.mark.parametrize("clear_rc", [0, -1])
+def test_reset_drops_the_snapshot_namespace_before_remove_all(monkeypatch, clear_rc):
+    """`remove_all` keeps every object a snapshot references, so the external
+    reset first drops the engine's snapshots (and its queued commits);
+    a failed drop fails the reset."""
+    with tempfile.TemporaryDirectory(prefix="mc-", dir="/tmp") as rpc_dir:
+        monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
+        config = VllmConfig(
+            device_config=DeviceConfig("cpu"),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="MooncakeStoreConnector", kv_role="kv_both"
+            ),
+        )
+        store = MagicMock()
+        store.snapshot_clear.return_value = clear_rc
+        worker = _snapshot_worker(store)
+        worker.kv_send_thread = None
+        worker._start_snapshot_committer()
+        worker._snapshot_commit_queue.append(SnapshotCommit("r", 0, [16], []))
+        server = LookupKeyServer(worker, config)
+        client = LookupKeyClient(config)
+        try:
+            assert client.reset() == (clear_rc == 0)
+            assert not worker._snapshot_commit_queue
+            calls = [c[0] for c in store.mock_calls]
+            assert [c for c in calls if c in ("snapshot_clear", "remove_all")] == (
+                ["snapshot_clear", "remove_all"][: 2 if clear_rc == 0 else 1]
+            )
+            store.snapshot_clear.assert_called_once_with("ns")
+        finally:
+            server.running = False
+            client._request((b"stop",), time.monotonic() + 5)
+            server.thread.join(5)
+            client.close()
+            server.close()
+            worker._snapshot_committer.shutdown(wait=True)
 
 
 # ---------------------------------------------------------------------------
@@ -766,7 +842,7 @@ def _snapshot_worker(store, *, full_attention=False, ns="ns"):
     worker._snapshot_layout = _layout(
         4 if full_attention else 16, 4, full_attention=full_attention, ns=ns
     )
-    worker._snapshot_model_keys = (f"model-{ns}", ns)
+    worker._snapshot_model_key = f"model-{ns}"
     worker._snapshot_hash_identity = {"hash_algo": "sha256", "none_hash": bytes(32)}
     worker._kv_connector_stats_lock = threading.Lock()
     worker.kv_connector_stats = MooncakeStoreConnectorStats()
@@ -837,6 +913,7 @@ def test_lookup_answers_from_snapshot_match(error):
         "m_tokens": 16,
         "hint_used": "walked",
     }
+    store.snapshot_register.return_value = 0
     worker = _snapshot_worker(store)
     result = worker._snapshot_lookup(40, [b"h" * 32] * 8, hint_position=32)
     assert result == (
@@ -922,20 +999,64 @@ def test_commit_queue_drops_the_oldest_when_full(monkeypatch):
     assert [r["status"] for r in stats.data["snapshot_commit"]] == ["dropped"]
 
 
-def test_a_master_rejecting_the_namespace_fails_at_startup():
-    """A master without the snapshot API would otherwise cache nothing."""
-    store = MagicMock()
-    store.snapshot_register.return_value = -1
+def _init_snapshot_worker(store):
     worker = _snapshot_worker(store)
     worker._kv_cache_config = None
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(served_model_name="model")
     )
-    with (
-        patch(f"{WORKER}.get_store_snapshot_layout", return_value=_layout()),
-        pytest.raises(RuntimeError, match="rejected snapshot_register"),
-    ):
+    with patch(f"{WORKER}.get_store_snapshot_layout", return_value=_layout()):
         worker._init_snapshot_mode(vllm_config, {})
+    worker._snapshot_committer.shutdown(wait=True)
+    return worker
+
+
+def test_a_master_rejecting_the_namespace_fails_at_startup():
+    """A master without the snapshot API would otherwise cache nothing, and one
+    that gave the namespace to other store keys would answer with snapshots
+    this engine cannot load."""
+    store = MagicMock()
+    store.snapshot_register.return_value = -1802
+    with pytest.raises(RuntimeError, match="rejected snapshot_register"):
+        _init_snapshot_worker(store)
+    assert store.snapshot_register.call_args.args[:2] == ("ns", "ns")
+
+
+def test_a_model_key_conflict_only_warns():
+    """The master allows one hash identity per model key; an engine of the
+    same served model with another one (e.g. `--block-size`) still starts,
+    and its own lookups match under its namespace."""
+    store = MagicMock()
+    store.snapshot_register.side_effect = lambda model_key, *a, **k: (
+        0 if model_key == "ns" else -1802
+    )
+    with patch(f"{WORKER}.logger") as log:
+        worker = _init_snapshot_worker(store)
+    assert [c.args[:2] for c in store.snapshot_register.call_args_list] == [
+        ("ns", "ns"),
+        ("model", "ns"),
+    ]
+    assert log.warning.call_count == 1 and not log.error.called
+    store.snapshot_match.return_value = {"error": 0, "m_tokens": 16}
+    assert worker._snapshot_lookup(40, _hashes(8)).hit_length == 16
+    assert store.snapshot_match.call_args.args[0] == "ns"
+
+
+def test_a_namespace_lost_to_other_store_keys_turns_snapshots_off():
+    """After a master restart, another engine may register the namespace first
+    with other store keys: lookups and commits stop rather than load or offer
+    keys of another layout."""
+    store = MagicMock()
+    store.snapshot_register.return_value = 0
+    worker = _init_snapshot_worker(store)
+    store.snapshot_register.return_value = -1802
+    store.snapshot_match.return_value = {"error": -1801, "m_tokens": 0}
+    assert worker._snapshot_lookup(40, _hashes(8)).hit_length == 0
+    store.snapshot_match.return_value = {"error": 0, "m_tokens": 16}
+    assert worker._snapshot_lookup(40, _hashes(8)).hit_length == 0
+    assert store.snapshot_match.call_count == 1
+    worker._commit_snapshots([SnapshotCommit("r", 0, [16], _hashes(8))])
+    store.snapshot_commit_batch.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -1048,3 +1169,39 @@ def test_real_master_error_is_a_counted_miss(real_store):
     assert worker._snapshot_lookup(40, _hashes(8)).hit_length == 0
     stats = worker.get_kv_connector_stats()
     assert stats is not None and stats.reduce()["snapshot_match_error_count"] == 1
+
+
+def test_real_master_reset_drops_the_namespace(real_store):
+    """`remove_all(force=True)` keeps every object a snapshot references, so
+    the external reset first clears the engine's namespace; then the master
+    matches nothing and the objects go."""
+    worker = _real_worker(real_store)
+    hashes = _hashes(8)
+    _store_positions(worker, hashes, [16])
+    worker._commit_snapshots([SnapshotCommit("r", 0, [16], hashes)])
+    assert worker._snapshot_lookup(40, hashes).hit_length == 16
+    key = worker._snapshot_keys(0, 16, hashes)[0]
+    assert real_store.remove_all(True) >= 0
+    assert worker._snapshot_lookup(40, hashes).hit_length == 16
+    worker._start_snapshot_committer()
+    try:
+        worker.clear_snapshots()
+    finally:
+        worker._snapshot_committer.shutdown(wait=True)
+    assert worker._snapshot_lookup(40, hashes).hit_length == 0
+    assert real_store.remove_all(True) >= 0
+    assert not real_store.is_exist(key)
+
+
+def test_real_master_refuses_a_namespace_for_other_store_keys(real_store):
+    """The namespace does not cover the store's key layout: an engine whose
+    keys differ (e.g. other Store layout settings) is refused at registration
+    instead of matching snapshots it cannot load."""
+    worker = _real_worker(real_store)
+    other = _snapshot_worker(real_store, ns=worker._snapshot_layout.namespace)
+    other._lookup_key_prefixes = tuple(
+        tuple(f"other-layout{p}" for p in prefixes)
+        for prefixes in worker._lookup_key_prefixes
+    )
+    assert other._register_snapshot_namespace() == -1802
+    assert worker._register_snapshot_namespace() == 0

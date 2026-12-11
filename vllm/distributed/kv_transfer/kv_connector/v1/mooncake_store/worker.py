@@ -126,6 +126,7 @@ logger = init_logger(__name__)
 
 MOONCAKE_NO_AVAILABLE_HANDLE = -200
 SNAPSHOT_MODEL_NOT_REGISTERED = -1801
+SNAPSHOT_REGISTRY_CONFLICT = -1802
 # Snapshot chains waiting on worker rank 0 for the master; past it the oldest
 # are dropped (a later chain of the request is retried from the master's parent).
 SNAPSHOT_COMMIT_QUEUE_LIMIT = 1024
@@ -1644,6 +1645,9 @@ class MooncakeStoreWorker:
     # Worker rank 0 in snapshot mode: serves snapshot lookups and commits.
     _snapshot_committer: ThreadPoolExecutor | None = None
     _snapshot_match_warned_at = -math.inf
+    # The master gave this engine's namespace to an engine with other store
+    # keys (after a master restart): its snapshots cannot be loaded here.
+    _snapshot_rejected = False
     _snapshot_drop_warned_at = -math.inf
 
     @staticmethod
@@ -2780,7 +2784,12 @@ class MooncakeStoreWorker:
     ) -> None:
         missing = [
             name
-            for name in ("snapshot_register", "snapshot_commit_batch", "snapshot_match")
+            for name in (
+                "snapshot_register",
+                "snapshot_commit_batch",
+                "snapshot_match",
+                "snapshot_clear",
+            )
             if not hasattr(self.store, name)
         ]
         if missing:
@@ -2797,18 +2806,16 @@ class MooncakeStoreWorker:
             "none_hash": layout.none_hash,
         }
         served = vllm_config.model_config.served_model_name
-        # Routers match under the model key; the engine's own lookups match
-        # under its namespace, so they only see snapshots it can load.
-        self._snapshot_model_keys = (
-            str(extra_config.get("snapshot_model_key") or served),
-            layout.namespace,
-        )
-        if not self._register_snapshot_namespace():
+        # The engine's own lookups match under its namespace, so they only see
+        # snapshots it can load; routers may also match under the model key.
+        self._snapshot_model_key = str(extra_config.get("snapshot_model_key") or served)
+        if self._register_snapshot_namespace():
             raise RuntimeError(
                 "enable_snapshot: the Mooncake master rejected snapshot_register "
-                "(-1802 SNAPSHOT_REGISTRY_CONFLICT: another deployment registered "
-                "this snapshot_model_key with another hash identity; other codes: "
-                "a master without the snapshot API?)"
+                "for this engine's snapshot namespace (-1802 "
+                "SNAPSHOT_REGISTRY_CONFLICT: an engine with other store key "
+                "prefixes, e.g. other Store layout settings, registered it; "
+                "other codes: a master without the snapshot API?)"
             )
         self._start_snapshot_committer()
 
@@ -2850,6 +2857,23 @@ class MooncakeStoreWorker:
                 dropped,
             )
 
+    def clear_snapshots(self) -> None:
+        """Drop this engine's snapshot namespace from the master, queued
+        commits included, so `remove_all` can remove the objects its
+        snapshots referenced and later lookups do not match them."""
+        if self._snapshot_committer is None:
+            return
+        with self._snapshot_commit_lock:
+            self._snapshot_commit_queue.clear()
+        assert self.store is not None
+        namespace = self._snapshot_layout.namespace
+        # On the committer thread, so a commit in flight lands first.
+        rc = self._snapshot_committer.submit(
+            self.store.snapshot_clear, namespace
+        ).result()
+        if rc != 0:
+            raise RuntimeError(f"Mooncake snapshot_clear({namespace}) failed: {rc}")
+
     def _drain_snapshot_commits(self) -> None:
         while True:
             with self._snapshot_commit_lock:
@@ -2859,9 +2883,13 @@ class MooncakeStoreWorker:
                 job = self._snapshot_commit_queue.popleft()
             self._commit_snapshots([job])
 
-    def _register_snapshot_namespace(self) -> bool:
+    def _register_snapshot_namespace(self) -> int:
         """Register (again, after a master restart) the snapshot namespace.
-        Returns whether the master accepted it."""
+        Returns the master's code for the registration under the namespace
+        itself, which the engine's lookups use. The model key registration is only
+        for routers: the master allows one hash identity per model key, so
+        engines that share a served model name but differ in it (e.g.
+        `--block-size`) each still start."""
         key_prefixes = [
             PoolKey.build_key_string(prefix, "")
             for prefixes in self._lookup_key_prefixes
@@ -2870,9 +2898,9 @@ class MooncakeStoreWorker:
         store = self.store
         assert store is not None
         layout = self._snapshot_layout
-        ok = True
-        for model_key in self._snapshot_model_keys:
-            rc = store.snapshot_register(
+
+        def register(model_key: str) -> int:
+            return store.snapshot_register(
                 model_key,
                 layout.namespace,
                 layout.granularity,
@@ -2882,25 +2910,31 @@ class MooncakeStoreWorker:
                 key_prefixes=key_prefixes,
                 **self._snapshot_hash_identity,
             )
-            if rc != 0:
-                ok = False
-                logger.error(
-                    "Mooncake snapshot_register(%s, %s) failed: %d",
-                    model_key,
-                    layout.namespace,
-                    rc,
-                )
-        if not ok:
-            return False
+
+        if rc := register(layout.namespace):
+            logger.error(
+                "Mooncake snapshot_register(%s) failed: %d", layout.namespace, rc
+            )
+            return rc
+        model_key = self._snapshot_model_key
+        if model_key != layout.namespace and (rc := register(model_key)):
+            logger.warning(
+                "Mooncake snapshot_register(%s, %s) failed: %d; routers that "
+                "match under this model key will not see this engine's "
+                "snapshots (they can match under the namespace)",
+                model_key,
+                layout.namespace,
+                rc,
+            )
         logger.info(
             "Mooncake snapshot namespace %s registered (model key %s, "
             "granularity %d, resume %s)",
             layout.namespace,
-            self._snapshot_model_keys[0],
+            model_key,
             layout.granularity,
             layout.resume,
         )
-        return True
+        return 0
 
     def _snapshot_lookup(
         self,
@@ -2915,6 +2949,8 @@ class MooncakeStoreWorker:
         resumable positions are downward closed (see the docs). A failed
         match is a miss.
         """
+        if self._snapshot_rejected:
+            return MooncakeLookupResult(0)
         assert self.store is not None
         layout = self._snapshot_layout
         start = time.perf_counter()
@@ -2935,8 +2971,19 @@ class MooncakeStoreWorker:
             status="error" if error else "ok",
             num_failed_keys=len(block_hashes) if error else 0,
         )
-        if error == SNAPSHOT_MODEL_NOT_REGISTERED:
-            self._register_snapshot_namespace()
+        if (
+            error == SNAPSHOT_MODEL_NOT_REGISTERED
+            and self._register_snapshot_namespace() == SNAPSHOT_REGISTRY_CONFLICT
+        ):
+            # Lookups would load (and commits would offer) another layout's
+            # keys: stop both, so every request misses the store instead.
+            self._snapshot_rejected = True
+            logger.error(
+                "The Mooncake master registered snapshot namespace %s for "
+                "other store keys; this engine's snapshot lookups and commits "
+                "are off until it restarts",
+                layout.namespace,
+            )
         if error != 0:
             now = time.monotonic()
             if now - self._snapshot_match_warned_at >= SNAPSHOT_WARNING_INTERVAL_S:
@@ -3026,6 +3073,8 @@ class MooncakeStoreWorker:
         once on the parent looked up again (the chain's parent may have been
         evicted since). A rejected commit leaves no snapshot; the master
         expires its unreferenced puts."""
+        if self._snapshot_rejected:
+            return
         for job in jobs:
             m = job.positions[-1]
             try:
@@ -3374,6 +3423,8 @@ class LookupKeyServer:
                         # flat key space, clearing every (group_id, hash) entry.
                         if self.store_worker.kv_send_thread is not None:
                             self.store_worker.kv_send_thread.request_queue.join()
+                        # remove_all keeps the objects a snapshot references.
+                        self.store_worker.clear_snapshots()
                         self.store_worker.store.remove_all(force=True)
                         logger.info("Mooncake store reset via remove_all succeeded.")
                         self.socket.send(RESP_OK)
