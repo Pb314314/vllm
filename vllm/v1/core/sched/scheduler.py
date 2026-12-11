@@ -1359,13 +1359,9 @@ class Scheduler(SchedulerInterface):
                             num_local_cached_tokens=num_new_local_computed_tokens,
                             num_external_cached_tokens=num_external_computed_tokens,
                         )
-                        if request.snapshot is not None:
-                            request.snapshot.num_hbm_tokens = (
-                                num_new_local_computed_tokens
-                            )
-                            request.snapshot.num_remote_tokens = (
-                                num_external_computed_tokens
-                            )
+                        if (snapshot := request.snapshot) is not None:
+                            snapshot.num_hbm_tokens = num_new_local_computed_tokens
+                            snapshot.num_remote_tokens = num_external_computed_tokens
                     self._set_kv_fetch_stage(
                         request, KV_FETCH_WAITING_TO_START if load_kv_async else None
                     )
