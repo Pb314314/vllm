@@ -299,11 +299,8 @@ class CacheConfig:
       Hits are the deepest snapshot on the request's path (a
       `kv_transfer_params.snapshot_hint` position is probed first), and
       eviction frees whole snapshots, leaves first, so no cached block is left
-      that no request can resume from. Supports full-attention and
-      full-attention + Mamba models without fine-grained hits, with no KV
-      connector, MooncakeStoreConnector, or the prefill (`kv_producer`) side
-      of disaggregated prefill. See the "Snapshot mode" section of
-      `docs/features/automatic_prefix_caching.md`."""
+      that no request can resume from. See the "Snapshot mode" section of
+      `docs/features/automatic_prefix_caching.md` for the supported setups."""
     prefix_cache_retention_interval: int | None = Field(default=0, ge=0)
     """Token interval between retained sliding-window and Mamba prefix-cache
     checkpoints. `0` retains only semantic checkpoints, including the latest

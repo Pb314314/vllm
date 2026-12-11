@@ -178,18 +178,16 @@ class SnapshotIndex:
         lo, best, used = 0, None, None
         h = hint // g
         if 0 < h <= top:
-            best = ok(h)
-            used = "resolved" if best is not None else "fallback"
-            lo = h if best is not None else 0
-            if best is None:
-                # As the Mooncake master: a hinted snapshot that lost its
-                # state walks back to the nearest ancestor with a state.
-                node = self.nodes.get(self._key(block_hashes, h * g))
-                node = node.parent if node is not None else None
-                while node is not None and not self._resumable(node):
-                    node = node.parent
-                if node is not None:
-                    lo, best, used = node.position // g, node, "walked"
+            node = self.nodes.get(self._key(block_hashes, h * g))
+            used = "resolved"
+            # As the Mooncake master: a hinted snapshot that lost its state
+            # walks back to the nearest ancestor with a state.
+            while node is not None and not self._resumable(node):
+                node, used = node.parent, "walked"
+            if node is None:
+                used = "fallback"
+            else:
+                lo, best = node.position // g, node
         start = lo
         if not self.hybrid:
             # Downward-closed along the path: gallop, then bisect.
@@ -444,29 +442,26 @@ class SnapshotIndex:
         while stack:
             n = stack.pop()
             stack.extend(n.children)
-            n.alive = False
-            del self.nodes[n.key]
-            self.lru.pop(n, None)
-            moved += self._reclaim(list(n.all_blocks()))
+            moved += self._delete(n)
         node.children = []
         parent = node.parent
         while parent is not None and parent.alive:
             parent.children.remove(node)
-            if parent.children or parent.pins:
+            if parent.children or parent.pins or parent.state is not None:
                 break
             if not self.hybrid:
                 self._insert_lru(parent)
                 break
-            if parent.state is not None:
-                self.lru[parent] = None
-                break
             # A KV-only node with no children and no pins resumes nothing.
             node, parent = parent, parent.parent
-            node.alive = False
-            del self.nodes[node.key]
-            self.lru.pop(node, None)
-            moved += self._reclaim(list(node.all_blocks()))
+            moved += self._delete(node)
         return moved
+
+    def _delete(self, node: SnapshotNode) -> int:
+        node.alive = False
+        del self.nodes[node.key]
+        self.lru.pop(node, None)
+        return self._reclaim(list(node.all_blocks()))
 
     def on_uncached(self, block: KVCacheBlock, key: BlockHashWithGroupId) -> None:
         """A node's block lost its hash outside the index's own eviction."""
@@ -557,8 +552,7 @@ class SnapshotBlockPool(BlockPool):
     index: SnapshotIndex
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
-        if num_blocks:
-            self.index.make_room(num_blocks)
+        self.index.make_room(num_blocks)
         return super().get_new_blocks(num_blocks)
 
     def _insert_block_hash(
@@ -698,20 +692,23 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             position = 0
         else:
             position = node.position
-            for gid in index.kv_group_ids:
-                if not index.hybrid:
-                    chain = node.chain()
+            if not index.hybrid:
+                chain = node.chain()
+                for gid in index.kv_group_ids:
                     hit_blocks[gid] = [b for n in chain for b in n.blocks[gid]]
-                    continue
+            else:
                 # Hybrid roots can overlap (a junction root inside an older
                 # root's delta): take the copies main would, so running
                 # requests share them.
-                bs = self.group_block_sizes[gid]
-                hashes = resolve_block_hashes(block_hashes, index.hash_block_size, bs)
-                for i in range(position // bs):
-                    cached = self.block_pool.get_cached_block(hashes[i], [gid])
-                    assert cached is not None
-                    hit_blocks[gid].append(cached[0])
+                for gid in index.kv_group_ids:
+                    bs = self.group_block_sizes[gid]
+                    hashes = resolve_block_hashes(
+                        block_hashes, index.hash_block_size, bs
+                    )
+                    for i in range(position // bs):
+                        cached = self.block_pool.get_cached_block(hashes[i], [gid])
+                        assert cached is not None
+                        hit_blocks[gid].append(cached[0])
             for gid, state in zip(index.state_group_ids, node.state or ()):
                 num_skipped = position // self.group_block_sizes[gid] - 1
                 hit_blocks[gid] = [self.block_pool.null_block] * num_skipped + [state]

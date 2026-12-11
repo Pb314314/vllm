@@ -27,6 +27,7 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     resolve_none_hash_seed,
 )
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -104,9 +105,6 @@ def get_snapshot_layout(
         kv_cache_config: The KV cache config after the engine core resolved
             `hash_block_size` and `cache_hit_alignment_tokens`.
 
-    Returns:
-        The layout, or None if the engine has no snapshots.
-
     """
     cache_config = vllm_config.cache_config
     if not (
@@ -168,8 +166,6 @@ def get_snapshot_layout(
 def snapshot_resume(groups: Sequence[KVCacheGroup]) -> SnapshotResume:
     """`kv_prefix` if every prefix-cacheable group is full attention, else
     `state`."""
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-
     if all(issubclass(g.manager_cls, FullAttentionManager) for g in groups):
         return "kv_prefix"
     return "state"
@@ -231,7 +227,6 @@ class SnapshotRequest:
 
     # The hint position, 0 if none or ignored.
     hint: int
-    # Whether the hint was invalid.
     hint_ignored: bool
     # Tokens found in this engine's prefix cache and loaded by the KV
     # connector when the request was first scheduled.
@@ -264,10 +259,12 @@ def parse_snapshot_hint(
     if not kv_transfer_params or SNAPSHOT_HINT_KEY not in kv_transfer_params:
         return None
     hint = kv_transfer_params[SNAPSHOT_HINT_KEY]
-    position = hint.get("position") if isinstance(hint, Mapping) else None
+    if not isinstance(hint, Mapping):
+        hint = {}
+    position = hint.get("position")
     if type(position) is int and position == 0:
         return SnapshotRequest(hint=0, hint_ignored=False)
-    hint_epoch = hint.get("epoch") if isinstance(hint, Mapping) else None
+    hint_epoch = hint.get("epoch")
     valid = (
         type(position) is int
         and position % layout.granularity == 0

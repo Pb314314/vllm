@@ -149,8 +149,8 @@ def _snapshot_ids(case: dict[str, Any], block_hashes: list[bytes]) -> list[Any]:
         resume="kv_prefix",
     )
     return [
-        [m, snapshot_id]
-        for m, snapshot_id in snapshot_candidates(
+        list(c)
+        for c in snapshot_candidates(
             block_hashes, len(case["prompt_token_ids"]), layout
         )
     ]
