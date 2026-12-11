@@ -255,6 +255,21 @@ def test_full_attention_prompt_shorter_than_a_unit():
     assert _chains(_step(scheduler)) == [(0, [64])]
 
 
+@pytest.mark.parametrize("kv_unit", [0, -16, 24])
+def test_full_attention_unit_is_checked_at_startup(kv_unit):
+    """A unit of 0 would raise ZeroDivisionError at the first commit."""
+    with pytest.raises(ValueError, match="positive multiple"):
+        _scheduler(full_attention=True, kv_unit=kv_unit)
+
+
+def test_default_unit_fits_the_granularity():
+    """The default unit does not fail startup on a granularity that does not
+    divide 2048."""
+    scheduler = _scheduler(snapshot=False, full_attention=True)
+    scheduler._init_snapshot_mode(_layout(granularity=48, full_attention=True))
+    assert scheduler._snapshot_unit == 2064
+
+
 def test_tip_counts_the_saves_still_in_flight():
     """The report is built before the request's last save jobs are done (here
     a finish-time state handoff), and already names where they commit."""
@@ -529,12 +544,27 @@ def test_store_match_gets_the_engine_validated_hint(hint, sent):
     assert (reports["r0"] is None) == (hint is None)
 
 
-def test_report_deepest_is_the_chain_tip_and_hint_used_the_masters():
-    """`deepest` is the last position the request commits. A request resumed
-    from the store reports the master's `hint_used` (here `walked`, which the
-    engine alone cannot tell from `fallback`)."""
+@pytest.mark.parametrize(
+    "master_hit,master_hint_used,hint_used",
+    [
+        # The hinted snapshot was evicted; the master walked back to 32.
+        (32, "walked", "walked"),
+        # The values the contract defines from the hit, whatever the master says.
+        (64, "fallback", "resolved"),
+        (32, "", "fallback"),
+    ],
+)
+def test_report_deepest_is_the_chain_tip_and_hint_used_the_contracts(
+    master_hit, master_hint_used, hint_used
+):
+    """`deepest` is the last position the request commits. `hint_used` keeps
+    the contract's meaning, and a request resumed from the store short of its
+    hint reports `walked` when the master walked back from the evicted hinted
+    snapshot, which the engine alone cannot tell from `fallback`."""
     prompt = list(range(70))
-    client = _HintLookupClient({"r1": MooncakeLookupResult(64, hint_used="walked")})
+    client = _HintLookupClient(
+        {"r1": MooncakeLookupResult(master_hit, hint_used=master_hint_used)}
+    )
     _, _, commits, reports = _engine_run(
         True,
         [prompt, prompt],
@@ -549,7 +579,7 @@ def test_report_deepest_is_the_chain_tip_and_hint_used_the_masters():
     assert first["deepest"]["position"] == max(p for c in commits for p in c[2])
     assert first["hit"] == {"hbm": 0, "remote": 0, "hint_used": ""}
     assert second["deepest"] == first["deepest"]
-    assert second["hit"] == {"hbm": 0, "remote": 64, "hint_used": "walked"}
+    assert second["hit"] == {"hbm": 0, "remote": master_hit, "hint_used": hint_used}
 
 
 def test_report_deepest_covers_what_the_store_commits():
@@ -580,6 +610,24 @@ def test_snapshot_mode_refuses_ids_it_cannot_name(cache_prefix, hash_algo, error
     config.cache_config.prefix_caching_hash_algo = hash_algo
     with pytest.raises(ValueError, match=error):
         _engine_scheduler(config)
+
+
+def test_snapshot_mode_refuses_attention_without_saved_states():
+    """Sliding-window models without Mamba layers have a `state` layout but no
+    state to commit snapshots at: refuse at startup rather than turn every
+    store lookup into a miss."""
+    config = _engine_config(enable_snapshot=True)
+    with pytest.raises(ValueError, match="sliding-window"):
+        _engine_scheduler(config, specs=("full", "sliding_window"))
+
+
+def test_capacity_only_instance_ignores_snapshot_mode():
+    """Like its worker, a consumer that neither looks up nor saves ignores
+    `enable_snapshot`."""
+    config = _engine_config(enable_snapshot=True, enable_lookup=False)
+    config.kv_transfer_config.kv_role = "kv_consumer"
+    scheduler = _engine_scheduler(config)
+    assert not scheduler.connector.connector_scheduler.snapshot_mode
 
 
 def test_lookup_channel_carries_the_hint_and_its_use(monkeypatch):

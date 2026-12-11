@@ -2801,7 +2801,9 @@ class MooncakeStoreWorker:
         if not self._register_snapshot_namespace():
             raise RuntimeError(
                 "enable_snapshot: the Mooncake master rejected snapshot_register "
-                "(a master without the snapshot API?)"
+                "(-1802 SNAPSHOT_REGISTRY_CONFLICT: another deployment registered "
+                "this snapshot_model_key with another hash identity; other codes: "
+                "a master without the snapshot API?)"
             )
         self._snapshot_committer = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="MooncakeSnapshotCommit"

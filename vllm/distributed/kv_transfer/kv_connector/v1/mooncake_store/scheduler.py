@@ -29,7 +29,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
     LookupKeyClient,
 )
 from vllm.logger import init_logger
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -236,25 +236,31 @@ class MooncakeStoreScheduler:
         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
         self._finished_lookahead_metas: dict[str, ReqMeta] = {}
 
-        if kvc_extra_config.get("enable_snapshot", False):
+        # A capacity-only instance transfers no KV; its worker ignores it too.
+        if kvc_extra_config.get("enable_snapshot", False) and not self._capacity_only:
+            kv_unit_tokens = kvc_extra_config.get("snapshot_kv_unit_tokens")
             self._init_snapshot_mode(
                 get_store_snapshot_layout(vllm_config, kv_cache_config),
-                int(kvc_extra_config.get("snapshot_kv_unit_tokens", 2048)),
+                None if kv_unit_tokens is None else int(kv_unit_tokens),
             )
 
     def _init_snapshot_mode(
-        self, layout: SnapshotLayout, kv_unit_tokens: int = 2048
+        self, layout: SnapshotLayout, kv_unit_tokens: int | None = None
     ) -> None:
         """Commit the positions the normal save jobs make resumable."""
         assert self._store_coord is not None
         self.snapshot_mode = True
         self._snapshot_layout = layout
-        self._snapshot_granularity = layout.granularity
+        self._snapshot_granularity = granularity = layout.granularity
         self._snapshot_kv_prefix = layout.resume == "kv_prefix"
-        if self._snapshot_kv_prefix and kv_unit_tokens % self._snapshot_granularity:
+        if kv_unit_tokens is None:
+            kv_unit_tokens = round_up(2048, granularity)
+        elif self._snapshot_kv_prefix and (
+            kv_unit_tokens <= 0 or kv_unit_tokens % granularity
+        ):
             raise ValueError(
-                f"snapshot_kv_unit_tokens={kv_unit_tokens} must be a multiple of "
-                f"the snapshot granularity {self._snapshot_granularity}"
+                f"snapshot_kv_unit_tokens={kv_unit_tokens} must be a positive "
+                f"multiple of the snapshot granularity {granularity}"
             )
         self._snapshot_unit = kv_unit_tokens
         self._snapshot_reqs: dict[str, _SnapshotReq] = {}
@@ -1009,8 +1015,9 @@ class MooncakeStoreScheduler:
     ) -> dict[str, Any]:
         """The request's `kv_transfer_params["snapshot"]` (see
         `vllm.v1.core.prefix_snapshot.snapshot_report`): `deepest` also
-        covers the snapshots the request commits to the store, and a hint
-        that resumed from the store reports the master's `hint_used`."""
+        covers the snapshots the request commits to the store, and a request
+        that resumed from the store short of its hint reports `walked` if the
+        master walked back to that snapshot from the evicted hinted one."""
         assert request.snapshot is not None
         report = snapshot_report(
             request.snapshot,
@@ -1019,9 +1026,15 @@ class MooncakeStoreScheduler:
             self._snapshot_layout,
             epoch,
         )
+        hit = report["hit"]
         rec = self._snapshot_reqs.get(request.request_id)
-        if request.snapshot.hint and request.snapshot.num_remote_tokens and rec:
-            report["hit"]["hint_used"] = rec.hint_used
+        if (
+            hit["hint_used"] == "fallback"
+            and request.snapshot.num_remote_tokens
+            and rec is not None
+            and rec.hint_used == "walked"
+        ):
+            hit["hint_used"] = "walked"
         return report
 
     def _snapshot_positions(self, rec: _SnapshotReq) -> list[int]:
