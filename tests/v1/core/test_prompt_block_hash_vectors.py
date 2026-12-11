@@ -153,8 +153,8 @@ def _snapshot_ids(case: dict[str, Any], block_hashes: list[bytes]) -> list[Any]:
     """`[position, snapshot id]` of every snapshot candidate of this case."""
     layout = _layout(case, kv_cache_utils.NONE_HASH)
     return [
-        [m, snapshot_id]
-        for m, snapshot_id in snapshot_candidates(
+        list(c)
+        for c in snapshot_candidates(
             block_hashes, len(case["prompt_token_ids"]), layout
         )
     ]
