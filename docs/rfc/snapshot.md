@@ -7,6 +7,7 @@ Make the **resumable prefix** ("snapshot") the unit of KV cache reuse and evicti
 - A **snapshot** is the cached state of prefix `[0, m)`: its KV, plus (for hybrid models) the Mamba state at `m`. It is reused and evicted as a whole, so a live snapshot (not a tombstone) means all of `[0, m)` can be reused.
 - **snapshot id(m)** = namespace + chained block hash of the tokens before `m`. Same prefix ⇒ same id, with no coordination or allocator.
 - The only thing that crosses layers is this id (plus the position `m`).
+- Routers learn what each instance holds from **snapshot events**, not per-block KV events: one event per snapshot, enough for KV-aware routing.
 
 This RFC asks for agreement on the **engine-facing contract** (PR #45). Everything else (connector, router, HBM mode) builds on it and can land independently.
 
@@ -80,27 +81,38 @@ Requirement today: `--prefix-caching-hash-algo sha256_cbor`, so router and engin
 ## Alternatives considered
 - **Per-key lookups (today):** cost grows with `L/B × G × S`; the router cannot build the keys.
 - **Keep APC in the engine, snapshots only in Mooncake:** simpler, but leaves dead KV in HBM (B2).
-- **KV events per block for router views:** heavier; snapshot-granularity events are an optional later step.
+- **Per-block KV events for router views:** not needed. Snapshot events replace them (see below): fewer, and they say where an instance can resume, which block events cannot for hybrid models.
 
 ## Rollout
 1. Agree on the #45 contract (this RFC).
 2. Land Mooncake#1 + #44: vLLM ↔ Mooncake on snapshots.
 3. #46 reference router; SMG integrates first, then a shared library for other routers (llm-d, Dynamo, custom).
 4. #47 HBM snapshot mode.
-5. Validation: same-node A/B, correctness eval, shadow mode in production (HY4) before routing on `u`.
+5. Snapshot events from engines replace the inferred dispatch table.
+6. Validation: same-node A/B, correctness eval, shadow mode in production (HY4) before routing on `u`.
 
 Suggested review order: #45 → Mooncake#1 → #44 → #46.
 
-## Future work: a global snapshot view for routing
-Today (#46) the dispatch table is **inferred**: it records what the router dispatched and the deepest snapshot each response reports, capped by LRU / TTL and dropped on epoch change. Engine-side evictions are not visible, so entries can go stale (correctness is unaffected; the engine verifies every hint).
+## Snapshot events instead of KV events
 
-v2: engines publish **snapshot-granularity events** `{instance_id, epoch, seq, kind: add | remove | clear, id, parent, position}`. The dispatch table then becomes a global view of which snapshots every instance holds, shareable across router replicas. This enables:
-- HBM-KV-aware routing that is not misled by evicted entries;
-- spreading hot shared prefixes (e.g. a common system prompt) across instances;
-- trading cache depth against load (deepest hit vs. second deepest vs. fetch from Mooncake);
+With snapshots, routers do not need per-block KV events. Engines publish **snapshot events** instead:
+
+```
+{instance_id, epoch, seq, kind: add | remove | clear, id, parent, position}
+```
+
+- **They express the layout directly.** `id` + `parent` + `position` is the instance's snapshot tree. Together with `/snapshot/layout` (namespace, `g`, hash algorithm), a router knows exactly which prefixes an instance can resume, with no per-group reconstruction. A live snapshot means all of `[0, m)` is reusable: every KV group, every rank, plus the Mamba state for hybrid models.
+- **They are correct for hybrid models.** Block events say which KV blocks exist, not where the engine can resume: a router would have to intersect groups and still could not see the Mamba state. A snapshot event is a resume point by definition.
+- **They are fewer.** One event per snapshot (every `g` tokens; about 91 for 200k tokens with GLM) instead of one per block per KV group.
+- **They use the same id as matching.** The router computes candidate ids from the tokens and looks them up in the event-fed table; there is no second key scheme.
+
+What this gives the router:
+- **KV-aware routing** on a global view of which snapshots every instance holds in HBM, shareable across router replicas and not misled by evictions;
+- spreading hot shared prefixes (such as a common system prompt) across instances;
+- trading cache depth against load (deepest hit vs. second deepest vs. a fetch from Mooncake);
 - later, prefetching the missing range from Mooncake to the chosen instance.
 
-This is deliberately **not** part of the #45 minimum contract.
+Status: in #46 the dispatch table is still **inferred** from what the router dispatched and the deepest snapshot each response reports (LRU / TTL, dropped on epoch change). Engine-side evictions are invisible to it, so entries can go stale; correctness is unaffected because the engine verifies every hint. Snapshot events replace this inference. They are the next step after #45 and not part of its minimum contract.
 
 ## Open questions
 1. **#45 field names:** keep the new HTTP names, or rename to main's `PrefixHashConfig` names (e.g. `num_lookahead_tokens`)?
