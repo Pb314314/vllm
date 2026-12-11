@@ -381,10 +381,7 @@ class SnapshotDispatcher:
                     hint["epoch"] = instance.epoch
                 block_hashes = hashes[layout.namespace]
                 g = layout.granularity
-                position = min(
-                    n - layout.lookahead, len(block_hashes) * layout.hash_block_size
-                )
-                position = position // g * g
+                position = len(block_hashes) * layout.hash_block_size // g * g
                 dispatch = (
                     position,
                     snapshot_id(

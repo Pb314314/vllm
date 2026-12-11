@@ -30,6 +30,7 @@ from vllm.v1.core.prefix_snapshot import (
     SnapshotLayout,
     parse_snapshot_hint,
     snapshot_candidates,
+    snapshot_id,
     snapshot_report,
 )
 
@@ -218,6 +219,21 @@ def test_instance_without_snapshots_gets_no_hint():
     dispatcher.set_instance("a")
     (a,) = asyncio.run(dispatcher.advise(TURN1))
     assert (a.hint, a.dispatch, a.m_hbm) == (None, (0, ""), 0)
+
+
+def test_dispatch_position_stops_before_lookahead():
+    """A prompt of at most `lookahead` tokens dispatches nothing, and the
+    last block is expected only once its lookahead tokens exist."""
+    layout = replace(LAYOUT, lookahead=3)
+    dispatcher = SnapshotDispatcher()
+    dispatcher.set_instance("a", layout=layout.to_json(epoch=1))
+    for n, position in ((1, 0), (2, 0), (G + 2, 0), (G + 3, G)):
+        prompt = list(range(n))
+        (a,) = asyncio.run(dispatcher.advise(prompt))
+        expected = snapshot_id(
+            layout.namespace, prompt_block_hashes(prompt, layout), position, G
+        )
+        assert a.dispatch == (position, expected)
 
 
 class FakeEngine:

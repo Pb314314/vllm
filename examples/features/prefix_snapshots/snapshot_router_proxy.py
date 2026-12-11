@@ -107,7 +107,7 @@ async def prefill(
         "stream": False,
         "max_tokens": 1,
         "kv_transfer_params": {
-            **body.get("kv_transfer_params", {}),
+            **(body.get("kv_transfer_params") or {}),
             "do_remote_decode": True,
             "do_remote_prefill": False,
         },
