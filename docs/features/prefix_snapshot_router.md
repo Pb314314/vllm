@@ -17,7 +17,7 @@ Routing only changes where a request runs and which hint it carries. Each engine
 - **Reads.** `match(candidates)` returns, per instance, the deepest of the request's candidate ids it holds: `m_hbm(i)`. Only recorded positions can match, so a prefix shared across sessions is found once some request was recorded at or below its end.
 - **Bounds.** Entries are evicted least recently recorded first beyond `max_snapshots` (default 100,000). An instance stops counting as a holder `ttl` seconds (default 600) after it was last recorded.
 - **Epochs.** A report (or a layout) with a new epoch drops everything the table holds for that instance; the router then fetches the instance's layout again. With data parallelism behind one API server, the engines' epochs differ and alternate in responses, which drops the instance's entries over and over: give each data parallel rank its own API server (external load balancing) and register each as an instance.
-- **Tree.** Each id keeps the id the request's hint pointed at (its parent), so the table forms the same content-keyed tree as the engines and the remote store.
+- **Parents.** Each id keeps the id its first recording was hinted at (its parent) when that is shallower, so parent links always point to a shorter prefix of the same prompt and never loop. A parent may be missing from the table: evicted, or known only to the remote store.
 
 ## Choosing an instance
 
@@ -60,7 +60,7 @@ if dispatcher.record_response(
     ...  # the epoch changed: fetch the instance's layout again
 ```
 
-`advise` returns one `InstanceAdvice` per candidate instance, cheapest first, with `m_hbm`, `m_remote`, `cost`, `hint`, `parent` and `dispatch`, so a router can apply its own policy instead of taking the first.
+`advise` returns one `InstanceAdvice` per candidate instance, cheapest first, with `m_hbm`, `m_remote`, `cost`, `hint`, `parent` and `dispatch` (the last two as `(position, snapshot id)`), so a router can apply its own policy instead of taking the first.
 
 ## HTTP service
 
@@ -72,7 +72,7 @@ python -m vllm.distributed.prefix_snapshot_router.advisor --port 8300 \
 
 | Endpoint | Body | Returns |
 | --- | --- | --- |
-| `PUT /instances` | `{url, role?, layout?, load?}`; a new instance's layout is fetched from it if not given | `{url, role}` |
+| `PUT /instances` | `{url, role?, layout?, load?}`; `role` is `both`, `prefill` or `decode`; a new instance's layout is fetched from it if not given | `{url, role}` |
 | `DELETE /instances` | `{url}` | `{}` |
 | `GET /instances` | | `[{url, role, layout, load}]` |
 | `POST /advise` | `{token_ids, cache_salt?, lora?: {name, path}, instances?, record?}`; `record` also records the dispatch to the cheapest instance | `{instances: [{instance, m_hbm, m_remote, cost, hint, parent, dispatch}]}`, cheapest first |
@@ -82,4 +82,4 @@ A router makes one `POST /advise` per request (with `record: true` if it follows
 
 ## Reference proxy
 
-`snapshot_router_proxy.py` forwards `/v1/completions` and `/v1/chat/completions` to the instances. It gets the prompt's token ids from the request (token prompts) or from an instance's `/tokenize` (text and text-only chat prompts), routes with the dispatcher, adds the hint to `kv_transfer_params`, and records the report from the response (the last event when streaming). With `--prefill` and `--decode` instances it prefills with `max_tokens=1` on the chosen prefill instance and streams the answer from the least loaded decode instance, like the [disaggregated serving](disagg_prefill.md) proxies.
+`snapshot_router_proxy.py` forwards `/v1/completions` and `/v1/chat/completions` to the instances. It gets the prompt's token ids from the request (token prompts) or from an instance's `/tokenize` (text and text-only chat prompts), routes with the dispatcher, adds the hint to `kv_transfer_params`, and records the report from the response (the last event when streaming). With `--prefill` and `--decode` instances it prefills with `max_tokens=1` on the chosen prefill instance and streams the answer from the least loaded decode instance, like the [disaggregated serving](disagg_prefill.md) proxies. It does not pass LoRA adapters to the dispatcher, so the dispatch estimate of a LoRA request uses the base model's ids, and the estimate of a request that fails or is aborted stays until `ttl` expires: both only cost cache hits.

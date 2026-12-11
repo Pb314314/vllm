@@ -12,7 +12,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, get_args
 
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.core.kv_cache_utils import BlockHash, hash_block_tokens
@@ -68,7 +68,8 @@ def prompt_block_hashes(
 @dataclass(slots=True)
 class _Snapshot:
     position: int
-    # The id of the snapshot a dispatch that produced this one was hinted at.
+    # The id of a shallower snapshot of the same prompt that a dispatch
+    # recording this one was hinted at, `""` if none.
     parent: str
     # Instance -> when it was last recorded as holding the snapshot.
     holders: dict[str, float]
@@ -81,8 +82,10 @@ class DispatchTable:
     Entries come from dispatch estimates and from the `deepest` snapshot of
     responses. Recording never replaces other ids, so requests that fork from
     a common prefix still find their common ancestors; ids leave only by LRU,
-    TTL or `drop_instance`. Each entry keeps the id of the snapshot its first
-    dispatch was hinted at, so the entries form a content-keyed tree.
+    TTL or `drop_instance`. Each entry keeps the id of a shallower snapshot
+    of the same prompt that its first recording was hinted at (its parent), so
+    parent links form a content-keyed forest; a parent may not be in the
+    table (evicted, or known only to the remote store).
 
     Args:
         max_snapshots: Ids kept; the least recently recorded go first.
@@ -112,24 +115,30 @@ class DispatchTable:
 
     def get(self, snapshot_id: str) -> tuple[int, str] | None:
         """`(position, parent id)` of a recorded snapshot, None if not
-        recorded. The parent is the id its first recorded dispatch was hinted
-        at, `""` if none."""
+        recorded. The parent is shallower than the snapshot, `""` if none."""
         entry = self._snapshots.get(snapshot_id)
         return None if entry is None else (entry.position, entry.parent)
 
     def record(
-        self, snapshot_id: str, position: int, instance: str, parent: str = ""
+        self,
+        snapshot_id: str,
+        position: int,
+        instance: str,
+        parent: tuple[int, str] = (0, ""),
     ) -> None:
         """Record that `instance` holds the snapshot `snapshot_id` at
-        `position`; refreshes it if already recorded."""
+        `position`; refreshes it if already recorded. `parent` is the
+        `(position, snapshot id)` the request was hinted at, kept only if
+        shallower than `position`."""
         now = self._clock()
+        parent_id = parent[1] if parent[0] < position else ""
         entry = self._snapshots.get(snapshot_id)
         if entry is None:
-            entry = _Snapshot(position, parent, {})
+            entry = _Snapshot(position, parent_id, {})
             self._snapshots[snapshot_id] = entry
         else:
             self._snapshots.move_to_end(snapshot_id)
-            entry.parent = entry.parent or parent
+            entry.parent = entry.parent or parent_id
         entry.holders[instance] = now
         self._ids_by_instance.setdefault(instance, set()).add(snapshot_id)
         while self._snapshots:
@@ -248,9 +257,9 @@ class InstanceAdvice:
     # `kv_transfer_params["snapshot_hint"]` for the request, None if the
     # instance has no snapshots.
     hint: dict[str, int] | None
-    # The id at the hint's position (`""` if none): the parent of the
-    # snapshots this dispatch records.
-    parent: str
+    # `(position, snapshot id)` at the hint's position, `(0, "")` if none:
+    # the parent of the snapshots this dispatch records.
+    parent: tuple[int, str]
     # `(position, snapshot id)` the request is expected to leave behind:
     # the prompt's last snapshot position, `(0, "")` if none.
     dispatch: tuple[int, str]
@@ -301,7 +310,12 @@ class SnapshotDispatcher:
             layout: A `GET /snapshot/layout` body; kept if None. A new epoch
                 or namespace drops what the table holds for the instance.
 
+        Raises:
+            ValueError: If `role` is not an `InstanceRole`.
+
         """
+        if role is not None and role not in get_args(InstanceRole):
+            raise ValueError(f"Unknown instance role {role!r}")
         instance = self.instances.setdefault(url, SnapshotInstance(url))
         if role is not None:
             instance.role = role
@@ -353,9 +367,16 @@ class SnapshotDispatcher:
             hashes[layout.namespace] = prompt_block_hashes(
                 token_ids, layout, cache_salt=cache_salt, lora=lora
             )
-            layout_hits = self.table.match(
+            matched = self.table.match(
                 snapshot_candidates(hashes[layout.namespace], n, layout)
             )
+            # An instance may still be recorded with ids of a layout it had
+            # before (reports that were in flight across a change).
+            layout_hits = {
+                i.url: matched[i.url]
+                for i in chosen
+                if i.layout == layout and i.url in matched
+            }
             hits.update(layout_hits)
             if self.remote is not None:
                 hint = max((m for m, _ in layout_hits.values()), default=0)
@@ -395,7 +416,9 @@ class SnapshotDispatcher:
                     m_remote=m_remote,
                     cost=score(n, m_hbm, m_remote, instance.load, self.score_config),
                     hint=hint,
-                    parent=hbm_id if m_hbm >= m_remote else remote_id,
+                    parent=(m_hbm, hbm_id)
+                    if m_hbm >= m_remote
+                    else (m_remote, remote_id),
                     dispatch=dispatch,
                 )
             )
@@ -403,7 +426,11 @@ class SnapshotDispatcher:
         return advice
 
     def record_dispatch(
-        self, instance: str, position: int, snapshot_id: str, parent: str = ""
+        self,
+        instance: str,
+        position: int,
+        snapshot_id: str,
+        parent: tuple[int, str] = (0, ""),
     ) -> None:
         """Record that a request expected to leave `snapshot_id` behind was
         sent to `instance` (`InstanceAdvice.dispatch`)."""
@@ -415,7 +442,7 @@ class SnapshotDispatcher:
         instance: str,
         report: Mapping[str, Any],
         *,
-        parent: str = "",
+        parent: tuple[int, str] = (0, ""),
         dispatch: tuple[int, str] = (0, ""),
     ) -> bool:
         """Record a response's `kv_transfer_params["snapshot"]`.

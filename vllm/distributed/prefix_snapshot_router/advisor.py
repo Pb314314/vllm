@@ -47,7 +47,10 @@ async def _put_instance(request: web.Request) -> web.Response:
     layout = body.get("layout")
     if layout is None and url not in dispatcher.instances:
         layout = await fetch_layout(request.app[SESSION_KEY], url)
-    instance = dispatcher.set_instance(url, role=body.get("role"), layout=layout)
+    try:
+        instance = dispatcher.set_instance(url, role=body.get("role"), layout=layout)
+    except ValueError as e:
+        raise web.HTTPBadRequest(text=str(e)) from e
     if "load" in body:
         instance.load = body["load"]
     return web.json_response({"url": url, "role": instance.role})
@@ -102,7 +105,7 @@ async def _record(request: web.Request) -> web.Response:
     body = await request.json()
     dispatcher = request.app[DISPATCHER_KEY]
     dispatch = tuple(body.get("dispatch") or (0, ""))
-    parent = body.get("parent", "")
+    parent = tuple(body.get("parent") or (0, ""))
     if "snapshot" not in body:
         dispatcher.record_dispatch(body["instance"], *dispatch, parent)
         return web.json_response({})

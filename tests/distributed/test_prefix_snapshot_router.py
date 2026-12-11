@@ -74,12 +74,22 @@ TURN2 = TURN1 + list(range(3000, 3080))
 def test_fork_still_hits_common_ancestor():
     table = DispatchTable()
     table.record(_id(TURN1, 96), 96, "a")
-    table.record(_id(TURN2, 176), 176, "a", parent=_id(TURN1, 96))
+    table.record(_id(TURN2, 176), 176, "a", parent=(96, _id(TURN1, 96)))
     fork = TURN1 + list(range(4000, 4050))
     assert table.match(_candidates(TURN2 + [1] * 20)) == {"a": (176, _id(TURN2, 176))}
     # The deeper id of the other branch did not replace the shared one.
     assert table.match(_candidates(fork)) == {"a": (96, _id(TURN1, 96))}
     assert table.get(_id(TURN2, 176)) == (176, _id(TURN1, 96))
+
+
+def test_parent_is_always_shallower():
+    """Parent links never loop: a re-sent prompt is hinted at its own id, and
+    a stale hint can be deeper than what the engine reports."""
+    table = DispatchTable()
+    table.record(_id(TURN1, 96), 96, "a", parent=(96, _id(TURN1, 96)))
+    table.record(_id(TURN1, 32), 32, "b", parent=(96, _id(TURN1, 96)))
+    assert table.get(_id(TURN1, 96)) == (96, "")
+    assert table.get(_id(TURN1, 32)) == (32, "")
 
 
 def test_shared_prefix_across_sessions_and_instances():
@@ -180,7 +190,7 @@ def test_dispatcher_advice_hint_and_records():
     assert (a.instance, a.m_hbm, a.m_remote) == ("a", 96, 176)
     assert (b.instance, b.m_hbm, b.m_remote) == ("b", 0, 176)
     assert a.hint == {"position": 176, "epoch": 7}
-    assert a.parent == _id(TURN2, 176)
+    assert a.parent == (176, _id(TURN2, 176))
     assert a.dispatch == (192, _id(prompt, 192))
 
     dispatcher.record_dispatch("a", *a.dispatch, a.parent)
@@ -212,6 +222,21 @@ def test_dispatcher_load_breaks_affinity():
     assert asyncio.run(dispatcher.advise(TURN2))[0].instance == "a"
     dispatcher.instances["a"].load = 200
     assert asyncio.run(dispatcher.advise(TURN2))[0].instance == "b"
+
+
+def test_hits_count_only_ids_of_the_instance_layout():
+    """An id recorded under a layout the instance no longer has (a report in
+    flight across the change) is not a hit."""
+    other = replace(LAYOUT, namespace="vllm-other")
+    dispatcher = SnapshotDispatcher()
+    dispatcher.set_instance("a", layout=LAYOUT.to_json(epoch=1))
+    dispatcher.set_instance("b", layout=other.to_json(epoch=1))
+    other_ids = dict(
+        snapshot_candidates(prompt_block_hashes(TURN2, other), len(TURN2), other)
+    )
+    dispatcher.table.record(other_ids[96], 96, "a")
+    advice = asyncio.run(dispatcher.advise(TURN2))
+    assert {a.instance: a.m_hbm for a in advice} == {"a": 0, "b": 0}
 
 
 def test_instance_without_snapshots_gets_no_hint():
@@ -403,6 +428,11 @@ def test_advisor_service():
                         assert r.status == 200, await r.text()
                         return await r.json()
 
+                async with session.put(
+                    str(advisor.make_url("/instances")),
+                    json={"url": engine_url, "role": "prefil"},
+                ) as r:
+                    assert r.status == 400
                 await call("PUT", "/instances", {"url": engine_url})
                 (advice,) = (
                     await call("POST", "/advise", {"token_ids": TURN1, "record": True})

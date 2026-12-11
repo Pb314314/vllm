@@ -33,6 +33,7 @@ from vllm.distributed.prefix_snapshot_router import (
     MooncakeSnapshotMatcher,
     SnapshotDispatcher,
 )
+from vllm.distributed.prefix_snapshot_router.advisor import fetch_layout
 
 DISPATCHER = web.AppKey("dispatcher", SnapshotDispatcher)
 SESSION = web.AppKey("session", aiohttp.ClientSession)
@@ -49,11 +50,6 @@ TOKENIZE_CHAT_FIELDS = (
     "documents",
     "tools",
 )
-
-
-async def fetch_layout(session: aiohttp.ClientSession, url: str) -> Any:
-    async with session.get(f"{url}/snapshot/layout") as response:
-        return None if response.status == 404 else await response.json()
 
 
 async def tokenize(
@@ -191,7 +187,7 @@ async def handle(request: web.Request) -> web.StreamResponse:
         changed = dispatcher.record_response(
             prefill_url,
             report,
-            parent=advice.parent if advice else "",
+            parent=advice.parent if advice else (0, ""),
             dispatch=advice.dispatch if advice else (0, ""),
         )
         if changed:
