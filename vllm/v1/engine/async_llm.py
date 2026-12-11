@@ -437,6 +437,9 @@ class AsyncLLM(EngineClient):
     def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         return self.engine_core.get_kv_cache_group_metadata()
 
+    async def get_snapshot_layout(self) -> dict[str, Any] | None:
+        return await self.engine_core.get_snapshot_layout_async()
+
     async def add_request(
         self,
         request_id: str,

@@ -77,6 +77,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
     update_kv_cache_capacity,
 )
+from vllm.v1.core.prefix_snapshot import SNAPSHOT_HINT_KEY
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -531,6 +532,9 @@ class EngineCore:
             supported_pooling_tasks,
         )
 
+    def get_snapshot_layout(self) -> dict[str, Any] | None:
+        return self.scheduler.get_snapshot_layout()
+
     def get_kv_cache_group_metadata(self) -> list[dict[str, int | str | None]]:
         """Return serializable KV cache metadata for external event consumers
         (e.g., Dynamo). This function has no call sites within vLLM but needs to
@@ -584,8 +588,11 @@ class EngineCore:
                     f"Supported tasks: {supported_pooling_tasks}"
                 )
 
-        if request.kv_transfer_params is not None and (
-            not self.scheduler.get_kv_connector()
+        if (
+            request.kv_transfer_params is not None
+            and not self.scheduler.get_kv_connector()
+            # The scheduler serves the snapshot hint without a connector.
+            and request.kv_transfer_params.keys() != {SNAPSHOT_HINT_KEY}
         ):
             logger.warning(
                 "Got kv_transfer_params, but no KVConnector found. "

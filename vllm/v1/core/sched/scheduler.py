@@ -47,6 +47,12 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.prefix_snapshot import (
+    SNAPSHOT_KEY,
+    get_snapshot_layout,
+    parse_snapshot_hint,
+    snapshot_report,
+)
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
@@ -417,6 +423,7 @@ class Scheduler(SchedulerInterface):
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
+        self.snapshot_layout = get_snapshot_layout(vllm_config, kv_cache_config)
         self.kv_checksum = KVChecksumScheduler.create(
             self.vllm_config, self.kv_cache_manager, self.connector
         )
@@ -1351,6 +1358,9 @@ class Scheduler(SchedulerInterface):
                             num_local_cached_tokens=num_new_local_computed_tokens,
                             num_external_cached_tokens=num_external_computed_tokens,
                         )
+                        if (snapshot := request.snapshot) is not None:
+                            snapshot.num_hbm_tokens = num_new_local_computed_tokens
+                            snapshot.num_remote_tokens = num_external_computed_tokens
                     self._set_kv_fetch_stage(
                         request, KV_FETCH_WAITING_TO_START if load_kv_async else None
                     )
@@ -3404,6 +3414,14 @@ class Scheduler(SchedulerInterface):
         else:
             if request.resumable:
                 request.streaming_queue = deque()
+            if self.snapshot_layout is not None:
+                request.snapshot = parse_snapshot_hint(
+                    request.kv_transfer_params,
+                    request.block_hashes,
+                    request.num_tokens,
+                    self.snapshot_layout,
+                    self.kv_cache_manager.prefix_cache_epoch,
+                )
             if self.connector is not None:
                 # Before enqueueing: may_load_async can use what this records.
                 self.connector.on_new_request(request)
@@ -3527,6 +3545,17 @@ class Scheduler(SchedulerInterface):
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
+        if request.snapshot is not None:
+            assert self.snapshot_layout is not None
+            report = snapshot_report(
+                request.snapshot,
+                request.block_hashes,
+                self.kv_cache_manager.estimate_cached_tokens(request),
+                self.snapshot_layout,
+                self.kv_cache_manager.prefix_cache_epoch,
+            )
+            # A connector's own report replaces this one.
+            kv_xfer_params = {SNAPSHOT_KEY: report, **(kv_xfer_params or {})}
 
         # EC Connector: mirror the KV hook. The contract requires firing
         # before the encoder cache is freed so the connector can inspect
@@ -3871,6 +3900,11 @@ class Scheduler(SchedulerInterface):
         config = self.kv_event_publisher.get_publisher_config()
         assert config is None or isinstance(config, KVEventsConfig)
         return config
+
+    def get_snapshot_layout(self) -> dict[str, Any] | None:
+        if self.snapshot_layout is None:
+            return None
+        return self.snapshot_layout.to_json(self.kv_cache_manager.prefix_cache_epoch)
 
     def _connector_finished(
         self, request: Request
