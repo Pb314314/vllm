@@ -22,14 +22,14 @@ $ curl http://localhost:8000/snapshot/layout
 
 | Field | Meaning |
 | --- | --- |
-| `namespace` | Prefix of every snapshot id. It changes with the model, its revision, quantization and dtype, the tensor, pipeline and context parallel sizes, the KV cache groups and the hash parameters, so only engines that can load each other's KV share it. |
+| `namespace` | Prefix of every snapshot id. It changes with the model, its revision, quantization and dtype, the tensor, pipeline and context parallel sizes, the KV cache groups and the hash parameters. It takes `--model` as given, so the same weights loaded from two paths get two namespaces, and it does not cover every setting that changes the KV (e.g. `--hf-overrides`): run the engines a router groups by namespace with the same settings. |
 | `granularity` | `g`: snapshots sit at multiples of `g` tokens, where prefix-cache hits land. |
-| `hash_block_size`, `hash_algo`, `none_hash` | What a router needs to reproduce the engine's prompt block hashes: tokens per hash, the `--prefix-caching-hash-algo`, and the parent hash of the first block, in hex. |
+| `hash_block_size`, `hash_algo`, `none_hash` | What a router needs to reproduce the engine's prompt block hashes: tokens per hash, the `--prefix-caching-hash-algo`, and the parent hash of the first block, in hex. A router that is not written in Python needs `sha256_cbor`: `sha256` hashes Python pickles. |
 | `lookahead` | Tokens after each hashed block that its hash also covers (MTP drafters). |
 | `resume` | `kv_prefix`: the engine can resume at every multiple of `g` its cached KV covers, so the cached positions are contiguous from 0. `state`: hybrid models resume only where a recurrent state is saved, so cached positions can have gaps. |
-| `epoch` | Changes when the engine drops its cached prefixes: at startup, on a prefix-cache reset, and when sleeping at level 1 or 2. Compare for equality only. |
+| `epoch` | Changes when the engine drops its cached prefixes: at startup, on every prefix-cache reset (also one that fails because requests are running, as a failed reset can clear part of the cache), and when sleeping at level 1 or 2. Compare for equality only. |
 
-The server returns 404 when the engine has no snapshots: prefix caching is off and no KV connector is configured, or the hash algorithm is not cryptographic (`xxhash`, `xxhash_cbor`), whose `none_hash` must stay secret. With data parallelism behind one API server, the endpoint reports the first engine's epoch; each engine has its own, and responses carry the epoch of the engine that served them.
+The server returns 404 when the engine has no snapshots: prefix caching is off and no KV connector is configured, no KV cache group is prefix cacheable (e.g. attention-free models), or the hash algorithm is not cryptographic (`xxhash`, `xxhash_cbor`), whose `none_hash` must stay secret. The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) does not serve this endpoint yet; hints and reports pass through it. With data parallelism behind one API server, the endpoint reports the first engine's epoch; each engine has its own, and responses carry the epoch of the engine that served them.
 
 ## Snapshot ids
 
@@ -64,7 +64,7 @@ The final response (the last chunk when streaming) then carries `kv_transfer_par
 | `deepest` | The deepest snapshot of this request the engine keeps cached when it finishes, including generated tokens. Position 0 and an empty id if none. Treat it as a hint: it can be evicted at any time. |
 | `hit.hbm` | Prompt tokens found in this engine's prefix cache when the request was first scheduled. |
 | `hit.remote` | Prompt tokens a KV connector loaded on top of `hit.hbm`. |
-| `hit.hint_used` | `resolved`: the request resumed exactly at the hint. `deeper`: past it. `fallback`: before it, the hinted snapshot is gone. `ignored`: the hint was invalid. Empty when the request sent position 0. A KV connector may also report `walked`. |
+| `hit.hint_used` | `resolved`: the request resumed exactly at the hint. `deeper`: past it. `fallback`: before it, because the hinted snapshot is gone, the request may not read that far into the prefix cache (prompt logprobs, `skip_reading_prefix_cache`), or it finished before it was scheduled. `ignored`: the hint was invalid. Empty when the request sent position 0. A KV connector may also report `walked`. |
 | `epoch` | The engine's epoch when the request finished. |
 
-Without a KV connector, this is the only key in the response's `kv_transfer_params`. A KV connector can return its own `snapshot` report, which replaces this one.
+Without a KV connector, this is the only key in the response's `kv_transfer_params`. With one, the report sits next to the connector's own keys. In disaggregated prefill, send the hint to the prefill instance: its response carries the report, which the proxy must pass back to the router, since the decode instance gets no hint and returns none. A KV connector can return its own `snapshot` report, which replaces this one. For a streaming-input session, the hint and the hits are those of the first chunk.

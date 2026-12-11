@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
+from tests.v1.kv_connector.unit import utils as pd_utils
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import (
@@ -213,6 +214,25 @@ def test_finished_request_reports_its_snapshot():
     report = _report(scheduler, 50, stale)
     assert report["epoch"] == new_epoch
     assert report["hit"] == {"hbm": 0, "remote": 0, "hint_used": "ignored"}
+
+
+def test_report_rides_along_with_pd_params():
+    """On a disaggregated prefill instance, the report sits next to the
+    connector's own `kv_transfer_params`, which stay unchanged."""
+    scheduler = pd_utils.create_scheduler(pd_utils.create_vllm_config())
+    assert _resolve(scheduler) is not None
+    request = pd_utils.create_request(num_tokens=40, do_remote_decode=True)
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params["snapshot_hint"] = {"position": 0}
+    scheduler.add_request(request)
+    outputs = scheduler.update_from_output(
+        scheduler.schedule(), pd_utils.create_model_runner_output(reqs=[request])
+    )
+    params = outputs[0].outputs[0].kv_transfer_params
+    assert params is not None
+    assert params.pop("snapshot")["hit"] == {"hbm": 0, "remote": 0, "hint_used": ""}
+    assert params["do_remote_prefill"] is True
+    assert params["remote_block_ids"]
 
 
 def test_snapshot_id_is_the_block_hash_ending_at_the_position():
