@@ -17,6 +17,7 @@ pool's fallback pop, connector evictions, rollbacks) reaches `on_uncached`,
 which repairs the node from another cached copy or drops it and its subtree.
 """
 
+import os
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 
@@ -44,6 +45,10 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+# Experiment only (snapshot on/off A/B): touch only the released tip, like the
+# Mooncake master's --snapshot_state_touch=node.
+_EXP_TOUCH_NODE_ONLY = os.environ.get("VLLM_EXP_SNAPSHOT_HBM_TOUCH") == "node"
 
 
 class SnapshotNode:
@@ -375,7 +380,7 @@ class SnapshotIndex:
         if rs.tip.alive:
             # Also the nodes that are not candidates yet (with children, or
             # pinned), so they keep their recency until they become one.
-            for node in rs.tip.chain():
+            for node in [rs.tip] if _EXP_TOUCH_NODE_ONLY else rs.tip.chain():
                 self._touch(node)
         self._unpin(rs.tip)
 

@@ -427,6 +427,37 @@ def test_shared_prefix_state_is_touched_by_every_session():
     pool.free_blocks(held)
 
 
+def test_exp_node_touch_lets_the_shared_prefix_state_age(monkeypatch):
+    """Experiment only: VLLM_EXP_SNAPSHOT_HBM_TOUCH=node touches only the
+    released tip, so `s` keeps the age of its own commit (Mooncake `node`)."""
+    import vllm.v1.core.snapshot_prefix_cache as spc
+
+    monkeypatch.setattr(spc, "_EXP_TOUCH_NODE_ONLY", True)
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    pool = scheduler.kv_cache_manager.block_pool
+    index = _index(scheduler)
+    system = list(range(32))
+    _run(scheduler, _request(system + [1]))
+    labels = {}
+    for turn in range(2):
+        for name, base in (("a", 1000), ("b", 2000), ("c", 3000)):
+            prompt = system + list(range(base, base + 16 * (turn + 1))) + [0]
+            request = _request(prompt)
+            _run(scheduler, request)
+            labels[index.nodes[request.block_hashes[2 + turn]]] = f"{name}{turn + 1}"
+    (s,) = (n for n in index.nodes.values() if n.parent is None)
+    labels[s] = "s"
+    order = []
+    held = _pop_uncached(scheduler)
+    while index.nodes:
+        stateful = {n for n in index.nodes.values() if n.state is not None}
+        held += pool.get_new_blocks(1)
+        index.check()
+        order += sorted(labels[n] for n in stateful if not n.alive or n.state is None)
+    assert order == ["s", "a1", "a2", "b1", "b2", "c1", "c2"]
+    pool.free_blocks(held)
+
+
 # 3. Match = main's finder on the same pool.
 
 
