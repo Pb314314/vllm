@@ -80,7 +80,8 @@ class SnapshotNode:
         # Running requests whose tip is this node.
         self.pins = 0
         self.alive = True
-        # Clock value of the last touch (release through it, or unpin).
+        # Clock value of the last touch: a full-attention release through
+        # it, or its unpin.
         self.last_use = 0
 
     def chain(self) -> list["SnapshotNode"]:
@@ -368,13 +369,17 @@ class SnapshotIndex:
     # Release.
 
     def release(self, request_id: str) -> None:
-        """Touch the request's chain, newest at the tip, and unpin it."""
+        """Unpin the request's tip. Full attention first touches the whole
+        chain, newest at the tip, as block mode refreshes every block a
+        finished request held: a node keeps that recency until it becomes a
+        leaf. A hybrid state is touched only when its pin is released (a
+        deeper commit or this release), as block mode refreshes only the
+        state blocks a request held, and as the Mooncake master's
+        `--snapshot_state_touch=node` does."""
         rs = self.reqs.pop(request_id, None)
         if rs is None or rs.tip is None:
             return
-        if rs.tip.alive:
-            # Also the nodes that are not candidates yet (with children, or
-            # pinned), so they keep their recency until they become one.
+        if rs.tip.alive and not self.hybrid:
             for node in rs.tip.chain():
                 self._touch(node)
         self._unpin(rs.tip)

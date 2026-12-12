@@ -395,11 +395,12 @@ def test_request_ending_inside_the_tree_refreshes_its_prefix(mode: str):
     assert (_hit(scheduler, a + [3]), _hit(scheduler, b + [3])) == (64, 48)
 
 
-def test_shared_prefix_state_is_touched_by_every_session():
-    """Victim order vector (hybrid): a release touches the request's whole
-    chain, so a system prompt state `s` that sessions keep passing through
-    stays more recent than older sessions' snapshots, also when every later
-    turn resumes from the session's own deeper snapshot."""
+def test_hybrid_state_is_ranked_by_its_own_uses():
+    """Victim order vector (hybrid): a state is touched only when a request
+    lets go of it, as block mode refreshes only the state blocks a request
+    held (and as the Mooncake master's `--snapshot_state_touch=node`). The
+    system prompt state `s`, used once and then only passed through by later
+    turns, goes first; each session's states follow by their own last use."""
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
     pool = scheduler.kv_cache_manager.block_pool
     index = _index(scheduler)
@@ -415,7 +416,7 @@ def test_shared_prefix_state_is_touched_by_every_session():
     (s,) = (n for n in index.nodes.values() if n.parent is None)
     assert s.position == 32 and len(s.children) == 3
     labels[s] = "s"
-    assert [labels[n] for n in index.lru] == ["a1", "a2", "b1", "b2", "s", "c1", "c2"]
+    assert [labels[n] for n in index.lru] == ["s", "a1", "a2", "b1", "b2", "c1", "c2"]
     order = []
     held = _pop_uncached(scheduler)
     while index.nodes:
@@ -423,7 +424,7 @@ def test_shared_prefix_state_is_touched_by_every_session():
         held += pool.get_new_blocks(1)
         index.check()
         order += sorted(labels[n] for n in stateful if not n.alive or n.state is None)
-    assert order == ["a1", "a2", "b1", "b2", "s", "c1", "c2"]
+    assert order == ["s", "a1", "a2", "b1", "b2", "c1", "c2"]
     pool.free_blocks(held)
 
 
