@@ -796,7 +796,15 @@ def _recording_store(put_rc=256):
     return store
 
 
-def _snapshot_worker(store, *, full_attention=False, ns="ns"):
+def _snapshot_worker(
+    store,
+    *,
+    full_attention=False,
+    ns="ns",
+    attn_block_size=4,
+    attn_chunk_size=None,
+    partial_hits=False,
+):
     """Rank 0 over the send thread's stores: attention blocks of 4 tokens,
     Mamba blocks of 16, hash blocks of 4."""
     thread = _make_partial_tail_send_thread(store)
@@ -804,7 +812,10 @@ def _snapshot_worker(store, *, full_attention=False, ns="ns"):
         make_kv_cache_group(
             ["attention"],
             AttentionSpec(
-                block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32
+                block_size=attn_block_size,
+                num_kv_heads=1,
+                head_size=1,
+                dtype=torch.float32,
             ),
         )
     ]
@@ -819,8 +830,17 @@ def _snapshot_worker(store, *, full_attention=False, ns="ns"):
     worker = object.__new__(MooncakeStoreWorker)
     worker.store = store
     worker.hash_block_size = 4
-    worker.coord = MooncakeStoreCoordinator(groups, 16, 4)
+    worker.coord = MooncakeStoreCoordinator(
+        groups, 16, 4, enable_partial_hash_hits=partial_hits
+    )
     worker.token_dbs = thread.token_databases
+    if attn_chunk_size is not None:
+        db = ChunkedTokenDatabase(
+            KeyMetadata("test-model", 0, 0, 0, (0, 2)),
+            chunk_size=attn_chunk_size,
+            hash_block_size=4,
+        )
+        worker.token_dbs = [db, *worker.token_dbs[1:]]
     worker._lookup_key_prefixes = tuple(
         db.store_layout.lookup_key_prefixes([(0, 0, 0)]) for db in worker.token_dbs
     )
@@ -863,6 +883,76 @@ def test_commit_names_the_stored_kv_and_states():
         kv_keys(20, 24, 28, 32),
         kv_keys(36, 40, 44, 48),
     ]
+    assert [n["state_keys"] for n in nodes] == [
+        worker._snapshot_keys(1, 32, hashes),
+        worker._snapshot_keys(1, 48, hashes),
+    ]
+
+
+@pytest.mark.parametrize("tail_with_state", [False, True])
+def test_partial_tail_commits_with_the_state(tail_with_state):
+    """A node's own partial tail chunk is read only by a resume at that node
+    (the child stores the whole chunk again), so with snapshot_tail_with_state
+    it is committed with the node's state and is released when the master
+    drops that state."""
+    store = MagicMock()
+    store.snapshot_commit_batch.return_value = [0, 0]
+    worker = _snapshot_worker(
+        store, attn_block_size=8, attn_chunk_size=8, partial_hits=True
+    )
+    worker._snapshot_tail_with_state = tail_with_state
+    hashes = _hashes()
+    worker._commit_snapshots(SnapshotCommit("req-a", 16, [28, 44], hashes))
+    (nodes,) = store.snapshot_commit_batch.call_args.args
+
+    def kv_keys(*ends):
+        return [k for p in ends for k in worker._snapshot_keys(0, p, hashes)]
+
+    def states(end):
+        return worker._snapshot_keys(1, end, hashes)
+
+    # 28 and 44 end inside 8-token blocks: the child stores block 24..32 again.
+    if tail_with_state:
+        assert [n["keys"] for n in nodes] == [kv_keys(24), kv_keys(32, 40)]
+        assert [n["state_keys"] for n in nodes] == [
+            states(28) + kv_keys(28),
+            states(44) + kv_keys(44),
+        ]
+    else:
+        assert [n["keys"] for n in nodes] == [kv_keys(24, 28), kv_keys(32, 40, 44)]
+        assert [n["state_keys"] for n in nodes] == [states(28), states(44)]
+
+
+def test_tail_chunk_shared_with_the_child_stays():
+    """With Store chunks smaller than the block, an end on a chunk boundary
+    keys its last chunk exactly as the child does: it stays in keys."""
+    store = MagicMock()
+    store.snapshot_commit_batch.return_value = [0, 0]
+    worker = _snapshot_worker(
+        store, attn_block_size=8, attn_chunk_size=4, partial_hits=True
+    )
+    worker._snapshot_tail_with_state = True
+    hashes = _hashes()
+    worker._commit_snapshots(SnapshotCommit("req-a", 16, [28, 44], hashes))
+    (nodes,) = store.snapshot_commit_batch.call_args.args
+    assert worker._snapshot_keys(0, 28, hashes)[0] in nodes[0]["keys"]
+    assert [n["state_keys"] for n in nodes] == [
+        worker._snapshot_keys(1, 28, hashes),
+        worker._snapshot_keys(1, 44, hashes),
+    ]
+
+
+def test_aligned_end_has_no_tail_to_move():
+    """A block-aligned end's last block is the child's prefix: it stays in keys."""
+    store = MagicMock()
+    store.snapshot_commit_batch.return_value = [0, 0]
+    worker = _snapshot_worker(
+        store, attn_block_size=8, attn_chunk_size=8, partial_hits=True
+    )
+    worker._snapshot_tail_with_state = True
+    hashes = _hashes()
+    worker._commit_snapshots(SnapshotCommit("req-a", 16, [32, 48], hashes))
+    (nodes,) = store.snapshot_commit_batch.call_args.args
     assert [n["state_keys"] for n in nodes] == [
         worker._snapshot_keys(1, 32, hashes),
         worker._snapshot_keys(1, 48, hashes),
