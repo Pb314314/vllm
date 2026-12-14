@@ -3134,8 +3134,20 @@ class MooncakeStoreWorker:
         for end in ends:
             node_id = self._snapshot_id(hashes, end)
             parent_id = self._snapshot_id(hashes, parent)
-            kv = keys(self.coord.snapshot_kv_blocks(hashes, parent, end))
+            kv: list[str] = []
             tail = keys((group_id, end) for group_id in self.coord.mamba_group_ids)
+            for group_id, num_tokens in self.coord.snapshot_kv_blocks(
+                hashes, parent, end
+            ):
+                block_keys = self._snapshot_keys(group_id, num_tokens, hashes)
+                # A partial last chunk keyed at `end` is read only by a resume
+                # at `end` (a child stores the whole chunk again), so it is
+                # released with this node's tail.
+                if num_tokens == end and end % self.token_dbs[group_id].chunk_size:
+                    n = len(self._lookup_key_prefixes[group_id])
+                    tail += block_keys[-n:]
+                    block_keys = block_keys[:-n]
+                kv += block_keys
             # A step over Mooncake's entries per node commits its first keys as
             # segments, each the parent of the next, then the node.
             num_segments = 0

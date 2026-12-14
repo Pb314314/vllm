@@ -479,7 +479,11 @@ keeps it from eviction until rank 0 commits it or `--prefix_index_pending_ttl_ms
   `--prefix-caching-hash-algo` (`sha256` or `sha256_cbor`); `kv_role` `kv_both`.
 - **What is committed:** a node where every rank stored the prefix (a job a rank
   failed to store makes nothing resumable). Hybrid models: every state the store
-  saves on the snapshot grid. Full-attention models: a node every
+  saves on the snapshot grid. A hybrid node that ends inside a Store chunk (e.g.
+  a prompt end under DCP, where a chunk spans many snapshot positions) commits
+  that partial chunk with its state keys: only a resume at that position reads
+  it (a deeper node stores the whole chunk again), so the master frees it when
+  it drops the state. Full-attention models: a node every
   `prefix_index_kv_unit_tokens`, at the prompt's last block and at the request's
   last stored block once it finished; the blocks in between are resumable inside
   a node. Commits run in the background; past 1024 pending chains the oldest are
