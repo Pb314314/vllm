@@ -467,13 +467,6 @@ reset waits at most 60 seconds.
   tokens between snapshot nodes committed while a request runs (a positive
   multiple of the snapshot granularity). Every stored block stays resumable inside
   a node. Default: `2048`, rounded up to a multiple of the granularity.
-- `snapshot_tail_with_state` (bool): With `enable_snapshot` on a hybrid model,
-  commit a snapshot's last partial Store chunk with its state, so the master
-  frees that chunk when it drops the state. Only a resume at that exact
-  position reads the chunk (a deeper snapshot stores the whole chunk again).
-  Without it, the chunk stays referenced until every snapshot below it is
-  evicted. It matters when snapshot positions are not on the chunk grid (e.g.
-  DCP, where a chunk spans many snapshot positions). Default: `false`.
 
 #### Snapshot mode
 
@@ -490,7 +483,11 @@ registered under it.
   every rank stored it; nothing extra is saved.
     - Hybrid models: every state the store saves on the snapshot grid (chunk
       ends, the prompt end and, with `save_decode_cache`, the decode states the
-      core keeps).
+      core keeps). A node that ends inside a Store chunk (e.g. a prompt end
+      under DCP, where a chunk spans many snapshot positions) commits that
+      partial chunk with its state: only a resume at that position reads it (a
+      deeper node stores the whole chunk again), so the master frees it when
+      it drops the state.
     - Full-attention models: a node at every `snapshot_kv_unit_tokens`, at the
       prompt's last block, and at the request's last stored block once it
       finished (decode blocks with `save_decode_cache`). Every stored block in

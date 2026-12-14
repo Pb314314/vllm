@@ -1648,7 +1648,6 @@ class MooncakeStoreWorker:
     # The master gave this engine's namespace to an engine with other store
     # keys (after a master restart): its snapshots cannot be loaded here.
     _snapshot_rejected = False
-    _snapshot_tail_with_state = False
     _snapshot_drop_warned_at = -math.inf
 
     @staticmethod
@@ -1728,9 +1727,6 @@ class MooncakeStoreWorker:
         self.kv_role = kv_role
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
-        self._snapshot_tail_with_state = (
-            extra_config.get("snapshot_tail_with_state", False) is True
-        )
         self.can_put = (
             self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
         )
@@ -3051,12 +3047,11 @@ class MooncakeStoreWorker:
             tail: list[str] = []
             for group_id, num_tokens in blocks:
                 block_keys = self._snapshot_keys(group_id, num_tokens, hashes)
-                # The partial chunk keyed at `end` is read only by a resume
-                # at `end` (a child stores the full chunk): it lives and dies
-                # with this node's state.
+                # A partial last chunk keyed at `end` is read only by a resume
+                # at `end` (a child stores the whole chunk again), so it is
+                # released with this node's state.
                 if (
-                    self._snapshot_tail_with_state
-                    and resume != "kv_prefix"
+                    resume != "kv_prefix"
                     and num_tokens == end
                     and end % self.token_dbs[group_id].chunk_size
                 ):
