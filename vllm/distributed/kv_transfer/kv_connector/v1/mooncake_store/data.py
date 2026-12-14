@@ -411,6 +411,8 @@ class MooncakeStoreWorkerMetadata(KVConnectorWorkerMetadata):
     """Maps `ReqMeta.store_job_id` to the number of ranks done with that job."""
 
     completed_saves: dict[int, int] = field(default_factory=dict)
+    # Jobs a rank finished without storing all of their keys.
+    failed_saves: set[int] = field(default_factory=set)
 
     def aggregate(
         self, other: "KVConnectorWorkerMetadata"
@@ -420,6 +422,7 @@ class MooncakeStoreWorkerMetadata(KVConnectorWorkerMetadata):
             self.completed_saves[store_job_id] = (
                 self.completed_saves.get(store_job_id, 0) + count
             )
+        self.failed_saves |= other.failed_saves
         return self
 
 
@@ -444,7 +447,8 @@ class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
 @dataclass
 class SnapshotCommit:
     """A chain of snapshot nodes at `positions`, rooted at `parent` (0: none),
-    whose keys the request's save jobs have stored on every rank."""
+    whose keys every rank reported stored. The master still checks that the
+    keys exist (a commit is fail-closed): a key can be evicted since."""
 
     req_id: str
     parent: int

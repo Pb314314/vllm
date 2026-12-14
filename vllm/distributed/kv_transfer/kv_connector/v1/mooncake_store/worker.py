@@ -710,6 +710,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
         # store_job_id -> times this rank finished with it, drained every step
         # so the scheduler can release the blocks it referenced for those jobs.
         self._completed_saves: dict[int, int] = {}
+        # Finished jobs that did not store everything they were given.
+        self._failed_saves: set[int] = set()
         self.enable_kv_event = enable_kv_event
         # Caller always passes a non-None ReplicateConfig — see
         # MooncakeStoreWorker.__init__ where store_replicate_config is built.
@@ -750,12 +752,13 @@ class KVCacheStoreSendingThread(KVTransferThread):
             self._saved_offset.pop(req_id, None)
             self._retry_token_ids.pop(req_id, None)
 
-    def finish_store_job(self, req_meta: ReqMeta) -> None:
+    def finish_store_job(self, req_meta: ReqMeta, stored: bool = True) -> None:
         """Retire a job from the ledger and report its blocks as no longer read.
 
         Every path out of a job must reach this, skips and failures included: a
         job that never reports leaves its blocks referenced for the rest of the
         run. The discard is a no-op for a job whose generation already retired.
+        `stored` is False unless the job's keys are all in the store.
         """
         store_job_id = req_meta.store_job_id
         assert store_job_id is not None, (
@@ -768,12 +771,20 @@ class KVCacheStoreSendingThread(KVTransferThread):
             self._completed_saves[store_job_id] = (
                 self._completed_saves.get(store_job_id, 0) + 1
             )
+            if not stored:
+                self._failed_saves.add(store_job_id)
 
     def take_completed_saves(self) -> dict[int, int]:
         with self.done_task_lock:
             completed = self._completed_saves
             self._completed_saves = {}
         return completed
+
+    def take_failed_saves(self) -> set[int]:
+        with self.done_task_lock:
+            failed = self._failed_saves
+            self._failed_saves = set()
+        return failed
 
     def _record_saved_offset(self, req_meta: ReqMeta, offset: int) -> None:
         # Guard on job liveness so neither a concurrent finish/preempt pop nor a
@@ -1024,6 +1035,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         # The single `finally` is the only way out, so the scheduler releases
         # this job's GPU block references however the job ends.
         save_completed = False
+        nothing_to_save = False
         available_token_len = 0
         checkpoint_len = 0
         req_id = req_meta.req_id
@@ -1064,6 +1076,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
 
             save_start = self._saved_offset.get(req_id, 0)
             if checkpoint_len <= save_start:
+                nothing_to_save = True
                 return
 
             # Within each lcm region only per-spec relevant chunks are loaded
@@ -1358,7 +1371,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     token_ids_start,
                     event_token_ids,
                 )
-            self.finish_store_job(req_meta)
+            self.finish_store_job(req_meta, stored=save_completed or nothing_to_save)
             self.request_queue.task_done()
 
 
@@ -2812,9 +2825,14 @@ class MooncakeStoreWorker:
         if self.kv_send_thread is None:
             return None
         completed_saves = self.kv_send_thread.take_completed_saves()
-        if not completed_saves:
+        # Taken second, so a failure never reaches the scheduler after its job's
+        # completion (before it is harmless).
+        failed_saves = self.kv_send_thread.take_failed_saves()
+        if not completed_saves and not failed_saves:
             return None
-        return MooncakeStoreWorkerMetadata(completed_saves=completed_saves)
+        return MooncakeStoreWorkerMetadata(
+            completed_saves=completed_saves, failed_saves=failed_saves
+        )
 
     def _init_prefix_index(self, vllm_config: VllmConfig) -> None:
         """Worker rank 0 with `enable_prefix_index`: answer lookups from, and

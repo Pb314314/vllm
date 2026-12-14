@@ -886,6 +886,10 @@ class MooncakeStoreScheduler:
             return
         pool = self._gpu_block_pool
         assert pool is not None
+        if self.snapshot_mode:
+            # A job a rank did not store in full makes no snapshot resumable.
+            for store_job_id in meta.failed_saves:
+                self._snapshot_drop_job(store_job_id)
         for store_job_id, count in meta.completed_saves.items():
             pinned = self._pinned_saves.get(store_job_id)
             if pinned is None:

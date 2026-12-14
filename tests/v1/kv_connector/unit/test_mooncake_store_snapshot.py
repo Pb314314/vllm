@@ -33,6 +33,7 @@ from tests.v1.kv_connector.unit.test_mooncake_store_scheduler import (
 )
 from tests.v1.kv_connector.unit.test_mooncake_store_worker import (
     _make_partial_tail_send_thread,
+    _make_store_req,
     _make_store_sending_thread,
     _run_store_req,
 )
@@ -175,12 +176,13 @@ def _step(
     return scheduler.build_connector_meta(output)
 
 
-def _done(scheduler, meta, num_workers=1):
+def _done(scheduler, meta, num_workers=1, failed=False):
     for job in meta.requests:
         scheduler.update_connector_output(
             KVConnectorOutput(
                 kv_connector_worker_meta=MooncakeStoreWorkerMetadata(
-                    completed_saves={job.store_job_id: num_workers}
+                    completed_saves={job.store_job_id: num_workers},
+                    failed_saves={job.store_job_id} if failed else set(),
                 )
             )
         )
@@ -232,6 +234,18 @@ def test_preemption_drops_the_queued_jobs_credit():
     meta = _step(scheduler, 0, 32, offers=[(1, 7, 32)])
     request.status = RequestStatus.PREEMPTED
     _step(scheduler, preempted=True)
+    _done(scheduler, meta)
+    assert not _step(scheduler, done=True).snapshot_commits
+    assert not scheduler._snapshot_reqs
+
+
+def test_a_job_a_rank_did_not_store_gets_no_credit():
+    """A rank that failed (or skipped) a put reports the job failed: its
+    positions are not committed, though every rank finished it."""
+    scheduler = _scheduler()
+    scheduler._num_workers = 2
+    meta = _step(scheduler, 0, 32, offers=[(1, 7, 32)])
+    _done(scheduler, meta, failed=True)
     _done(scheduler, meta)
     assert not _step(scheduler, done=True).snapshot_commits
     assert not scheduler._snapshot_reqs
@@ -1313,6 +1327,17 @@ def test_mooncake_prefix_index_calls_the_binding():
     config = SimpleNamespace(prefix_index_pending=None)
     assert enable_pending_protection(config) and config.prefix_index_pending
     assert not enable_pending_protection(SimpleNamespace())
+
+
+@pytest.mark.parametrize("put_rc", [256, -200])
+def test_a_job_reports_whether_it_stored_its_keys(put_rc):
+    """A rank reports a job whose put failed, so its positions get no
+    credit (see `test_a_job_a_rank_did_not_store_gets_no_credit`)."""
+    thread = _make_store_sending_thread(_recording_store(put_rc))
+    req = _make_store_req("r", [b"a" * 32, b"b" * 32])
+    _run_store_req(thread, req)
+    assert thread.take_completed_saves() == {req.store_job_id: 1}
+    assert thread.take_failed_saves() == (set() if put_rc > 0 else {req.store_job_id})
 
 
 # ---------------------------------------------------------------------------
