@@ -1814,6 +1814,55 @@ def test_real_master_commits_a_long_hybrid_step_as_segments(real_index_store):
     assert _stat_statuses(worker, "prefix_commit") == ["ok", "ok"]
 
 
+@pytest.mark.parametrize("junction", [True, False])
+def test_real_master_evicts_a_superseded_tip_first(real_index_store, junction):
+    """Superseded-first eviction: a tip the chain moved past (turn N, one
+    child) gives its tail before older nodes; a shared-prefix junction
+    committed as a checkpoint is not superseded, so it keeps its tail."""
+    store = real_index_store
+    worker = _real_worker(store)
+    if not worker._prefix_index.sends_kind:
+        pytest.skip("the Mooncake binding has no node kinds")
+    pending = pytest.importorskip("mooncake.store").ReplicateConfig()
+    pending.prefix_index_pending = True
+    hashes = _hashes(16)
+    tails = {p: worker._snapshot_keys(1, p, hashes) for p in (16, 32, 48)}
+    for key in itertools.chain(*tails.values()):
+        assert store.put(key, b"s" * (8 << 20), pending) == 0
+    _put(
+        store, [k for n in range(4, 49, 4) for k in worker._snapshot_keys(0, n, hashes)]
+    )
+    # The junction at 16 (oldest), then turn N at 32 and turn N+1 at 48.
+    for parent, position in ((0, 16), (16, 32), (32, 48)):
+        checkpoints = [16] if junction else []
+        worker._commit_snapshots(
+            SnapshotCommit("r", parent, [position], hashes, checkpoints)
+        )
+    assert _stat_statuses(worker, "prefix_commit") == ["ok"] * 3
+
+    def stored():
+        # `is_exist` leases what it finds, which keeps an evicted tail alive.
+        return {p: set(store.batch_probe_key(ks)) == {1} for p, ks in tails.items()}
+
+    # Past the master's high watermark (90% of the 64 MiB segment) with puts
+    # it may not evict: one round takes one 8 MiB tail.
+    fillers = [f"filler-{uuid.uuid4().hex}" for _ in range(4)]
+    try:
+        for key in fillers:
+            assert store.put(key, b"f" * (9 << 20), pending) == 0
+        deadline = time.monotonic() + 10
+        while all(stored().values()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        gone = 32 if junction else 16
+        assert stored() == {p: p != gone for p in tails}
+        assert worker.lookup(52, hashes).hit_length == 48
+        diverged = hashes[:9] + _hashes(4)
+        assert worker.lookup(52, diverged).hit_length == (16 if junction else 32)
+    finally:
+        for key in fillers:
+            store.remove(key)
+
+
 def test_real_master_reset_drops_the_index(real_index_store):
     """The external reset waits for the committer and runs
     `remove_all(force=True)`, which drops the tenant's indexes and their
