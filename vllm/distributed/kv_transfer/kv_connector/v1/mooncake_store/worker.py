@@ -10,7 +10,6 @@ Includes the store worker, transfer threads, lookup server,
 and MooncakeDistributedStore integration.
 """
 
-import bisect
 import collections
 import concurrent.futures
 import dataclasses
@@ -22,7 +21,7 @@ import queue
 import socket
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -85,6 +84,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_index import (  # noqa: E501
     PREFIX_MATCH_MAX_CANDIDATES,
+    PREFIX_NODE_MAX_ENTRIES,
     PREFIX_TAIL_MAX_CANDIDATES,
     PrefixIndex,
     PrefixIndexReply,
@@ -3105,43 +3105,75 @@ class MooncakeStoreWorker:
         ends = [p for p in job.positions if p > parent]
         if not ends:  # A snapshot at or past the chain's end already exists.
             return []
-        kv_blocks: list[list[tuple[int, int]]] = [[] for _ in ends]
-        resume = self._snapshot_layout.resume
-        if resume == "kv_prefix":
-            # Full attention with block-aligned ends: one mask serves every node.
-            for block in self.coord.snapshot_kv_blocks(hashes, parent, ends[-1]):
-                kv_blocks[bisect.bisect_left(ends, block[1])].append(block)
-        else:
-            kv_blocks = [
-                self.coord.snapshot_kv_blocks(hashes, start, end)
-                for start, end in zip([parent, *ends], ends)
+
+        def keys(blocks: Iterable[tuple[int, int]]) -> list[str]:
+            return [
+                key
+                for group_id, num_tokens in blocks
+                for key in self._snapshot_keys(group_id, num_tokens, hashes)
             ]
-        granularity = self._snapshot_layout.granularity
+
+        if self._snapshot_layout.resume == "kv_prefix":
+            return self._kv_prefix_nodes(job, parent, ends, keys)
         nodes: list[PrefixNode] = []
-        for end, blocks in zip(ends, kv_blocks):
-            aliases = (
-                range(parent + granularity, end, granularity)
-                if resume == "kv_prefix"
-                else ()
-            )
+        for end in ends:
             nodes.append(
                 PrefixNode(
                     id=self._snapshot_id(hashes, end),
                     parent=self._snapshot_id(hashes, parent),
-                    keys=[
-                        key
-                        for group_id, num_tokens in blocks
-                        for key in self._snapshot_keys(group_id, num_tokens, hashes)
-                    ],
-                    tail_keys=[
-                        key
-                        for group_id in self.coord.mamba_group_ids
-                        for key in self._snapshot_keys(group_id, end, hashes)
-                    ],
-                    aliases=[self._snapshot_id(hashes, p) for p in aliases],
+                    keys=keys(self.coord.snapshot_kv_blocks(hashes, parent, end)),
+                    tail_keys=keys(
+                        (group_id, end) for group_id in self.coord.mamba_group_ids
+                    ),
                 )
             )
             parent = end
+        return nodes
+
+    def _kv_prefix_nodes(
+        self,
+        job: SnapshotCommit,
+        parent: int,
+        ends: list[int],
+        keys: Callable[[Iterable[tuple[int, int]]], list[str]],
+    ) -> list[PrefixNode]:
+        """Full attention with block-aligned ends: one mask serves every node,
+        and a node aliases the granularity positions inside it. A node that
+        would exceed Mooncake's entries per node ends early, at a position
+        inside it (any position is resumable here)."""
+        hashes = job.block_hashes
+        g = self._snapshot_layout.granularity
+        steps = range(parent + g, ends[-1] + 1, g)
+        step_blocks: list[list[tuple[int, int]]] = [[] for _ in steps]
+        for block in self.coord.snapshot_kv_blocks(hashes, parent, ends[-1]):
+            step_blocks[(block[1] - parent - 1) // g].append(block)
+        # The steps and keys of each node; a node ends at each of `ends`.
+        cuts = set(ends[:-1])
+        groups: list[tuple[list[int], list[str]]] = [([], [])]
+        for step, blocks in zip(steps, step_blocks):
+            node_steps, node_keys = groups[-1]
+            step_keys = keys(blocks)
+            if node_steps and (
+                len(node_keys) + len(step_keys) + len(node_steps)
+                > PREFIX_NODE_MAX_ENTRIES
+            ):
+                node_steps, node_keys = [], []
+                groups.append((node_steps, node_keys))
+            node_steps.append(step)
+            node_keys += step_keys
+            if step in cuts:
+                groups.append(([], []))
+        nodes: list[PrefixNode] = []
+        for node_steps, node_keys in groups:
+            nodes.append(
+                PrefixNode(
+                    id=self._snapshot_id(hashes, node_steps[-1]),
+                    parent=self._snapshot_id(hashes, parent),
+                    keys=node_keys,
+                    aliases=[self._snapshot_id(hashes, p) for p in node_steps[:-1]],
+                )
+            )
+            parent = node_steps[-1]
         return nodes
 
     def _prefix_commit(

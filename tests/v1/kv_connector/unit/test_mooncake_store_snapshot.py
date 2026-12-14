@@ -1048,6 +1048,44 @@ def test_full_attention_nodes_split_one_mask():
     assert all(not n.tail_keys for n in master.committed)
 
 
+def test_full_attention_nodes_fit_mooncakes_entries_per_node(monkeypatch):
+    """A kv_prefix node over Mooncake's entries per node (keys and aliases)
+    is split at positions inside it, so the long first save of a prompt
+    still commits; every position stays resumable."""
+    monkeypatch.setattr(f"{WORKER}.PREFIX_NODE_MAX_ENTRIES", 6)
+    master = FakePrefixMaster(node_max_entries=6)
+    worker = _snapshot_worker(full_attention=True)
+    _attach(worker, master, full_attention=True)
+    hashes = _hashes(10)
+    _committed(worker, master, [32], hashes)
+    assert [n.id for n in master.committed] == [
+        worker._snapshot_id(hashes, p) for p in (12, 24, 32)
+    ]
+    assert max(n.num_entries for n in master.committed) <= 6
+    assert _stat_statuses(worker, "prefix_commit") == ["ok"]
+    assert worker.lookup(33, hashes).hit_length == 32
+    assert worker.lookup(33, hashes[:5] + _hashes(5)).hit_length == 20
+
+
+def test_a_hybrid_node_over_mooncakes_entries_per_node_is_refused():
+    """A hybrid node can only end where a state is saved, so one over
+    Mooncake's entries per node is not split: the master refuses it
+    (INVALID_PARAMS) with the nodes below it, it is counted as an error and
+    not retried, and the chain above it stays resumable."""
+    master = FakePrefixMaster(node_max_entries=5)
+    worker = _snapshot_worker()
+    _attach(worker, master)
+    hashes = _hashes()
+    _committed(worker, master, [16], hashes)  # 4 KV keys and a state
+    master.node_max_entries = 4
+    _stored(worker, master, hashes, [16, 32, 48])
+    with patch(f"{WORKER}.logger") as log:
+        worker._commit_snapshots(SnapshotCommit("r", 16, [32, 48], hashes))
+    assert _stat_statuses(worker, "prefix_commit") == ["ok", "error"]
+    assert master.match_leases == [] and log.warning.call_count == 1
+    assert worker.lookup(60, hashes).hit_length == 16
+
+
 def test_a_commit_names_every_ranks_keys():
     """With TP 2 and two PP stages, rank 0's nodes name the keys of every
     rank and stage, the same keys the per-key lookup checks."""
