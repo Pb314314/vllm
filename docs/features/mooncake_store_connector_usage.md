@@ -500,8 +500,8 @@ keeps it from eviction until rank 0 commits it or `--prefix_index_pending_ttl_ms
   at runtime when the master restarts without the index or refuses to create it
   again. An index lost in a master restart or created again since (by another
   instance with the same store keys) is created again, or found; if creating it
-  fails, it is retried after 1, 2, 4, 8 and 16 seconds (lookups miss meanwhile)
-  before the fallback. The engine returns to the index only when it restarts.
+  fails, later calls try again (and miss) for 30 seconds before the fallback.
+  The engine returns to the index only when it restarts.
 - `POST /reset_prefix_cache?reset_external=true` drops the queued commits, waits
   up to 30 seconds for the one in flight (the reset fails otherwise), then runs
   `remove_all(force=True)`, which also drops every prefix index of the tenant:
