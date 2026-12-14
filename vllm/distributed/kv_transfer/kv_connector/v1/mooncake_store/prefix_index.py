@@ -88,6 +88,9 @@ class PrefixNode:
     tail_keys: list[str] = field(default_factory=list)
     # Ids of earlier positions the node's keys cover (`node` resume).
     aliases: list[bytes] = field(default_factory=list)
+    # False for a segment (`tail` resume): the first keys of a step over
+    # Mooncake's entries per node, never a match.
+    resumable: bool = True
 
     @property
     def num_entries(self) -> int:
@@ -130,14 +133,13 @@ class MooncakePrefixIndex:
         self.compat_token = compat_token
         self.epoch = 0
         # Mooncake's limits, as `mooncake.store` exports them (the defaults
-        # are its first release's). Ids are 32-byte block hashes, so a match
-        # stays far under its 8 MiB of candidates.
+        # are its first release's).
         try:
             limits: Any = importlib.import_module("mooncake.store")
         except ImportError:
             limits = None
         self.max_node_entries = getattr(limits, "PREFIX_INDEX_MAX_NODE_ENTRIES", 2048)
-        self.max_candidates = getattr(limits, "PREFIX_INDEX_MAX_CANDIDATES", 1 << 17)
+        self.max_match_bytes = getattr(limits, "PREFIX_INDEX_MAX_MATCH_BYTES", 8 << 20)
         self.tail_window = getattr(limits, "PREFIX_INDEX_TAIL_WINDOW", 4096)
         self.max_commit_bytes = getattr(
             limits, "PREFIX_INDEX_MAX_COMMIT_BYTES", 16 << 20
@@ -161,14 +163,15 @@ class MooncakePrefixIndex:
 
     def commit_batch(self, nodes: Sequence[PrefixNode]) -> list[PrefixIndexReply]:
         """Commit `nodes` in order, one reply per node, in calls of at most
-        half of Mooncake's bytes per call. A call that fails a node ends the
-        batch (the nodes below it would miss their parent)."""
+        half of Mooncake's bytes per call that keep a step's segments with
+        its node. A call that fails a node ends the batch (the nodes below it
+        would miss their parent)."""
         budget = self.max_commit_bytes // 2
         replies: list[PrefixIndexReply] = []
         start = size = 0
         for end, node in enumerate(nodes):
             node_size = node.wire_size
-            if end > start and size + node_size > budget:
+            if end > start and nodes[end - 1].resumable and size + node_size > budget:
                 if not self._commit_call(nodes[start:end], replies):
                     break
                 start, size = end, 0
@@ -186,13 +189,15 @@ class MooncakePrefixIndex:
             codes = self._store.prefix_commit_batch(
                 self.name,
                 [
-                    # Exactly the fields Mooncake takes: it refuses others.
+                    # Exactly the fields Mooncake takes: it refuses others, and
+                    # `resumable` with `node` resume.
                     {
                         "id": n.id,
                         "parent": n.parent,
                         "keys": n.keys,
                         "tail_keys": n.tail_keys,
                         "aliases": n.aliases,
+                        **({} if n.resumable else {"resumable": False}),
                     }
                     for n in nodes
                 ],

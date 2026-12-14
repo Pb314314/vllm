@@ -723,14 +723,14 @@ class _FakeIndex:
         return self.resolve(node_id) is not None
 
 
-_NODE_FIELDS = {"id", "parent", "keys", "tail_keys", "aliases"}
+_NODE_FIELDS = {"id", "parent", "keys", "tail_keys", "aliases", "resumable"}
 
 
 class FakePrefixStore(_DictStore):
     """A `MooncakeDistributedStore` with Mooncake's prefix index, at the
     binding level: fail-closed commits over the stored objects, idempotent
-    ids, aliases (`node`), tails (`tail`), epochs, strict node fields and
-    the entry, candidate and tail-window limits. `fail[op] = code` answers
+    ids, aliases (`node`), tails and segments (`tail`), epochs, strict node
+    fields and the entry and tail-window limits. `fail[op] = code` answers
     every `op` call (create, commit, match) with `code`; `supported=False`
     is a master older than the index, `enabled=False` one without
     `--enable_prefix_index`."""
@@ -817,6 +817,14 @@ class FakePrefixStore(_DictStore):
         codes = []
         for node in sent:
             codes.append(-1803 if any(codes) else self._commit(index, node))
+        # A segment left without a committed child is dropped with the call.
+        for node, code in zip(sent, codes):
+            if (
+                not node.resumable
+                and code == 0
+                and not any(v.parent == node.id for v in index.nodes.values())
+            ):
+                index.nodes.pop(node.id, None)
         return codes
 
     def _commit(self, index, node):
@@ -825,9 +833,10 @@ class FakePrefixStore(_DictStore):
             node.num_entries > self.max_node_entries
             or (node.tail_keys if index.resume == "node" else node.aliases)
             or any(len(a) != len(node.id) for a in node.aliases)
+            or not (node.resumable or index.resume == "tail" and not node.tail_keys)
         ):
             return -600  # INVALID_PARAMS
-        if (existing := index.nodes.get(node.id)) is not None:
+        if (existing := index.nodes.get(node.id)) is not None and node.resumable:
             # A re-commit touches the node (its parent is not checked), or
             # gives a `tail` node without one its tail.
             if index.resume == "tail" and not existing.has_tail:
@@ -846,7 +855,7 @@ class FakePrefixStore(_DictStore):
     def prefix_match(self, name, candidates, lease=True, expected_epoch=0, id_len=0):
         self.match_leases.append(lease)
         if code := self._refusal("match", name, expected_epoch):
-            return {"code": code, "deepest_index": -1, "id": b"", "epoch": 0}
+            return {"code": code, "deepest_index": -1, "epoch": 0}
         assert isinstance(candidates, bytes) and len(candidates) % id_len == 0
         ids = [candidates[i : i + id_len] for i in range(0, len(candidates), id_len)]
         index = self.indexes[name]
@@ -856,8 +865,7 @@ class FakePrefixStore(_DictStore):
         )
         if lease and deepest >= 0:
             self.leased.append(ids[deepest])
-        found = ids[deepest] if deepest >= 0 else b""
-        return {"code": 0, "deepest_index": deepest, "id": found, "epoch": index.epoch}
+        return {"code": 0, "deepest_index": deepest, "epoch": index.epoch}
 
 
 # ---------------------------------------------------------------------------
@@ -1062,28 +1070,54 @@ def test_full_attention_nodes_fit_mooncakes_entries_per_node():
     assert worker.lookup(33, hashes[:5] + _hashes(5)).hit_length == 20
 
 
-def test_a_hybrid_node_over_mooncakes_entries_per_node_stops_the_request():
-    """A hybrid node can only end where a state is saved, so one over
-    Mooncake's entries per node cannot be split: it is not sent, counted as
-    dropped with one warning, and the request commits nothing more (each
-    later chain would only need a bigger node), with no RPC at all. Other
-    requests go on; the chain above it stays resumable."""
+def test_a_long_hybrid_step_commits_as_segments():
+    """A hybrid node can only end where a state is saved, so a step over
+    Mooncake's entries per node commits its first keys as segments (never a
+    match), each the parent of the next, and the rest with the state as the
+    node, in the same call."""
     worker = _snapshot_worker()
     _attach(worker, max_node_entries=5)
     store = worker.store
     hashes = _hashes(16)
     _committed(worker, [16], hashes)  # 4 KV keys and a state
-    _stored(worker, hashes, [16, 32, 48, 64])
-    calls = list(store.calls)
+    _stored(worker, hashes, [16, 48, 64])
+    calls = store.calls.count("commit")
+    # 8 KV keys and a state, then 4 and a state.
+    worker._commit_snapshots(SnapshotCommit("r", 16, [48, 64], hashes))
+    assert store.calls.count("commit") == calls + 1
+    ids = [worker._snapshot_id(hashes, p) for p in (16, 48, 64)]
+    assert [
+        (n.id, n.parent, len(n.keys), len(n.tail_keys), n.resumable)
+        for n in store.committed[-3:]
+    ] == [
+        (ids[1] + b"#0", ids[0], 5, 0, False),
+        (ids[1], ids[1] + b"#0", 3, 1, True),
+        (ids[2], ids[1], 4, 1, True),
+    ]
+    assert worker.lookup(68, hashes).hit_length == 64
+    # A segment is no match: a prompt that diverges inside the step resumes
+    # at its parent.
+    assert worker.lookup(68, hashes[:10] + _hashes(6)).hit_length == 16
+    assert _stat_statuses(worker, "prefix_commit") == ["ok", "ok"]
+
+
+def test_a_commit_at_the_tenant_heap_budget_is_rejected():
+    """`LIMIT` on a commit means the tenant's nodes are at its heap budget:
+    the commit is rejected (counted, warned), the index stays on, and
+    commits land again once eviction frees room."""
+    worker = _snapshot_worker()
+    _attach(worker)
+    store = worker.store
+    hashes = _hashes()
+    store.fail["commit"] = -1804
     with patch(f"{WORKER}.logger") as log:
-        # 8 KV keys and a state: its parent at 32 was never committed.
-        worker._commit_snapshots(SnapshotCommit("r", 16, [48], hashes))
-        worker._commit_snapshots(SnapshotCommit("r", 48, [64], hashes))
-    assert store.calls == calls and log.warning.call_count == 1
-    assert _stat_statuses(worker, "prefix_commit") == ["ok", "dropped"]
-    assert worker.lookup(60, hashes).hit_length == 16
-    worker._commit_snapshots(SnapshotCommit("other", 16, [32], hashes))
-    assert worker.lookup(60, hashes).hit_length == 32
+        _committed(worker, [16], hashes)
+    assert worker._prefix_index is not None
+    assert "LIMIT" in log.warning.call_args.args[0] % log.warning.call_args.args[1:]
+    del store.fail["commit"]
+    _committed(worker, [16], hashes)
+    assert worker.lookup(40, hashes).hit_length == 16
+    assert _stat_statuses(worker, "prefix_commit") == ["rejected", "ok"]
 
 
 def test_a_commit_names_every_ranks_keys():
@@ -1464,8 +1498,9 @@ def test_close_does_not_wait_for_a_hung_commit(monkeypatch):
 
 def test_commit_calls_stay_under_mooncakes_bytes_per_call(monkeypatch):
     """A batch goes in calls of at most half of Mooncake's bytes per call
-    (read from `mooncake.store`), and stops at a call that fails a node: the
-    nodes below it would miss their parent."""
+    (read from `mooncake.store`) that keep a segment with its child (an open
+    segment is dropped with its call), and stops at a call that fails a
+    node: the nodes below it would miss their parent."""
     ids = [bytes([i]) * 32 for i in range(1, 5)]
     nodes = [
         PrefixNode(i, p, [f"k{n}"]) for n, (i, p) in enumerate(zip(ids, [b"", *ids]))
@@ -1483,6 +1518,11 @@ def test_commit_calls_stay_under_mooncakes_bytes_per_call(monkeypatch):
     assert store.calls.count("commit") == 2
     store.restart()
     index.create()
+    segmented = [nodes[0], dataclasses.replace(nodes[1], resumable=False), *nodes[2:]]
+    assert all(r.ok for r in index.commit_batch(segmented))
+    assert store.calls.count("commit") == 4
+    store.restart()
+    index.create()
     del store._data["k1"]
     assert [r.status for r in index.commit_batch(nodes)] == [
         PrefixIndexStatus.OK,
@@ -1490,7 +1530,7 @@ def test_commit_calls_stay_under_mooncakes_bytes_per_call(monkeypatch):
         PrefixIndexStatus.PARENT_NOT_FOUND,
         PrefixIndexStatus.PARENT_NOT_FOUND,
     ]
-    assert store.calls.count("commit") == 3
+    assert store.calls.count("commit") == 5
 
 
 @pytest.mark.parametrize("put_rc", [256, -200])
@@ -1684,6 +1724,20 @@ def test_real_master_full_attention_resumes_inside_a_snapshot(
     _committed(worker, positions, hashes)
     assert worker.lookup(33, hashes).hit_length == 32
     assert worker.lookup(33, hashes[:5] + _hashes(3)).hit_length == 20
+
+
+def test_real_master_commits_a_long_hybrid_step_as_segments(real_index_store):
+    """Segments with the master's own checks (one call, in order, never a
+    match); a client cap of 5 entries stands in for a step over 2048."""
+    worker = _real_worker(real_index_store)
+    worker._prefix_index.max_node_entries = 5
+    hashes = _hashes(16)
+    _committed(worker, [16], hashes)
+    _stored(worker, hashes, [16, 48, 64])
+    worker._commit_snapshots(SnapshotCommit("r", 16, [48, 64], hashes))
+    assert worker.lookup(68, hashes).hit_length == 64
+    assert worker.lookup(68, hashes[:10] + _hashes(6)).hit_length == 16
+    assert _stat_statuses(worker, "prefix_commit") == ["ok", "ok"]
 
 
 def test_real_master_reset_drops_the_index(real_index_store):

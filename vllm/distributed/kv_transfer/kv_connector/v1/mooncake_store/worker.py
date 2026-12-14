@@ -135,9 +135,6 @@ MOONCAKE_NO_AVAILABLE_HANDLE = -200
 # Snapshot chains waiting on worker rank 0 for the master; past it the oldest
 # are dropped (a later chain of the request is retried from the master's parent).
 SNAPSHOT_COMMIT_QUEUE_LIMIT = 1024
-# Requests whose snapshots stopped (one was over Mooncake's entries per node);
-# past it the oldest are forgotten.
-SNAPSHOT_STOPPED_REQUESTS_LIMIT = 4096
 PREFIX_INDEX_WARNING_INTERVAL_S = 60.0
 # Bound the external reset's wait for a commit in flight (the reset client
 # gives up after 60 s) and the one at shutdown.
@@ -165,10 +162,12 @@ _PREFIX_INDEX_RECREATE = (
     PrefixIndexStatus.NOT_FOUND,
     PrefixIndexStatus.EPOCH_MISMATCH,
 )
-# A commit the master refused for missing objects, not an error.
+# A commit the master refused for missing objects, or because the tenant's
+# nodes are at its heap budget (until eviction frees room), not an error.
 _PREFIX_COMMIT_REJECTED = (
     PrefixIndexStatus.OBJECT_NOT_FOUND,
     PrefixIndexStatus.PARENT_NOT_FOUND,
+    PrefixIndexStatus.LIMIT,
 )
 _T = TypeVar("_T")
 
@@ -2871,7 +2870,6 @@ class MooncakeStoreWorker:
     ) -> None:
         self._snapshot_layout = layout
         self._prefix_index_warned_at: dict[str, float] = {}
-        self._snapshot_stopped: dict[str, None] = {}
         self._start_snapshot_committer()
         reply = index.create()
         if not reply.ok:
@@ -2940,7 +2938,10 @@ class MooncakeStoreWorker:
                     index.name,
                     reply.describe(),
                 )
-        elif reply.status in _PREFIX_INDEX_OFF_REASONS:
+        elif (
+            reply.status in _PREFIX_INDEX_OFF_REASONS
+            and reply.status is not PrefixIndexStatus.LIMIT  # a commit's budget
+        ):
             self._prefix_index_off(index, reply)
         return False
 
@@ -2968,7 +2969,7 @@ class MooncakeStoreWorker:
         if not positions:
             return positions, b""
         if index.resume == "node":
-            positions = positions[: index.max_candidates]
+            positions = positions[: index.max_match_bytes // len(block_hashes[0])]
         else:
             positions = positions[-index.tail_window :]
         hbs = self._snapshot_layout.hash_block_size
@@ -3128,19 +3129,21 @@ class MooncakeStoreWorker:
                 job, parent, ends, keys, index.max_node_entries
             )
         nodes: list[PrefixNode] = []
+        cap = index.max_node_entries
         for end in ends:
-            node = PrefixNode(
-                id=self._snapshot_id(hashes, end),
-                parent=self._snapshot_id(hashes, parent),
-                keys=keys(self.coord.snapshot_kv_blocks(hashes, parent, end)),
-                tail_keys=keys(
-                    (group_id, end) for group_id in self.coord.mamba_group_ids
-                ),
-            )
-            if node.num_entries > index.max_node_entries:
-                self._stop_snapshots(index, job.req_id)
-                break
-            nodes.append(node)
+            node_id = self._snapshot_id(hashes, end)
+            parent_id = self._snapshot_id(hashes, parent)
+            kv = keys(self.coord.snapshot_kv_blocks(hashes, parent, end))
+            tail = keys((group_id, end) for group_id in self.coord.mamba_group_ids)
+            # A step over Mooncake's entries per node commits its first keys as
+            # segments, each the parent of the next, then the node.
+            num_segments = 0
+            while kv and len(kv) + len(tail) > cap:
+                segment = node_id + b"#%d" % num_segments
+                nodes.append(PrefixNode(segment, parent_id, kv[:cap], resumable=False))
+                kv, parent_id = kv[cap:], segment
+                num_segments += 1
+            nodes.append(PrefixNode(node_id, parent_id, kv, tail))
             parent = end
         return nodes
 
@@ -3219,7 +3222,7 @@ class MooncakeStoreWorker:
         (a key evicted or never stored) and the nodes below it are not
         retried; the master expires their unreferenced puts."""
         index = self._prefix_index
-        if index is None or job.req_id in self._snapshot_stopped:
+        if index is None:
             return
         start = time.perf_counter()
         nodes = self._snapshot_nodes(index, job, job.parent)
@@ -3249,28 +3252,6 @@ class MooncakeStoreWorker:
                 len(nodes),
                 failed[0].describe(),
             )
-
-    def _stop_snapshots(self, index: MooncakePrefixIndex, req_id: str) -> None:
-        """A hybrid snapshot of `req_id` names more store keys than Mooncake's
-        entries per node. It cannot be split (a node ends at a saved state)
-        and every later snapshot of the request needs it, so the request
-        commits nothing more, without another RPC."""
-        stopped = self._snapshot_stopped
-        if req_id in stopped:
-            return
-        stopped[req_id] = None
-        if len(stopped) > SNAPSHOT_STOPPED_REQUESTS_LIMIT:
-            del stopped[next(iter(stopped))]
-        self._record_kv_connector_operation("prefix_commit", 0.0, 1, status="dropped")
-        self._warn_prefix_index(
-            "oversize",
-            "Mooncake prefix index %s: a snapshot of request %s names more than "
-            "%d store keys, Mooncake's limit per node; the request commits no "
-            "more snapshots",
-            index.name,
-            req_id,
-            index.max_node_entries,
-        )
 
     def _close_snapshot_committer(self) -> None:
         """Stop the committer, waiting a bounded time for a commit in flight
