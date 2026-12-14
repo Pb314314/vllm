@@ -964,14 +964,15 @@ def test_each_attention_group_moves_its_own_tail():
 
 
 def test_kv_prefix_nodes_keep_every_block_in_keys():
-    """Without a state, a kv_prefix node is resumed from its keys alone."""
+    """A kv_prefix node has no state: it is resumed from its keys alone, so all
+    of its blocks stay in keys (its ends are on the block grid)."""
     worker = _snapshot_worker(
         MagicMock(), full_attention=True, attn_groups=[(8, _rank_local_db(8))]
     )
     hashes = _hashes()
     kv = _keys_of(worker, hashes)
-    assert _commit_nodes(worker, [28, 44], hashes) == (
-        [kv(24), kv(32, 40, 44)],
+    assert _commit_nodes(worker, [32, 48], hashes) == (
+        [kv(24, 32), kv(40, 48)],
         [[], []],
     )
 
