@@ -467,6 +467,13 @@ reset waits at most 60 seconds.
   tokens between snapshot nodes committed while a request runs (a positive
   multiple of the snapshot granularity). Every stored block stays resumable inside
   a node. Default: `2048`, rounded up to a multiple of the granularity.
+- `snapshot_tail_with_state` (bool): With `enable_snapshot` on a hybrid model,
+  commit a snapshot's last partial Store chunk with its state, so the master
+  frees that chunk when it drops the state. Only a resume at that exact
+  position reads the chunk (a deeper snapshot stores the whole chunk again).
+  Without it, the chunk stays referenced until every snapshot below it is
+  evicted. It matters when snapshot positions are not on the chunk grid (e.g.
+  DCP, where a chunk spans many snapshot positions). Default: `false`.
 
 #### Snapshot mode
 
