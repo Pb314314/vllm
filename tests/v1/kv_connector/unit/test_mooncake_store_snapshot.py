@@ -430,14 +430,15 @@ def _engine_run(
     specs=("full", "mamba"),
     prefix_caching=True,
     max_tokens=3,
+    on_scheduler=None,
     on_meta=None,
     **extra,
 ):
     """Serve `prompts` one after another through the real `Scheduler`, with
     every save job reported done in its step. `hints[i]`, if given, is request
     i's `snapshot_hint`; `reset` drops the HBM prefix cache between requests.
-    `on_meta(meta)` runs on each step's connector metadata and returns extra
-    worker metadata fields.
+    `on_scheduler(scheduler)` runs once it is built; `on_meta(meta)` runs on
+    each step's connector metadata and returns extra worker metadata fields.
     Returns each step's scheduled tokens and save jobs, the states the core
     offered, the commits and each request's final `kv_transfer_params`."""
     config = _engine_config(enable_prefix_index=snapshot, **extra)
@@ -445,6 +446,8 @@ def _engine_run(
     if lookahead:
         set_mtp_config(config, lookahead)
     scheduler = _engine_scheduler(config, client, specs)
+    if on_scheduler is not None:
+        on_scheduler(scheduler)
     offered: dict[str, list[int]] = {}
     take = scheduler.kv_cache_manager.take_boundary_state_offloads
 
@@ -1562,6 +1565,112 @@ def test_a_job_reports_whether_it_stored_its_keys(put_rc):
     _run_store_req(thread, req)
     assert thread.take_completed_saves() == {req.store_job_id: 1}
     assert thread.take_failed_saves() == (set() if put_rc > 0 else {req.store_job_id})
+
+
+# ---------------------------------------------------------------------------
+# Scheduler, send thread, rank 0 and the index together
+# ---------------------------------------------------------------------------
+
+
+class _WorkerLookupClient(_StubLookupClient):
+    """The lookup channel, answered by `worker` in process."""
+
+    worker: MooncakeStoreWorker
+
+    def __init__(self):
+        super().__init__(hit_tokens=0)
+        self.hits: dict[str, int] = {}
+        self.block_hashes: dict[str, list[bytes]] = {}
+
+    def lookup(self, req_id, num_tokens, block_hashes, non_block=False):
+        result = self.worker.lookup(num_tokens, block_hashes)
+        self.hits[req_id] = result.hit_length
+        self.block_hashes[req_id] = list(block_hashes)
+        return result
+
+
+def test_a_prompt_the_engine_saved_and_committed_resumes_from_the_store():
+    """Request A runs through the real `Scheduler`; its save jobs run through
+    the real send thread into the store, and the scheduler's commits through
+    rank 0 into the index. Request B, which shares A's first 64 tokens,
+    resumes at A's committed tip from the store (the HBM cache was reset),
+    and only the rest is computed; once A's tip is evicted, B resumes at its
+    parent. The committed keys are the ones the send thread put."""
+    store = FakePrefixStore()
+    client = _WorkerLookupClient()
+    shared = [7] * 64
+    prompts = [shared + [50] * 6, shared + [60] * 6]
+    workers = {}
+
+    def run_jobs(meta):
+        worker = workers["rank0"]
+        for req_meta in meta.requests:
+            if req_meta.can_save:
+                _run_store_req(workers["thread"], req_meta)
+        for job in meta.snapshot_commits:
+            worker._commit_snapshots(job)
+        return {}
+
+    def build(scheduler):
+        connector = scheduler.connector.connector_scheduler
+        coord = connector._store_coord
+        dbs = []
+        for group_id in range(len(coord.kv_cache_groups)):
+            db = ChunkedTokenDatabase(
+                KeyMetadata("test-model", 0, 0, 0, (0, 1), group_id=group_id),
+                chunk_size=16,
+                hash_block_size=16,
+            )
+            db.set_kv_caches_base_addr([0x1000 * (group_id + 1)])
+            db.set_block_len([256])
+            dbs.append(db)
+        workers["thread"] = _make_store_sending_thread(
+            store, coord=coord, token_databases=dbs
+        )
+        worker = object.__new__(MooncakeStoreWorker)
+        worker.store = store
+        worker.store_replicate_config = SimpleNamespace(prefix_index_pending=True)
+        worker.hash_block_size = 16
+        worker.coord = coord
+        worker._kv_cache_groups = coord.kv_cache_groups
+        worker.token_dbs = dbs
+        worker._lookup_key_prefixes = tuple(
+            db.store_layout.lookup_key_prefixes([(0, 0, 0)]) for db in dbs
+        )
+        worker._capacity_only = False
+        worker._selective_lease = None
+        worker._kv_connector_stats_lock = threading.Lock()
+        worker.kv_connector_stats = MooncakeStoreConnectorStats()
+        prefixes = [p for ps in worker._lookup_key_prefixes for p in ps]
+        layout = connector._snapshot_layout
+        worker._attach_prefix_index(
+            snapshot_prefix_index(store, layout, prefixes), layout
+        )
+        workers["rank0"] = client.worker = worker
+
+    steps, _, commits, _ = _engine_run(
+        True,
+        prompts,
+        0,
+        client=client,
+        reset=True,
+        on_meta=run_jobs,
+        on_scheduler=build,
+        load_async=False,
+    )
+    tip = max(p for req, _, positions in commits if req == "r0" for p in positions)
+    assert tip == 64 and client.hits["r1"] == tip
+    first_b = next(n["r1"] for n, _ in steps if "r1" in n)
+    assert first_b == len(prompts[1]) - tip
+    # The committed nodes name exactly the KV and states the send thread put.
+    committed = {k for n in store.committed for k in (*n.keys, *n.tail_keys)}
+    assert committed == store._data.keys()
+    attention = workers["rank0"]._lookup_key_prefixes[0][0]
+    assert sum(k.startswith(attention) for k in committed) == tip // 16
+    worker = workers["rank0"]
+    hashes = client.block_hashes["r1"]
+    store.evict(worker._prefix_index.name, worker._snapshot_id(hashes, tip))
+    assert worker.lookup(len(prompts[1]), hashes).hit_length == 32
 
 
 # ---------------------------------------------------------------------------
