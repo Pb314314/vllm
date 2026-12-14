@@ -413,6 +413,8 @@ class MooncakeStoreWorkerMetadata(KVConnectorWorkerMetadata):
     completed_saves: dict[int, int] = field(default_factory=dict)
     # Jobs a rank finished without storing all of their keys.
     failed_saves: set[int] = field(default_factory=set)
+    # Worker rank 0 turned the prefix index off (reported once).
+    prefix_index_off: bool = False
 
     def aggregate(
         self, other: "KVConnectorWorkerMetadata"
@@ -423,6 +425,7 @@ class MooncakeStoreWorkerMetadata(KVConnectorWorkerMetadata):
                 self.completed_saves.get(store_job_id, 0) + count
             )
         self.failed_saves |= other.failed_saves
+        self.prefix_index_off |= other.prefix_index_off
         return self
 
 
@@ -439,6 +442,8 @@ class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
         self.preempted_req_ids = preempted_req_ids
         # Snapshot mode: chains of stored positions for worker rank 0 to commit.
         self.snapshot_commits: list[SnapshotCommit] = []
+        # Worker rank 0 turned the prefix index off: every rank puts as main.
+        self.prefix_index_off = False
 
     def add_request(self, req_meta: ReqMeta) -> None:
         self.requests.append(req_meta)
