@@ -464,6 +464,9 @@ class SnapshotCommit:
     # The metadata reaches every worker; each save job's `ReqMeta` already
     # carries the request's full hashes, and a chain follows a finished job.
     block_hashes: Sequence[BlockHash]
+    # Positions committed as checkpoints (shared-prefix junctions); the
+    # others are tips.
+    checkpoints: list[int] = field(default_factory=list)
 
 
 def get_store_snapshot_layout(

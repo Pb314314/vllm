@@ -488,6 +488,12 @@ keeps it from eviction until rank 0 commits it or `--prefix_index_pending_ttl_ms
   at positions inside it; a hybrid node can only end at a saved state, so the
   first keys of one over it are committed as Mooncake segments (never a match)
   in the same call.
+- **Node kinds:** a node at a request's shared-prefix junction (where another
+  request branched off, short of the prompt's end) is committed as a
+  `checkpoint`; every other node, the request's deepest included, as a `tip`,
+  which Mooncake's superseded-first eviction frees first once a deeper commit
+  supersedes it. With a Mooncake package before node kinds (no
+  `mooncake.store.PREFIX_INDEX_NODE_KINDS`), nodes are committed without one.
 - **Router ids:** the index is named by the snapshot `namespace`, and a
   snapshot's id in it is the raw block hash: for `snapshot_id`
   `<namespace>/<hex>`, query index `<namespace>` with id `bytes.fromhex(<hex>)`.

@@ -137,6 +137,7 @@ def _scheduler(*, snapshot=True, hit=0, full_attention=False, kv_unit=2048):
         block_hashes=[bytes([i + 1]) * 32 for i in range(4)],
         all_token_ids=list(range(70)),
         snapshot=None,
+        shared_prefix_boundary=0,
     )
     scheduler._unfinished_requests["req-0"] = (request, ())
     scheduler._request_trackers["req-0"] = RequestTracker(
@@ -216,6 +217,31 @@ def test_hybrid_commits_the_stored_states():
     last = _step(scheduler, done=True)
     assert _chains(last) == [(32, [64])]
     assert not scheduler._snapshot_reqs and not scheduler.has_pending_push_work()
+
+
+@pytest.mark.parametrize(
+    "junction,checkpoints",
+    [
+        (32, [[32], []]),
+        (40, [[32], []]),  # on the snapshot grid
+        # At the prompt's end the junction is the request's own resume point.
+        (64, [[], []]),
+        (0, [[], []]),
+    ],
+)
+def test_a_shared_prefix_junction_commits_as_a_checkpoint(junction, checkpoints):
+    """A junction a sibling resumes from and the prompt continues past is a
+    checkpoint; the request's other positions, its deepest included, are
+    tips, which a deeper commit supersedes."""
+    scheduler = _scheduler()
+    request, _ = scheduler._unfinished_requests["req-0"]
+    request.shared_prefix_boundary = junction
+    _, second = _prefill(scheduler)
+    last = _step(scheduler, done=True)
+    assert _chains(second) + _chains(last) == [(0, [32]), (32, [64])]
+    assert [c.checkpoints for c in second.snapshot_commits + last.snapshot_commits] == (
+        checkpoints
+    )
 
 
 def test_commit_waits_for_every_rank():
@@ -724,6 +750,7 @@ class _FakeIndex:
 
 
 _NODE_FIELDS = {"id", "parent", "keys", "tail_keys", "aliases", "resumable"}
+_NODE_KINDS = {"tip", "checkpoint"}
 
 
 class FakePrefixStore(_DictStore):
@@ -733,13 +760,15 @@ class FakePrefixStore(_DictStore):
     fields and the entry and tail-window limits. `fail[op] = code` answers
     every `op` call (create, commit, match) with `code`; `supported=False`
     is a master older than the index, `enabled=False` one without
-    `--enable_prefix_index`."""
+    `--enable_prefix_index`, `takes_kind=False` a binding before node kinds
+    (superseded-first eviction)."""
 
     def __init__(self, max_node_entries=2048):
         super().__init__()
         self.indexes: dict[str, _FakeIndex] = {}
         self.enabled = True
         self.supported = True
+        self.takes_kind = True
         self.max_node_entries = max_node_entries
         self.epochs = itertools.count(1)
         self.fail: dict[str, int] = {}
@@ -809,7 +838,11 @@ class FakePrefixStore(_DictStore):
     def prefix_commit_batch(self, name, nodes, expected_epoch=0):
         if code := self._refusal("commit", name, expected_epoch):
             return [code] * len(nodes)
-        if any(set(node) - _NODE_FIELDS for node in nodes):
+        fields = _NODE_FIELDS | ({"kind"} if self.takes_kind else set())
+        if any(
+            set(node) - fields or node.get("kind", "tip") not in _NODE_KINDS
+            for node in nodes
+        ):
             return [-600] * len(nodes)
         index = self.indexes[name]
         sent = [PrefixNode(**node) for node in nodes]
@@ -935,13 +968,14 @@ def _worker_layout(full_attention=False, ns="ns"):
     return _layout(granularity, 4, full_attention=full_attention, ns=ns)
 
 
-def _attach(worker, *, full_attention=False, ns="ns", **limits):
+def _attach(worker, *, full_attention=False, ns="ns", **attrs):
     """Attach the index `_init_prefix_index` creates (its compat token covers
-    the worker's store keys), over the worker's store."""
+    the worker's store keys), over the worker's store, whose binding takes
+    node kinds unless `attrs` say otherwise."""
     layout = _worker_layout(full_attention, ns)
     prefixes = [p for ps in worker._lookup_key_prefixes for p in ps]
     index = snapshot_prefix_index(worker.store, layout, prefixes)
-    for name, value in limits.items():
+    for name, value in {"sends_kind": True, **attrs}.items():
         setattr(index, name, value)
     worker._attach_prefix_index(index, layout)
     return index
@@ -1023,12 +1057,14 @@ def test_commit_names_the_stored_kv_and_states():
             ids[16],
             kv_keys(20, 24, 28, 32),
             worker._snapshot_keys(1, 32, hashes),
+            kind="tip",
         ),
         PrefixNode(
             ids[48],
             ids[32],
             kv_keys(36, 40, 44, 48),
             worker._snapshot_keys(1, 48, hashes),
+            kind="tip",
         ),
     ]
     assert _stat_statuses(worker, "prefix_commit") == ["ok", "ok"]
@@ -1082,23 +1118,60 @@ def test_a_long_hybrid_step_commits_as_segments():
     _committed(worker, [16], hashes)  # 4 KV keys and a state
     _stored(worker, hashes, [16, 48, 64])
     calls = store.calls.count("commit")
-    # 8 KV keys and a state, then 4 and a state.
-    worker._commit_snapshots(SnapshotCommit("r", 16, [48, 64], hashes))
+    # 8 KV keys and a state, then 4 and a state. The step's node carries
+    # its kind; a segment's does not matter.
+    worker._commit_snapshots(SnapshotCommit("r", 16, [48, 64], hashes, [48]))
     assert store.calls.count("commit") == calls + 1
     ids = [worker._snapshot_id(hashes, p) for p in (16, 48, 64)]
     assert [
-        (n.id, n.parent, len(n.keys), len(n.tail_keys), n.resumable)
+        (n.id, n.parent, len(n.keys), len(n.tail_keys), n.resumable, n.kind)
         for n in store.committed[-3:]
     ] == [
-        (ids[1] + b"#0", ids[0], 5, 0, False),
-        (ids[1], ids[1] + b"#0", 3, 1, True),
-        (ids[2], ids[1], 4, 1, True),
+        (ids[1] + b"#0", ids[0], 5, 0, False, None),
+        (ids[1], ids[1] + b"#0", 3, 1, True, "checkpoint"),
+        (ids[2], ids[1], 4, 1, True, "tip"),
     ]
     assert worker.lookup(68, hashes).hit_length == 64
     # A segment is no match: a prompt that diverges inside the step resumes
     # at its parent.
     assert worker.lookup(68, hashes[:10] + _hashes(6)).hit_length == 16
     assert _stat_statuses(worker, "prefix_commit") == ["ok", "ok"]
+
+
+@pytest.mark.parametrize("full_attention", [False, True])
+def test_each_node_commits_with_its_kind(full_attention):
+    worker = _snapshot_worker(full_attention=full_attention)
+    _attach(worker, full_attention=full_attention)
+    hashes = _hashes()
+    _stored(worker, hashes, [16, 32])
+    worker._commit_snapshots(SnapshotCommit("r", 0, [16, 32], hashes, [16]))
+    assert [n.kind for n in worker.store.committed] == ["checkpoint", "tip"]
+    assert worker.lookup(40, hashes).hit_length == 32
+
+
+@pytest.mark.parametrize("takes_kind", [True, False])
+def test_node_kinds_are_sent_iff_the_binding_exports_them(takes_kind):
+    """A Mooncake before node kinds (superseded-first eviction) refuses a
+    commit that names one and has no `PREFIX_INDEX_NODE_KINDS`: nodes are
+    committed without a kind, in one call."""
+    worker = _snapshot_worker()
+    store = worker.store
+    store.takes_kind = takes_kind
+    exports = {"PREFIX_INDEX_NODE_KINDS": ("tip", "checkpoint")} if takes_kind else {}
+    binding = SimpleNamespace(import_module=lambda _: SimpleNamespace(**exports))
+    layout = _worker_layout(False, "ns")
+    prefixes = [p for ps in worker._lookup_key_prefixes for p in ps]
+    with patch(f"{PREFIX_INDEX}.importlib", binding):
+        index = snapshot_prefix_index(store, layout, prefixes)
+    assert index.sends_kind is takes_kind
+    worker._attach_prefix_index(index, layout)
+    hashes = _hashes()
+    _stored(worker, hashes, [16, 32])
+    worker._commit_snapshots(SnapshotCommit("r", 0, [16, 32], hashes, [16]))
+    assert store.calls.count("commit") == 1
+    kinds = ["checkpoint", "tip"] if takes_kind else [None, None]
+    assert [n.kind for n in store.committed] == kinds
+    assert worker.lookup(40, hashes).hit_length == 32
 
 
 def test_a_commit_at_the_tenant_heap_budget_is_rejected():
@@ -1728,13 +1801,14 @@ def test_real_master_full_attention_resumes_inside_a_snapshot(
 
 def test_real_master_commits_a_long_hybrid_step_as_segments(real_index_store):
     """Segments with the master's own checks (one call, in order, never a
-    match); a client cap of 5 entries stands in for a step over 2048."""
+    match, with the node kinds the client takes); a client cap of 5 entries
+    stands in for a step over 2048."""
     worker = _real_worker(real_index_store)
     worker._prefix_index.max_node_entries = 5
     hashes = _hashes(16)
     _committed(worker, [16], hashes)
     _stored(worker, hashes, [16, 48, 64])
-    worker._commit_snapshots(SnapshotCommit("r", 16, [48, 64], hashes))
+    worker._commit_snapshots(SnapshotCommit("r", 16, [48, 64], hashes, [48]))
     assert worker.lookup(68, hashes).hit_length == 64
     assert worker.lookup(68, hashes[:10] + _hashes(6)).hit_length == 16
     assert _stat_statuses(worker, "prefix_commit") == ["ok", "ok"]

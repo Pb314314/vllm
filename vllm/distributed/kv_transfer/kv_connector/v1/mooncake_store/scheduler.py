@@ -143,6 +143,8 @@ class _SnapshotReq:
     states: dict[int, set[int]] = field(default_factory=dict)
     jobs: set[int] = field(default_factory=set)
     finished: bool = False
+    # Shared-prefix junctions seen on the request, on the snapshot grid.
+    junctions: set[int] = field(default_factory=set)
 
 
 class MooncakeStoreScheduler:
@@ -939,6 +941,7 @@ class MooncakeStoreScheduler:
         else:
             rec.finished = False
         rec.parent = hit_length
+        self._snapshot_note_junction(rec, request)
 
     def _snapshot_drop_job(self, job_id: int) -> None:
         """Take away a queued job's credit: its puts are dropped or failed."""
@@ -967,6 +970,8 @@ class MooncakeStoreScheduler:
             )
         self._snapshot_jobs[req_meta.store_job_id] = self._snapshot_job(req_meta)
         rec.jobs.add(req_meta.store_job_id)
+        if (entry := self._unfinished_requests.get(req_meta.req_id)) is not None:
+            self._snapshot_note_junction(rec, entry[0])
         if len(req_meta.block_hashes) > len(rec.block_hashes):
             rec.block_hashes = req_meta.block_hashes
 
@@ -1073,16 +1078,34 @@ class MooncakeStoreScheduler:
             )
         )
 
+    def _snapshot_note_junction(self, rec: _SnapshotReq, request: Request) -> None:
+        """Record the request's shared-prefix junction (where a sibling
+        resumes, see `KVCacheManager.get_computed_blocks`) on the snapshot
+        grid."""
+        g = self._snapshot_layout.granularity
+        if junction := request.shared_prefix_boundary // g * g:
+            rec.junctions.add(junction)
+
     def _snapshot_commit(self, req_id: str, rec: _SnapshotReq) -> None:
         positions = self._snapshot_positions(rec)
         if not positions:
             return
+        coord = self._store_coord
+        assert coord is not None
+        prompt_end = get_reusable_prefix_length(
+            rec.num_prompt_tokens,
+            num_hash_lookahead_tokens=coord.num_hash_lookahead_tokens,
+            alignment_tokens=self._hash_block_size,
+        )
         self._snapshot_commits.append(
             SnapshotCommit(
                 req_id,
                 rec.parent,
                 positions,
                 rec.block_hashes[: positions[-1] // self._hash_block_size],
+                # A junction the prompt continues past; the request's own
+                # resume points (its deepest included) are tips.
+                [p for p in positions if p in rec.junctions and p < prompt_end],
             )
         )
         rec.parent = positions[-1]

@@ -86,6 +86,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_index im
     PrefixIndexReply,
     PrefixIndexStatus,
     PrefixNode,
+    PrefixNodeKind,
     set_pending_protection,
     snapshot_prefix_index,
 )
@@ -3143,9 +3144,15 @@ class MooncakeStoreWorker:
                 nodes.append(PrefixNode(segment, parent_id, kv[:cap], resumable=False))
                 kv, parent_id = kv[cap:], segment
                 num_segments += 1
-            nodes.append(PrefixNode(node_id, parent_id, kv, tail))
+            nodes.append(
+                PrefixNode(node_id, parent_id, kv, tail, kind=self._node_kind(job, end))
+            )
             parent = end
         return nodes
+
+    @staticmethod
+    def _node_kind(job: SnapshotCommit, position: int) -> PrefixNodeKind:
+        return "checkpoint" if position in job.checkpoints else "tip"
 
     def _kv_prefix_nodes(
         self,
@@ -3188,6 +3195,7 @@ class MooncakeStoreWorker:
                     parent=self._snapshot_id(hashes, parent),
                     keys=node_keys,
                     aliases=[self._snapshot_id(hashes, p) for p in node_steps[:-1]],
+                    kind=self._node_kind(job, node_steps[-1]),
                 )
             )
             parent = node_steps[-1]

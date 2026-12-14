@@ -24,6 +24,9 @@ from typing import Any, Literal
 from vllm.v1.core.prefix_snapshot import SnapshotLayout
 
 PrefixResume = Literal["node", "tail"]
+# A tip can be superseded (by a deeper commit under it) and is evicted
+# first then; a checkpoint, a junction other requests branch from, is not.
+PrefixNodeKind = Literal["tip", "checkpoint"]
 
 
 class PrefixIndexStatus(enum.IntEnum):
@@ -91,6 +94,8 @@ class PrefixNode:
     # False for a segment (`tail` resume): the first keys of a step over
     # Mooncake's entries per node, never a match.
     resumable: bool = True
+    # None: no kind is sent (a segment's does not matter).
+    kind: PrefixNodeKind | None = None
 
     @property
     def num_entries(self) -> int:
@@ -138,6 +143,9 @@ class MooncakePrefixIndex:
             limits: Any = importlib.import_module("mooncake.store")
         except ImportError:
             limits = None
+        # A binding before node kinds (superseded-first eviction) refuses a
+        # commit that names one.
+        self.sends_kind = hasattr(limits, "PREFIX_INDEX_NODE_KINDS")
         self.max_node_entries = getattr(limits, "PREFIX_INDEX_MAX_NODE_ENTRIES", 2048)
         self.max_match_bytes = getattr(limits, "PREFIX_INDEX_MAX_MATCH_BYTES", 8 << 20)
         self.tail_window = getattr(limits, "PREFIX_INDEX_TAIL_WINDOW", 4096)
@@ -198,6 +206,7 @@ class MooncakePrefixIndex:
                         "tail_keys": n.tail_keys,
                         "aliases": n.aliases,
                         **({} if n.resumable else {"resumable": False}),
+                        **({"kind": n.kind} if self.sends_kind and n.kind else {}),
                     }
                     for n in nodes
                 ],
