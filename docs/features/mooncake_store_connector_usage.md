@@ -483,15 +483,18 @@ unchanged.
   which finds everything the save path stored, and stops committing, with one
   warning naming the reason. This happens at startup for a Mooncake package or
   master without the prefix index, a master started without
-  `--enable_prefix_index`, or an index of the same name created by an instance
-  with other store keys (e.g. other Store layout settings), and at runtime when
-  the master restarts without the index or the index cannot be created again.
-  An index lost in a master restart is created again. The engine returns to the
-  index only when it restarts.
+  `--enable_prefix_index`, an index of the same name created by an instance
+  with other store keys (e.g. other Store layout settings), or a tenant that
+  holds as many indexes as the master allows, and at runtime when the master
+  restarts without the index or the index cannot be created again. An index
+  lost in a master restart or created again since (by another instance with the
+  same store keys) is created again, or found. The engine returns to the index
+  only when it restarts.
 - `POST /reset_prefix_cache?reset_external=true` first clears the engine's index
-  (queued commits included), since `remove_all` keeps the objects it references.
-  The reset fails if the clear fails or takes more than 30 seconds. The index has
-  no weight version: after a weight update, reset with `reset_external=true`.
+  (queued commits included), then runs `remove_all(force=True)`, which also drops
+  the index; the next lookup creates it again. The reset fails if the clear fails
+  or takes more than 30 seconds. The index has no weight version: after a weight
+  update, reset with `reset_external=true`.
 - **Unsupported, refused at startup:** `xxhash` and `xxhash_cbor`, a
   `cache_prefix`, `kv_role` `kv_producer` or `kv_consumer` (for disaggregated
   prefill, run the store as `kv_both` next to the transfer connector on the
@@ -501,7 +504,9 @@ unchanged.
   `operation="prefix_match"` (`status` `ok` or `error`; an error is a miss) and
   `operation="prefix_commit"` (`ok`, `rejected` when the master refused a node
   whose objects are gone, `error`, `dropped`). Failures are logged at most once a
-  minute.
+  minute. A full-attention node over Mooncake's 2048 objects per node is split
+  at positions inside it; a hybrid node can only end at a saved state, so one
+  over it is not committed (an `error`).
 - A request's `kv_transfer_params["snapshot"]` report (see
   [Prefix Snapshots for Routers](prefix_snapshots.md)) also covers the store:
   `deepest` is at least the last position the request commits, which may not be
