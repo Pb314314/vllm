@@ -463,50 +463,64 @@ reset waits at most 60 seconds.
 #### Prefix index mode
 
 With `enable_prefix_index`, worker rank 0 commits the prefixes the normal saves
-make resumable to a [Mooncake prefix index](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/design/store/prefix-index.md)
-and answers each lookup with one match over the prompt's
-[snapshot ids](prefix_snapshots.md#snapshot-ids). What is saved and when is
-unchanged.
+make resumable to a Mooncake prefix index (see Mooncake's
+`docs/source/design/store/prefix-index.md`; link TBD) and answers each lookup
+with one match over the prompt's [snapshot ids](prefix_snapshots.md#snapshot-ids).
+What is saved and when is unchanged, but every put is marked pending: the master
+keeps it from eviction until rank 0 commits it or `--prefix_index_pending_ttl_ms`
+(default 10 s) passes.
 
-- **Requirements:** the Mooncake release that contains the prefix index, for both
-  the Python package and the master, and a master started with
-  `--enable_prefix_index`; a cryptographic `--prefix-caching-hash-algo`
-  (`sha256` or `sha256_cbor`); `kv_role` `kv_both`.
+- **Requirements:** Mooncake with the prefix index API (PR link TBD), for both the
+  Python package and the master; a master started with `--enable_prefix_index`,
+  with `--prefix_index_pending_ttl_ms` above the commit lag under load, and
+  (recommended, a separate Mooncake change) `--put_start_eviction_wait_ms`, so
+  that a put under memory pressure waits for an eviction round instead of
+  failing; a cryptographic
+  `--prefix-caching-hash-algo` (`sha256` or `sha256_cbor`); `kv_role` `kv_both`.
 - **What is committed:** a node where every rank stored the prefix (a job a rank
   failed to store makes nothing resumable). Hybrid models: every state the store
   saves on the snapshot grid. Full-attention models: a node every
   `prefix_index_kv_unit_tokens`, at the prompt's last block and at the request's
   last stored block once it finished; the blocks in between are resumable inside
   a node. Commits run in the background; past 1024 pending chains the oldest are
-  dropped.
-- **When the index is unavailable:** the engine falls back to the per-key lookup,
-  which finds everything the save path stored, and stops committing, with one
-  warning naming the reason. This happens at startup for a Mooncake package or
-  master without the prefix index, a master started without
-  `--enable_prefix_index`, an index of the same name created by an instance
-  with other store keys (e.g. other Store layout settings), or a tenant that
-  holds as many indexes as the master allows, and at runtime when the master
-  restarts without the index or the index cannot be created again. An index
-  lost in a master restart or created again since (by another instance with the
-  same store keys) is created again, or found. The engine returns to the index
-  only when it restarts.
-- `POST /reset_prefix_cache?reset_external=true` first clears the engine's index
-  (queued commits included), then runs `remove_all(force=True)`, which also drops
-  the index; the next lookup creates it again. The reset fails if the clear fails
-  or takes more than 30 seconds. The index has no weight version: after a weight
-  update, reset with `reset_external=true`.
+  dropped. A node names at most Mooncake's entries per node (2048: its store
+  keys plus its aliases or state keys). A full-attention node over it is split
+  at positions inside it; a hybrid node can only end at a saved state, so one
+  over it is not sent, and that request commits nothing more.
+- **Router ids:** the index is named by the snapshot `namespace`, and a
+  snapshot's id in it is the raw block hash: for `snapshot_id`
+  `<namespace>/<hex>`, query index `<namespace>` with id `bytes.fromhex(<hex>)`.
+- **When the index is unavailable:** the engine falls back to main's per-key
+  lookup and save path, with one warning naming the reason: rank 0 stops
+  committing, and every rank stops marking puts pending. This happens at startup
+  for a Mooncake package or master without the prefix index, a master started
+  without `--enable_prefix_index`, an index of the same name created by an
+  instance with other store keys (e.g. other Store layout settings), a tenant
+  that holds as many indexes as the master allows, or an error creating it; and
+  at runtime when the master restarts without the index or refuses to create it
+  again. An index lost in a master restart or created again since (by another
+  instance with the same store keys) is created again, or found; if creating it
+  fails, it is retried after 1, 2, 4, 8 and 16 seconds (lookups miss meanwhile)
+  before the fallback. The engine returns to the index only when it restarts.
+- `POST /reset_prefix_cache?reset_external=true` drops the queued commits, waits
+  up to 30 seconds for the one in flight (the reset fails otherwise), then runs
+  `remove_all(force=True)`, which also drops every prefix index of the tenant:
+  other instances sharing the tenant create theirs again on their next call. The
+  index has no weight version: after a weight update, reset with
+  `reset_external=true`.
 - **Unsupported, refused at startup:** `xxhash` and `xxhash_cbor`, a
   `cache_prefix`, `kv_role` `kv_producer` or `kv_consumer` (for disaggregated
   prefill, run the store as `kv_both` next to the transfer connector on the
   prefill instance, e.g. in a `MultiConnector` with `NixlConnector`), and models
   with sliding-window or chunked-local attention but no Mamba layers.
 - **Metrics:** `vllm:mooncake_store_operation_total` with
-  `operation="prefix_match"` (`status` `ok` or `error`; an error is a miss) and
-  `operation="prefix_commit"` (`ok`, `rejected` when the master refused a node
-  whose objects are gone, `error`, `dropped`). Failures are logged at most once a
-  minute. A full-attention node over Mooncake's 2048 objects per node is split
-  at positions inside it; a hybrid node can only end at a saved state, so one
-  over it is not committed (an `error`).
+  `operation="prefix_match"` (lookups; `status` `ok` or `error`, an error is a
+  miss), `operation="prefix_probe"` (the commit path's lease-free probe for a
+  live parent) and `operation="prefix_commit"` (`ok`, `rejected` when the master
+  refused a node whose objects are gone, `error`, `dropped` for commits not
+  sent: queue overflow, or a node over the entries per node). For these
+  operations `keys` counts candidates or nodes, not store keys. Failures are
+  logged at most once a minute.
 - A request's `kv_transfer_params["snapshot"]` report (see
   [Prefix Snapshots for Routers](prefix_snapshots.md)) also covers the store:
   `deepest` is at least the last position the request commits, which may not be
