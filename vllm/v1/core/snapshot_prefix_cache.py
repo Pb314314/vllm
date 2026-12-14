@@ -17,6 +17,7 @@ pool's fallback pop, connector evictions, rollbacks) reaches `on_uncached`,
 which repairs the node from another cached copy or drops it and its subtree.
 """
 
+import itertools
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 
@@ -37,11 +38,12 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.prefix_snapshot import SnapshotResume, snapshot_resume
 from vllm.v1.core.single_type_kv_cache_manager import (
+    _FALLBACK_TIP,
     FullAttentionManager,
     MambaManager,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
 
@@ -145,6 +147,10 @@ class SnapshotIndex:
         self.owner: dict[int, tuple[SnapshotNode, int]] = {}
         # Eviction candidates, least recently used first (by `last_use`).
         self.lru: OrderedDict[SnapshotNode, None] = OrderedDict()
+        # Hybrid: superseded candidates, evicted before `lru` in FIFO order.
+        self.deprioritized: OrderedDict[SnapshotNode, None] = OrderedDict()
+        # Hybrid tip chains by key, as `MambaManager._tips`.
+        self.tips: dict[BlockHash, BlockHash | None] = {}
         self.clock = 0
         self.reqs: dict[str, _ReqState] = {}
         # (group id, block, position) of state blocks hashed since the last
@@ -234,10 +240,14 @@ class SnapshotIndex:
         if old is node:
             return
         node.pins += 1
-        self.lru.pop(node, None)
+        self._pop_candidate(node)
         rs.tip = node
         if old is not None:
             self._unpin(old)
+
+    def _pop_candidate(self, node: SnapshotNode) -> None:
+        self.lru.pop(node, None)
+        self.deprioritized.pop(node, None)
 
     def _touch(self, node: SnapshotNode) -> None:
         self.clock += 1
@@ -368,7 +378,7 @@ class SnapshotIndex:
 
     # Release.
 
-    def release(self, request_id: str) -> None:
+    def release(self, request: Request) -> None:
         """Unpin the request's tip. Full attention first touches the whole
         chain, newest at the tip, as block mode refreshes every block a
         finished request held: a node keeps that recency until it becomes a
@@ -376,13 +386,64 @@ class SnapshotIndex:
         deeper commit or this release), as block mode refreshes only the
         state blocks a request held, and as the Mooncake master's
         `--snapshot_state_touch=node` does."""
-        rs = self.reqs.pop(request_id, None)
-        if rs is None or rs.tip is None:
+        rs = self.reqs.pop(request.request_id, None)
+        if rs is None:
+            return
+        if self.hybrid:
+            self._deprioritize_superseded_state(request, rs)
+        if rs.tip is None:
             return
         if rs.tip.alive and not self.hybrid:
             for node in rs.tip.chain():
                 self._touch(node)
         self._unpin(rs.tip)
+
+    def _deprioritize_superseded_state(self, request: Request, rs: _ReqState) -> None:
+        """Main's `MambaManager._deprioritize_superseded_state` on snapshot
+        keys: a finished request keeps its tip and the tip it resumed from (its
+        fallback), and the snapshot that one resumed from is evicted first. A
+        shared-prefix junction and a snapshot resumed from twice (a fork) stay
+        in LRU order."""
+        if request.status not in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_REPETITION,
+        ):
+            return
+        tips = self.tips
+        hashes = request.block_hashes
+        junction = round_down(request.shared_prefix_boundary, self.g)
+        junction_key = None
+        if 0 < junction <= len(hashes) * self.hash_block_size:
+            junction_key = self._key(hashes, junction)
+            tips.pop(junction_key, None)
+        hit = self._key(hashes, rs.num_hit) if rs.num_hit else None
+        tip = rs.tip.key if rs.tip is not None else None
+        if tip is None or tip in (hit, junction_key):
+            return
+
+        if hit is None or hit not in tips:
+            tips[tip] = None
+        elif (prev := tips[hit]) == _FALLBACK_TIP:
+            # A fork: stop tracking it so it stays in LRU order.
+            tips.pop(hit)
+            tips[tip] = None
+        else:
+            tips[hit] = _FALLBACK_TIP
+            tips[tip] = hit
+            if (
+                prev is not None
+                and tips.pop(prev, None) is not None
+                and (node := self.nodes.get(prev)) is not None
+                and self.eligible(node)
+            ):
+                self._pop_candidate(node)
+                self.deprioritized[node] = None
+
+        if len(tips) > self.pool.num_gpu_blocks:
+            self.tips = {
+                k: v for k, v in tips.items() if self._resumable(self.nodes.get(k))
+            }
 
     def _insert_lru(self, node: SnapshotNode) -> None:
         """Make `node` a candidate at its place by `last_use`."""
@@ -402,7 +463,7 @@ class SnapshotIndex:
         """Free victims until the next `num_blocks` pops take uncached blocks."""
         short = num_blocks - self.pool.get_num_uncached_free_blocks(num_blocks)
         while short > 0:
-            for victim in self.lru:
+            for victim in itertools.chain(self.deprioritized, self.lru):
                 blocks = (
                     victim.state
                     if self.hybrid and victim.children
@@ -433,7 +494,7 @@ class SnapshotIndex:
     def _drop_state(self, node: SnapshotNode) -> int:
         assert node.state is not None
         state, node.state = node.state, None
-        self.lru.pop(node, None)
+        self._pop_candidate(node)
         moved = self._reclaim(state)
         if not node.children and not node.pins:
             moved += self._remove(node)
@@ -465,7 +526,7 @@ class SnapshotIndex:
     def _delete(self, node: SnapshotNode) -> int:
         node.alive = False
         del self.nodes[node.key]
-        self.lru.pop(node, None)
+        self._pop_candidate(node)
         return self._reclaim(list(node.all_blocks()))
 
     def on_uncached(self, block: KVCacheBlock, key: BlockHashWithGroupId) -> None:
@@ -495,6 +556,8 @@ class SnapshotIndex:
         self.nodes.clear()
         self.owner.clear()
         self.lru.clear()
+        self.deprioritized.clear()
+        self.tips.clear()
         self.reqs.clear()
         self.pending_states.clear()
 
@@ -531,11 +594,14 @@ class SnapshotIndex:
                     )
             elif self.hybrid:
                 assert node.children or node.pins, "KV-only leaf"
-            assert (node in self.lru) == self.eligible(node)
+            assert (node in self.lru) + (node in self.deprioritized) == (
+                self.eligible(node)
+            )
         for block_id, (node, _) in self.owner.items():
             assert node.alive and self.nodes[node.key] is node
             assert any(b.block_id == block_id for b in node.all_blocks())
-        assert all(node.alive for node in self.lru)
+        assert self.hybrid or not (self.deprioritized or self.tips)
+        assert all(node.alive for node in (*self.lru, *self.deprioritized))
         uses = [node.last_use for node in self.lru]
         assert uses == sorted(uses), "LRU out of recency order"
         pins: dict[SnapshotNode, int] = {}
@@ -821,7 +887,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                     )
                 ):
                     pool._maybe_evict_cached_block(block)
-        index.release(request.request_id)
+        index.release(request)
 
     def free(self, request: Request) -> None:
         self._release(request)

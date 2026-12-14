@@ -39,6 +39,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.snapshot_prefix_cache import (
     SnapshotIndex,
     SnapshotKVCacheCoordinator,
+    SnapshotNode,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -402,7 +403,6 @@ def test_hybrid_state_is_ranked_by_its_own_uses():
     system prompt state `s`, used once and then only passed through by later
     turns, goes first; each session's states follow by their own last use."""
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
-    pool = scheduler.kv_cache_manager.block_pool
     index = _index(scheduler)
     system = list(range(32))
     _run(scheduler, _request(system + [1]))
@@ -417,15 +417,99 @@ def test_hybrid_state_is_ranked_by_its_own_uses():
     assert s.position == 32 and len(s.children) == 3
     labels[s] = "s"
     assert [labels[n] for n in index.lru] == ["s", "a1", "a2", "b1", "b2", "c1", "c2"]
+    order = _eviction_order(scheduler, labels)
+    assert order == ["s", "a1", "a2", "b1", "b2", "c1", "c2"]
+
+
+def _eviction_order(scheduler: Scheduler, labels: dict[SnapshotNode, str]) -> list[str]:
+    """Under pressure, the labels of the nodes in the order they lose what a
+    request resumes from: their state (hybrid) or the node (full attention)."""
+    pool = scheduler.kv_cache_manager.block_pool
+    index = _index(scheduler)
+
+    def resumable(node: SnapshotNode) -> bool:
+        return node.alive and (not index.hybrid or node.state is not None)
+
     order = []
     held = _pop_uncached(scheduler)
     while index.nodes:
-        stateful = {n for n in index.nodes.values() if n.state is not None}
+        live = {n for n in labels if resumable(n)}
         held += pool.get_new_blocks(1)
         index.check()
-        order += sorted(labels[n] for n in stateful if not n.alive or n.state is None)
-    assert order == ["s", "a1", "a2", "b1", "b2", "c1", "c2"]
+        order += sorted(labels[n] for n in live if not resumable(n))
     pool.free_blocks(held)
+    return order
+
+
+def _turn(scheduler: Scheduler, tokens: list[int]) -> SnapshotNode:
+    """Run a request to completion; return its deepest snapshot."""
+    request = _request(tokens)
+    _run(scheduler, request)
+    pos = (len(tokens) - 1) // BS * BS
+    return _index(scheduler).nodes[request.block_hashes[pos // BS - 1]]
+
+
+@pytest.mark.parametrize("hybrid", [True, False])
+def test_superseded_turn_goes_first(hybrid: bool):
+    """Main's hybrid rule (`MambaManager._deprioritize_superseded_state`): a
+    finished turn keeps its state and the one it resumed from (a fallback);
+    the state before goes ahead of every other victim, here an older session
+    `b`, first superseded first. Full attention keeps plain LRU order."""
+    groups = [_fa_group(), _mamba_group()] if hybrid else [_fa_group()]
+    scheduler = _scheduler(groups, num_blocks=48)
+    index = _index(scheduler)
+    labels = {_turn(scheduler, list(range(5000, 5037))): "b"}
+    for name, base in (("a", 0), ("c", 1000)):
+        for turn, end in enumerate((37, 53, 69)):
+            node = _turn(scheduler, list(range(base, base + end)))
+            labels[node] = f"{name}{turn + 1}"
+    order = _eviction_order(scheduler, labels)
+    if hybrid:
+        assert order == ["a1", "c1", "b", "a2", "a3", "c2", "c3"]
+    else:
+        assert not index.deprioritized and not index.tips
+        assert order == ["b", "a3", "a2", "a1", "c3", "c2", "c1"]
+
+
+def test_fork_point_is_not_deprioritized():
+    """A state two requests resumed from (a fork, `a1` -> `x2`, `y2`) stays in
+    LRU order when a branch moves on (`x3`), as in main."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    index = _index(scheduler)
+    a = list(range(32))
+    x = a + list(range(1000, 1037))
+    labels = {_turn(scheduler, list(range(5000, 5037))): "b"}
+    labels[_turn(scheduler, a + [1] * 5)] = "a1"
+    labels[_turn(scheduler, x[:53])] = "x2"
+    labels[_turn(scheduler, a + [2] * 21)] = "y2"
+    labels[_turn(scheduler, x)] = "x3"
+    assert not index.deprioritized
+    assert _eviction_order(scheduler, labels) == ["b", "a1", "y2", "x2", "x3"]
+
+
+@pytest.mark.parametrize("preempted", [False, True])
+def test_unfinished_turn_supersedes_nothing(preempted: bool):
+    """Only a finished request moves the tip chain, as in main: a third turn
+    that is aborted or preempted after its prefill deprioritizes nothing."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    index = _index(scheduler)
+    a = list(range(69))
+    _turn(scheduler, a[:37])
+    _turn(scheduler, a[:53])
+    tips = dict(index.tips)
+    request = _request(a, max_tokens=8)
+    scheduler.add_request(request)
+    _step(scheduler)
+    (tip,) = [n for n in index.nodes.values() if n.pins]
+    assert tip.position == 64
+    if preempted:
+        scheduler.running.remove(request)
+        scheduler._preempt_request(request, 0.0)
+    else:
+        scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    index.check()
+    assert index.tips == tips and not index.deprioritized
+    _drain(scheduler)
 
 
 # 3. Match = main's finder on the same pool.
