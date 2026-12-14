@@ -779,17 +779,23 @@ class FakePrefixIndex(PrefixIndex):
 
     def _commit(self, index, node):
         self.master.committed.append(node)
+        if node.tail_keys if index.resume == "node" else node.aliases:
+            return -600  # INVALID_PARAMS: the field of the other resume rule
+        objects = self.master.objects
+        if (existing := index.nodes.get(node.id)) is not None:
+            # A re-commit touches the node (its parent is not checked), or
+            # gives a `tail` node without one its tail.
+            if index.resume == "tail" and not existing.has_tail:
+                if not set(node.tail_keys) <= objects:
+                    return -704
+                existing.has_tail = bool(node.tail_keys)
+            return 0
         parent = index.resolve(node.parent) if node.parent else ""
         if parent is None:
             return -1803
-        if not {*node.keys, *node.tail_keys} <= self.master.objects:
+        if not {*node.keys, *node.tail_keys} <= objects:
             return -704
-        if (existing := index.nodes.get(node.id)) is not None:
-            existing.has_tail |= bool(node.tail_keys)
-        else:
-            index.nodes[node.id] = _FakeNode(
-                parent, bool(node.tail_keys), list(node.aliases)
-            )
+        index.nodes[node.id] = _FakeNode(parent, bool(node.tail_keys), node.aliases)
         return 0
 
     def match(self, candidates, lease):
@@ -1080,11 +1086,12 @@ def test_a_retry_whose_parent_reaches_the_chain_end_commits_nothing():
     worker = _snapshot_worker()
     _attach(worker, master)
     hashes = _hashes()
-    _committed(worker, master, [32], hashes)  # by another request
+    _committed(worker, master, [48], hashes)  # by another request
     with patch(f"{WORKER}.logger") as log:
-        worker._commit_snapshots(SnapshotCommit("r", 16, [32], hashes))
+        worker._commit_snapshots(SnapshotCommit("r", 16, [32, 48], hashes))
     log.warning.assert_not_called()
     assert master.match_leases == [False]
+    assert worker._snapshot_id(hashes, 32) not in master.indexes["ns"].nodes
 
 
 # ---------------------------------------------------------------------------
