@@ -485,8 +485,9 @@ keeps it from eviction until rank 0 commits it or `--prefix_index_pending_ttl_ms
   a node. Commits run in the background; past 1024 pending chains the oldest are
   dropped. A node names at most Mooncake's entries per node (2048: its store
   keys plus its aliases or state keys). A full-attention node over it is split
-  at positions inside it; a hybrid node can only end at a saved state, so one
-  over it is not sent, and that request commits nothing more.
+  at positions inside it; a hybrid node can only end at a saved state, so the
+  first keys of one over it are committed as Mooncake segments (never a match)
+  in the same call.
 - **Router ids:** the index is named by the snapshot `namespace`, and a
   snapshot's id in it is the raw block hash: for `snapshot_id`
   `<namespace>/<hex>`, query index `<namespace>` with id `bytes.fromhex(<hex>)`.
@@ -516,9 +517,10 @@ keeps it from eviction until rank 0 commits it or `--prefix_index_pending_ttl_ms
 - **Metrics:** `vllm:mooncake_store_operation_total` with
   `operation="prefix_match"` (lookups; `status` `ok` or `error`, an error is a
   miss), `operation="prefix_probe"` (the commit path's lease-free probe for a
-  live parent) and `operation="prefix_commit"` (`ok`, `rejected` when the master
-  refused a node whose objects are gone, `error`, `dropped` for commits not
-  sent: queue overflow, or a node over the entries per node). For these
+  live parent) and `operation="prefix_commit"` (`ok`; `rejected` when the master
+  refused a node whose objects are gone, or the tenant's nodes are at
+  `--prefix_index_tenant_heap_bytes` (the index stays on and grows again once
+  eviction frees room); `error`; `dropped` for commits past the queue). For these
   operations `keys` counts candidates or nodes, not store keys. Failures are
   logged at most once a minute.
 - A request's `kv_transfer_params["snapshot"]` report (see
