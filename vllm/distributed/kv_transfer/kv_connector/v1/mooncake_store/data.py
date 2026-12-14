@@ -442,7 +442,8 @@ class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
         self.preempted_req_ids = preempted_req_ids
         # Snapshot mode: chains of stored positions for worker rank 0 to commit.
         self.snapshot_commits: list[SnapshotCommit] = []
-        # Worker rank 0 turned the prefix index off: every rank puts as main.
+        # No snapshot commits (snapshot mode off, or worker rank 0 fell back
+        # to the per-key lookup): every rank puts as main does.
         self.prefix_index_off = False
 
     def add_request(self, req_meta: ReqMeta) -> None:

@@ -14,12 +14,11 @@ one length): the index is named by the snapshot namespace, so
 """
 
 import enum
-import functools
 import hashlib
 import importlib
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from vllm.v1.core.prefix_snapshot import SnapshotLayout
@@ -27,35 +26,21 @@ from vllm.v1.core.prefix_snapshot import SnapshotLayout
 PrefixResume = Literal["node", "tail"]
 
 
-class PrefixIndexStatus(enum.Enum):
+class PrefixIndexStatus(enum.IntEnum):
     """Mooncake's codes, as listed in its Prefix Index API reference."""
 
-    OK = enum.auto()
-    # NOT_SUPPORTED (-1012): the master predates the prefix index; also a
-    # client without the API.
-    UNSUPPORTED = enum.auto()
-    DISABLED = enum.auto()  # -1800
-    NOT_FOUND = enum.auto()  # -1801
-    CONFLICT = enum.auto()  # -1802
-    PARENT_NOT_FOUND = enum.auto()  # -1803
-    LIMIT = enum.auto()  # -1804
-    EPOCH_MISMATCH = enum.auto()  # -1805
-    KEY_NOT_FOUND = enum.auto()  # OBJECT_NOT_FOUND (-704)
-    # Anything else (an RPC error), or the binding raised.
-    ERROR = enum.auto()
-
-
-_STATUS_BY_CODE = {
-    0: PrefixIndexStatus.OK,
-    -1012: PrefixIndexStatus.UNSUPPORTED,
-    -1800: PrefixIndexStatus.DISABLED,
-    -1801: PrefixIndexStatus.NOT_FOUND,
-    -1802: PrefixIndexStatus.CONFLICT,
-    -1803: PrefixIndexStatus.PARENT_NOT_FOUND,
-    -1804: PrefixIndexStatus.LIMIT,
-    -1805: PrefixIndexStatus.EPOCH_MISMATCH,
-    -704: PrefixIndexStatus.KEY_NOT_FOUND,
-}
+    OK = 0
+    # The master predates the prefix index; also a client without the API.
+    NOT_SUPPORTED = -1012
+    DISABLED = -1800
+    NOT_FOUND = -1801
+    CONFLICT = -1802
+    PARENT_NOT_FOUND = -1803
+    LIMIT = -1804
+    EPOCH_MISMATCH = -1805
+    OBJECT_NOT_FOUND = -704
+    # Any other code (an RPC error), or the binding raised.
+    ERROR = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +57,10 @@ class PrefixIndexReply:
 
     @classmethod
     def of(cls, code: int, **kwargs: Any) -> "PrefixIndexReply":
-        status = _STATUS_BY_CODE.get(code, PrefixIndexStatus.ERROR)
+        try:
+            status = PrefixIndexStatus(code)
+        except ValueError:
+            status = PrefixIndexStatus.ERROR
         return cls(status, code, **kwargs)
 
     @classmethod
@@ -117,39 +105,6 @@ class PrefixNode:
         )
 
 
-@dataclass(frozen=True, slots=True)
-class PrefixIndexLimits:
-    """Mooncake's limits; `mooncake.store` exports them as
-    `PREFIX_INDEX_<FIELD NAME>`. The defaults are the first release's."""
-
-    max_node_entries: int = 2048
-    max_candidates: int = 1 << 17
-    max_match_bytes: int = 8 << 20
-    tail_window: int = 4096
-    max_commit_bytes: int = 16 << 20
-
-
-@functools.cache
-def prefix_index_limits() -> PrefixIndexLimits:
-    try:
-        store_module: Any = importlib.import_module("mooncake.store")
-    except Exception:
-        store_module = None
-    defaults = PrefixIndexLimits()
-    return PrefixIndexLimits(
-        **{
-            f.name: int(
-                getattr(
-                    store_module,
-                    f"PREFIX_INDEX_{f.name.upper()}",
-                    getattr(defaults, f.name),
-                )
-            )
-            for f in fields(PrefixIndexLimits)
-        }
-    )
-
-
 class MooncakePrefixIndex:
     """One named prefix index of the client's tenant, over a
     `MooncakeDistributedStore`; Mooncake's semantics are in its docs.
@@ -168,20 +123,31 @@ class MooncakePrefixIndex:
         name: str,
         resume: PrefixResume,
         compat_token: bytes,
-        limits: PrefixIndexLimits | None = None,
     ):
         self._store = store
         self.name = name
         self.resume = resume
         self.compat_token = compat_token
-        self.limits = limits or prefix_index_limits()
         self.epoch = 0
+        # Mooncake's limits, as `mooncake.store` exports them (the defaults
+        # are its first release's). Ids are 32-byte block hashes, so a match
+        # stays far under its 8 MiB of candidates.
+        try:
+            limits: Any = importlib.import_module("mooncake.store")
+        except ImportError:
+            limits = None
+        self.max_node_entries = getattr(limits, "PREFIX_INDEX_MAX_NODE_ENTRIES", 2048)
+        self.max_candidates = getattr(limits, "PREFIX_INDEX_MAX_CANDIDATES", 1 << 17)
+        self.tail_window = getattr(limits, "PREFIX_INDEX_TAIL_WINDOW", 4096)
+        self.max_commit_bytes = getattr(
+            limits, "PREFIX_INDEX_MAX_COMMIT_BYTES", 16 << 20
+        )
 
     def create(self) -> PrefixIndexReply:
         """Create the index, or find it with the same resume and token, and
         record its epoch."""
         if not hasattr(self._store, "create_prefix_index"):
-            return PrefixIndexReply(PrefixIndexStatus.UNSUPPORTED)
+            return PrefixIndexReply(PrefixIndexStatus.NOT_SUPPORTED)
         try:
             result = self._store.create_prefix_index(
                 self.name, self.resume, self.compat_token
@@ -197,7 +163,7 @@ class MooncakePrefixIndex:
         """Commit `nodes` in order, one reply per node, in calls of at most
         half of Mooncake's bytes per call. A call that fails a node ends the
         batch (the nodes below it would miss their parent)."""
-        budget = self.limits.max_commit_bytes // 2
+        budget = self.max_commit_bytes // 2
         replies: list[PrefixIndexReply] = []
         start = size = 0
         for end, node in enumerate(nodes):

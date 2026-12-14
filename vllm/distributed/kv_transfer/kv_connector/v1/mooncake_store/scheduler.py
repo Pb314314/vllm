@@ -149,8 +149,6 @@ class MooncakeStoreScheduler:
     """Scheduler-side component for MooncakeStoreConnector."""
 
     snapshot_mode = False
-    # Worker rank 0 turned the prefix index off; snapshot mode is off too.
-    _prefix_index_off = False
 
     def __init__(
         self,
@@ -392,7 +390,7 @@ class MooncakeStoreScheduler:
     ) -> MooncakeStoreConnectorMetadata:
         """Build connector metadata for this scheduler step."""
         meta = self._build_connector_meta(scheduler_output)
-        meta.prefix_index_off = self._prefix_index_off
+        meta.prefix_index_off = not self.snapshot_mode
         if not self.snapshot_mode:
             return meta
         for req_id in scheduler_output.preempted_req_ids or ():
@@ -890,7 +888,10 @@ class MooncakeStoreScheduler:
         pool = self._gpu_block_pool
         assert pool is not None
         if meta.prefix_index_off and self.snapshot_mode:
-            self._stop_snapshot_mode()
+            # Worker rank 0 fell back to the per-key lookup: commit nothing
+            # more, and every rank puts as main does.
+            logger.info("Mooncake prefix index off: no more snapshot commits")
+            self.snapshot_mode = False
         if self.snapshot_mode:
             # A job a rank did not store in full makes no snapshot resumable.
             for store_job_id in meta.failed_saves:
@@ -926,16 +927,6 @@ class MooncakeStoreScheduler:
         return bool(self._pinned_saves) or (
             self.snapshot_mode and bool(self._snapshot_commits)
         )
-
-    def _stop_snapshot_mode(self) -> None:
-        """Worker rank 0 fell back to the per-key lookup: commit nothing more
-        and have every rank put as main does."""
-        self.snapshot_mode = False
-        self._prefix_index_off = True
-        self._snapshot_reqs.clear()
-        self._snapshot_jobs.clear()
-        self._snapshot_commits.clear()
-        logger.info("Mooncake prefix index off: no more snapshot commits")
 
     def _snapshot_matched_at(self, request: Request, hit_length: int) -> None:
         """Start (or restart, after preemption) the request's chain at its

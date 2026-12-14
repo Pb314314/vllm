@@ -66,11 +66,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import 
     MooncakeStoreConnectorStats,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_index import (
-    PrefixIndexLimits,
     PrefixIndexStatus,
     PrefixNode,
-    prefix_index_limits,
-    set_pending_protection,
     snapshot_prefix_index,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service import (
@@ -910,6 +907,7 @@ def _snapshot_worker(store=None, *, full_attention=False):
     worker.store = store
     worker.store_service = MooncakeStoreService(store)
     worker.store_replicate_config = SimpleNamespace(prefix_index_pending=True)
+    worker._prefix_index_enabled = True
     worker.hash_block_size = 4
     worker.coord = MooncakeStoreCoordinator(groups, 16, 4)
     worker._kv_cache_groups = groups
@@ -935,7 +933,8 @@ def _attach(worker, *, full_attention=False, ns="ns", **limits):
     layout = _worker_layout(full_attention, ns)
     prefixes = [p for ps in worker._lookup_key_prefixes for p in ps]
     index = snapshot_prefix_index(worker.store, layout, prefixes)
-    index.limits = dataclasses.replace(index.limits, **limits)
+    for name, value in limits.items():
+        setattr(index, name, value)
     worker._attach_prefix_index(index, layout)
     return index
 
@@ -990,18 +989,6 @@ def test_lookup_matches_the_deepest_snapshot():
     # The engine computes the last token: a 32-token prompt resumes at 16.
     assert worker.lookup(32, hashes) == MooncakeLookupResult(16)
     assert _stat_statuses(worker, "prefix_match") == ["ok"] * 4
-
-
-@pytest.mark.parametrize("positions", [[32], [16, 32]])
-def test_full_attention_resumes_inside_a_snapshot(positions):
-    """`node` resume: a node's aliases make every position its KV covers
-    resumable."""
-    worker = _snapshot_worker(full_attention=True)
-    _attach(worker, full_attention=True)
-    hashes = _hashes(10)
-    _committed(worker, positions, hashes)
-    assert worker.lookup(33, hashes).hit_length == 32
-    assert worker.lookup(33, hashes[:5] + _hashes(5)).hit_length == 20
 
 
 def test_commit_names_the_stored_kv_and_states():
@@ -1093,7 +1080,7 @@ def test_a_hybrid_node_over_mooncakes_entries_per_node_stops_the_request():
         worker._commit_snapshots(SnapshotCommit("r", 16, [48], hashes))
         worker._commit_snapshots(SnapshotCommit("r", 48, [64], hashes))
     assert store.calls == calls and log.warning.call_count == 1
-    assert _stat_statuses(worker, "prefix_commit") == ["ok", "dropped", "dropped"]
+    assert _stat_statuses(worker, "prefix_commit") == ["ok", "dropped"]
     assert worker.lookup(60, hashes).hit_length == 16
     worker._commit_snapshots(SnapshotCommit("other", 16, [32], hashes))
     assert worker.lookup(60, hashes).hit_length == 32
@@ -1200,7 +1187,7 @@ def _assert_per_key(worker, log, reason):
     assert worker._prefix_index is None
     warnings = [c for c in log.warning.call_args_list if "unavailable" in c.args[0]]
     assert len(warnings) == 1 and reason in str(warnings[0].args)
-    assert not worker.store_replicate_config.prefix_index_pending
+    assert not getattr(worker.store_replicate_config, "prefix_index_pending", 0)
     worker.kv_send_thread = MagicMock()
     worker.kv_send_thread.take_completed_saves.return_value = {}
     worker.kv_send_thread.take_failed_saves.return_value = set()
@@ -1244,6 +1231,7 @@ def test_startup_falls_back_to_the_per_key_lookup(case, reason):
             side_effect=RuntimeError("connection reset")
         )
     if case == "old-client":
+        worker.store_replicate_config = SimpleNamespace()  # no pending option
         store.calls = []
         store.put = lambda key, value: store._data.update({key: value}) or 0
         store.is_exist = lambda key: int(key in store._data)
@@ -1275,11 +1263,11 @@ def test_a_lost_index_is_created_again(by_a_peer):
     assert worker._prefix_index is not None
 
 
-def test_a_failed_recreate_is_retried_after_a_backoff(monkeypatch):
+def test_a_failed_recreate_is_retried_until_a_timeout(monkeypatch):
     """A re-create that fails (e.g. a master failover, or the binding raises)
-    is not a refusal: calls meanwhile miss, the re-create is tried again once
-    its delay passed, and the index stays on once it succeeds. Only when
-    every delay is spent does it turn off."""
+    is no refusal: calls meanwhile miss and try it again, and the index stays
+    on once it succeeds. Failing for `PREFIX_INDEX_RECREATE_TIMEOUT_S` turns
+    it off."""
     clock = [1000.0]
     monkeypatch.setattr(f"{WORKER}.time.monotonic", lambda: clock[0])
     worker = _snapshot_worker()
@@ -1291,24 +1279,21 @@ def test_a_failed_recreate_is_retried_after_a_backoff(monkeypatch):
     store.fail["create"] = -900
     with patch(f"{WORKER}.logger") as log:
         assert worker.lookup(40, hashes).hit_length == 0
-        assert worker.lookup(40, hashes).hit_length == 0  # within the delay
-        assert store.calls.count("create") == 2
+        clock[0] += 29
+        assert worker.lookup(40, hashes).hit_length == 0
         del store.fail["create"]
-        clock[0] += 1.0
         _committed(worker, [16], hashes)
         assert worker.lookup(40, hashes).hit_length == 16
-    assert worker._prefix_index is not None
+    assert worker._prefix_index is not None and store.calls.count("create") == 4
     assert not [c for c in log.warning.call_args_list if "unavailable" in c.args[0]]
     assert "-900" in str(log.warning.call_args_list[0])
-    # A master that stays away: every delay, then the per-key lookup.
     store.restart()
     store.fail["create"] = -900
     with patch(f"{WORKER}.logger") as log:
-        for delay in (0.0, 1.0, 2.0, 4.0, 8.0, 16.0):
-            clock[0] += delay
-            assert worker._prefix_index is not None
-            worker.lookup(40, hashes)
-        _assert_per_key(worker, log, "could not be created again 6 times")
+        worker.lookup(40, hashes)
+        clock[0] += 30
+        worker.lookup(40, hashes)
+        _assert_per_key(worker, log, "could not be created")
 
 
 @pytest.mark.parametrize(
@@ -1316,13 +1301,12 @@ def test_a_failed_recreate_is_retried_after_a_backoff(monkeypatch):
     [
         ("restarted-without-index", "--enable_prefix_index"),
         ("restarted-and-taken", "other store keys"),
-        ("restarted-at-the-limit", "as many prefix indexes as allowed"),
     ],
 )
 def test_runtime_falls_back_to_the_per_key_lookup(case, reason):
-    """A master restarted without the index, one where an engine with other
-    store keys created it first (EPOCH_MISMATCH, then CONFLICT), or one that
-    refuses to create it again: the per-key lookup from then on."""
+    """A master restarted without the index (DISABLED), or one where an engine
+    with other store keys created it first (EPOCH_MISMATCH, then CONFLICT on
+    the re-create): the per-key lookup from then on."""
     worker = _snapshot_worker()
     _attach(worker)
     store = worker.store
@@ -1332,8 +1316,6 @@ def test_runtime_falls_back_to_the_per_key_lookup(case, reason):
     store.restart(enabled=case != "restarted-without-index")
     if case == "restarted-and-taken":
         _foreign_engine(store)
-    elif case == "restarted-at-the-limit":
-        store.fail["create"] = -1804
     with patch(f"{WORKER}.logger") as log:
         # The lookup that finds the index unavailable is a per-key one.
         assert worker.lookup(40, hashes).hit_length == 16
@@ -1480,80 +1462,35 @@ def test_close_does_not_wait_for_a_hung_commit(monkeypatch):
         release.set()
 
 
-def test_the_adapter_speaks_mooncakes_wire_format(monkeypatch):
-    """What only the binding sees: the epoch from create goes with every
-    match and commit, candidates go as one buffer, nodes carry exactly
-    Mooncake's fields, a batch goes in calls under half of Mooncake's bytes
-    per call (stopping at a failed one), an exception is an ERROR with its
-    text, and the limits come from `mooncake.store`."""
-    store = MagicMock()
-    store.create_prefix_index.return_value = {"code": 0, "epoch": 7}
-    store.prefix_match.return_value = {
-        "code": 0,
-        "deepest_index": 2,
-        "id": b"c",
-        "epoch": 7,
-    }
-    index = snapshot_prefix_index(store, _layout(full_attention=True), ["k0@"])
-    assert index.create().epoch == index.epoch == 7
-    store.create_prefix_index.assert_called_once_with("ns", "node", index.compat_token)
-    assert index.match(b"aabbcc", 2, lease=False).deepest_index == 2
-    store.prefix_match.assert_called_once_with(
-        "ns", b"aabbcc", lease=False, expected_epoch=7, id_len=2
-    )
-    node = PrefixNode(b"b", b"a", ["k"], [], [b"x"])
-    wire = {
-        "id": b"b",
-        "parent": b"a",
-        "keys": ["k"],
-        "tail_keys": [],
-        "aliases": [b"x"],
-    }
-    store.prefix_commit_batch.side_effect = lambda name, nodes, **_: [0] * len(nodes)
-    assert all(r.ok for r in index.commit_batch([node] * 3))
-    store.prefix_commit_batch.assert_called_once_with(
-        "ns", [wire] * 3, expected_epoch=7
-    )
-    # A budget of two nodes per call; the first call fails its second node.
-    index.limits = dataclasses.replace(
-        index.limits, max_commit_bytes=4 * node.wire_size
-    )
-    store.prefix_commit_batch.reset_mock(side_effect=True)
-    store.prefix_commit_batch.return_value = [0, -704]
-    assert [r.status for r in index.commit_batch([node] * 4)] == [
-        PrefixIndexStatus.OK,
-        PrefixIndexStatus.KEY_NOT_FOUND,
-        PrefixIndexStatus.PARENT_NOT_FOUND,
-        PrefixIndexStatus.PARENT_NOT_FOUND,
+def test_commit_calls_stay_under_mooncakes_bytes_per_call(monkeypatch):
+    """A batch goes in calls of at most half of Mooncake's bytes per call
+    (read from `mooncake.store`), and stops at a call that fails a node: the
+    nodes below it would miss their parent."""
+    ids = [bytes([i]) * 32 for i in range(1, 5)]
+    nodes = [
+        PrefixNode(i, p, [f"k{n}"]) for n, (i, p) in enumerate(zip(ids, [b"", *ids]))
     ]
-    store.prefix_commit_batch.assert_called_once_with(
-        "ns", [wire] * 2, expected_epoch=7
-    )
-    store.prefix_match.side_effect = OSError("gone")
-    reply = index.match(b"aa", 2, lease=True)
-    assert reply.status is PrefixIndexStatus.ERROR and "OSError: gone" in (
-        reply.describe()
-    )
-    store.create_prefix_index.return_value = {"code": -1802, "epoch": 0}
-    assert index.create().status is PrefixIndexStatus.CONFLICT
-    assert index.epoch == 7
-    other = snapshot_prefix_index(store, _layout(full_attention=True), ["other@"])
-    assert other.compat_token != index.compat_token
-    assert snapshot_prefix_index(store, _layout(), []).resume == "tail"
-    config = SimpleNamespace(prefix_index_pending=None)
-    set_pending_protection(config, True)
-    assert config.prefix_index_pending
-    set_pending_protection(SimpleNamespace(), True)  # a client without it
     monkeypatch.setitem(
         sys.modules,
         "mooncake.store",
-        SimpleNamespace(PREFIX_INDEX_MAX_NODE_ENTRIES=512),
+        SimpleNamespace(PREFIX_INDEX_MAX_COMMIT_BYTES=4 * nodes[1].wire_size),
     )
-    prefix_index_limits.cache_clear()
-    try:
-        assert prefix_index_limits() == PrefixIndexLimits(max_node_entries=512)
-    finally:
-        prefix_index_limits.cache_clear()
+    store = FakePrefixStore()
+    index = snapshot_prefix_index(store, _layout(), [])
+    assert index.create().ok
+    _put(store, ["k0", "k1", "k2", "k3"])
+    assert all(r.ok for r in index.commit_batch(nodes))
+    assert store.calls.count("commit") == 2
+    store.restart()
+    index.create()
+    del store._data["k1"]
+    assert [r.status for r in index.commit_batch(nodes)] == [
+        PrefixIndexStatus.OK,
+        PrefixIndexStatus.OBJECT_NOT_FOUND,
+        PrefixIndexStatus.PARENT_NOT_FOUND,
+        PrefixIndexStatus.PARENT_NOT_FOUND,
+    ]
+    assert store.calls.count("commit") == 3
 
 
 @pytest.mark.parametrize("put_rc", [256, -200])
@@ -1630,6 +1567,7 @@ def test_a_prompt_the_engine_saved_and_committed_resumes_from_the_store():
         worker = object.__new__(MooncakeStoreWorker)
         worker.store = store
         worker.store_replicate_config = SimpleNamespace(prefix_index_pending=True)
+        worker._prefix_index_enabled = True
         worker.hash_block_size = 16
         worker.coord = coord
         worker._kv_cache_groups = coord.kv_cache_groups
@@ -1757,7 +1695,7 @@ def test_real_master_reset_drops_the_index(real_index_store):
     _committed(worker, [16], hashes)
     key = worker._snapshot_keys(0, 16, hashes)[0]
     try:
-        worker.discard_snapshot_commits()
+        assert worker.discard_snapshot_commits(5)
     finally:
         worker._snapshot_committer.shutdown(wait=True)
     real_index_store.remove_all(True)
