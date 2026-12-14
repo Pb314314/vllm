@@ -84,6 +84,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     group_compact_kernel_blocks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_index import (  # noqa: E501
+    PREFIX_MATCH_MAX_CANDIDATES,
+    PREFIX_TAIL_MAX_CANDIDATES,
     PrefixIndex,
     PrefixIndexReply,
     PrefixIndexStatus,
@@ -118,11 +120,7 @@ from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
     resolve_kv_cache_block_sizes,
 )
-from vllm.v1.core.prefix_snapshot import (
-    SnapshotLayout,
-    snapshot_candidates,
-    snapshot_id,
-)
+from vllm.v1.core.prefix_snapshot import SnapshotLayout, snapshot_top
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -148,14 +146,23 @@ PREFIX_INDEX_CLEAR_TIMEOUT_S = 30.0
 PREFIX_INDEX_CLOSE_TIMEOUT_S = 5.0
 # Why the prefix index is off; anything else is a transient error.
 _PREFIX_INDEX_OFF_REASONS = {
-    PrefixIndexStatus.UNSUPPORTED: "the Mooncake client has no prefix index API",
+    PrefixIndexStatus.UNSUPPORTED: (
+        "the Mooncake client or master predates the prefix index"
+    ),
     PrefixIndexStatus.DISABLED: (
-        "the Mooncake master runs without --enable_prefix_index or predates it"
+        "the Mooncake master runs without --enable_prefix_index"
     ),
     PrefixIndexStatus.CONFLICT: (
         "an engine with other store keys (e.g. other Store layout settings) created it"
     ),
+    PrefixIndexStatus.LIMIT: "the tenant holds as many prefix indexes as allowed",
 }
+# The index was created again since this engine created it: create it again
+# (or find the new one), which also checks its compat token.
+_PREFIX_INDEX_RECREATE = (
+    PrefixIndexStatus.NOT_FOUND,
+    PrefixIndexStatus.EPOCH_MISMATCH,
+)
 # A commit the master refused for missing objects, not an error.
 _PREFIX_COMMIT_REJECTED = (
     PrefixIndexStatus.KEY_NOT_FOUND,
@@ -1688,8 +1695,6 @@ class MooncakeStoreWorker:
     # its committer commits snapshots to; None before, or once it is off.
     _prefix_index: PrefixIndex | None = None
     _prefix_index_disabled = False
-    # The master's epoch at the last match; it changes when the master restarts.
-    _prefix_index_epoch: int | None = None
     _snapshot_committer: ThreadPoolExecutor | None = None
     _snapshot_drain: Future | None = None
 
@@ -2885,22 +2890,22 @@ class MooncakeStoreWorker:
         )
 
     def _prefix_index_recreated(self, index: PrefixIndex) -> bool:
-        """Create `index` again (after a master restart); off if that fails."""
+        """Create `index` again (lost in a master restart or a store reset,
+        or created again by another engine); off if that fails."""
         reply = index.create()
         if not reply.ok:
             self._prefix_index_off(index, reply)
             return False
-        # Ours now: the next match only records the master's new epoch.
-        self._prefix_index_epoch = None
         logger.info(
-            "Mooncake prefix index %s created after a master restart", index.name
+            "Mooncake prefix index %s created again (epoch %d)", index.name, index.epoch
         )
         return True
 
     def _prefix_index_retry(self, index: PrefixIndex, reply: PrefixIndexReply) -> bool:
-        """Whether to repeat a call that got `reply`: a lost index is created
-        again once; an index the master cannot serve turns it off."""
-        if reply.status is PrefixIndexStatus.NOT_FOUND:
+        """Whether to repeat a call that got `reply`: an index created again
+        since (or lost) is created again once; an index the master cannot
+        serve turns it off."""
+        if reply.status in _PREFIX_INDEX_RECREATE:
             return self._prefix_index_recreated(index)
         if reply.status in _PREFIX_INDEX_OFF_REASONS:
             self._prefix_index_off(index, reply)
@@ -2916,15 +2921,33 @@ class MooncakeStoreWorker:
             self._prefix_index_warned_at[kind] = now
             logger.warning("%s (logged at most once a minute)", msg % args)
 
+    def _prefix_candidates(
+        self, block_hashes: Sequence[BlockHash], top: int
+    ) -> tuple[range, bytes]:
+        """The snapshot positions `g, 2g, ...` up to `top` that a match looks
+        at, and their ids back to back (the block hashes ending at them;
+        the granularity is a multiple of the hash block size)."""
+        g = self._snapshot_layout.granularity
+        positions = range(g, top + 1, g)
+        if self._snapshot_layout.resume == "kv_prefix":
+            positions = positions[:PREFIX_MATCH_MAX_CANDIDATES]
+        else:
+            positions = positions[-PREFIX_TAIL_MAX_CANDIDATES:]
+        if not positions:
+            return positions, b""
+        hbs = self._snapshot_layout.hash_block_size
+        first, last = positions[0] // hbs - 1, positions[-1] // hbs
+        return positions, b"".join(block_hashes[first : last : g // hbs])
+
     def _prefix_match(
-        self, index: PrefixIndex, candidates: list[str], lease: bool
+        self, index: PrefixIndex, candidates: bytes, id_len: int, lease: bool
     ) -> PrefixIndexReply | None:
         """`index.match`, None once the index is off."""
         start = time.perf_counter()
 
         def match() -> PrefixIndexReply:
             try:
-                return index.match(candidates, lease)
+                return index.match(candidates, id_len, lease)
             except Exception as e:
                 logger.debug("Mooncake prefix_match raised: %s", e)
                 return PrefixIndexReply(PrefixIndexStatus.ERROR)
@@ -2932,21 +2955,14 @@ class MooncakeStoreWorker:
         reply = match()
         if not reply.ok and self._prefix_index_retry(index, reply):
             reply = match()
+        num_candidates = len(candidates) // id_len
         self._record_kv_connector_operation(
             "prefix_match",
             time.perf_counter() - start,
-            len(candidates),
+            num_candidates,
             status="ok" if reply.ok else "error",
-            num_failed_keys=0 if reply.ok else len(candidates),
+            num_failed_keys=0 if reply.ok else num_candidates,
         )
-        if reply.ok and reply.epoch != self._prefix_index_epoch:
-            # The master restarted: whoever created the index first since
-            # then chose its compat token, so create it again to check it.
-            if self._prefix_index_epoch is not None and (
-                not self._prefix_index_recreated(index)
-            ):
-                return None
-            self._prefix_index_epoch = reply.epoch
         if self._prefix_index is not index:
             return None
         if not reply.ok:
@@ -2968,17 +2984,16 @@ class MooncakeStoreWorker:
         index = self._prefix_index
         if index is None:
             return None
-        candidates = snapshot_candidates(
-            block_hashes, num_tokens, self._snapshot_layout
-        )
-        if not candidates:
+        top = snapshot_top(num_tokens, len(block_hashes), self._snapshot_layout)
+        positions, candidates = self._prefix_candidates(block_hashes, top)
+        if not positions:
             return MooncakeLookupResult(0)
-        reply = self._prefix_match(index, [c[1] for c in candidates], lease=True)
+        reply = self._prefix_match(index, candidates, len(block_hashes[0]), lease=True)
         if reply is None:
             return None
         if not reply.ok or reply.deepest_index < 0:
             return MooncakeLookupResult(0)
-        return MooncakeLookupResult(candidates[reply.deepest_index][0])
+        return MooncakeLookupResult(positions[reply.deepest_index])
 
     def _start_snapshot_committer(self) -> None:
         self._snapshot_commit_queue: collections.deque[SnapshotCommit] = (
@@ -3060,9 +3075,12 @@ class MooncakeStoreWorker:
                 job = self._snapshot_commit_queue.popleft()
             self._commit_snapshots(job)
 
-    def _snapshot_id(self, block_hashes: Sequence[BlockHash], m: int) -> str:
-        layout = self._snapshot_layout
-        return snapshot_id(layout.namespace, block_hashes, m, layout.hash_block_size)
+    def _snapshot_id(self, block_hashes: Sequence[BlockHash], m: int) -> bytes:
+        """The id of the snapshot at `m` (`snapshot_id` without the
+        namespace, which names the index); empty at 0."""
+        if m == 0:
+            return b""
+        return bytes(block_hashes[m // self._snapshot_layout.hash_block_size - 1])
 
     def _snapshot_keys(
         self, group_id: int, num_tokens: int, block_hashes: Sequence[BlockHash]
@@ -3132,17 +3150,17 @@ class MooncakeStoreWorker:
         if not nodes:
             return []
         replies = index.commit_batch(nodes)
-        if replies and self._prefix_index_retry(index, replies[0]):
+        failed = next((r for r in replies if not r.ok), None)
+        if failed is not None and self._prefix_index_retry(index, failed):
             replies = index.commit_batch(nodes)
         return replies
 
     def _live_snapshot_parent(self, index: PrefixIndex, job: SnapshotCommit) -> int:
         """The deepest live snapshot up to `job`'s last position, probed
         without a lease: the commit references it, nobody loads it."""
-        g = self._snapshot_layout.granularity
-        positions = range(g, job.positions[-1] + 1, g)
-        ids = [self._snapshot_id(job.block_hashes, p) for p in positions]
-        reply = self._prefix_match(index, ids, lease=False)
+        hashes = job.block_hashes
+        positions, ids = self._prefix_candidates(hashes, job.positions[-1])
+        reply = self._prefix_match(index, ids, len(hashes[0]), lease=False)
         if reply is None or not reply.ok or reply.deepest_index < 0:
             return 0
         return positions[reply.deepest_index]
