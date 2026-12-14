@@ -5,7 +5,7 @@
 # (vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/).
 """Scheduler-side logic for MooncakeStoreConnector."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
 
@@ -17,7 +17,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator imp
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
     BoundaryPut,
     LoadSpec,
-    MooncakeLookupResult,
     MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
     ReqMeta,
@@ -39,12 +38,7 @@ from vllm.v1.core.kv_cache_utils import (
     is_mamba_prefix_caching_group,
     resolve_kv_cache_block_sizes,
 )
-from vllm.v1.core.prefix_snapshot import (
-    SNAPSHOT_HINT_KEY,
-    SnapshotLayout,
-    parse_snapshot_hint,
-    snapshot_report,
-)
+from vllm.v1.core.prefix_snapshot import SnapshotLayout, snapshot_report
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -149,8 +143,6 @@ class _SnapshotReq:
     states: dict[int, set[int]] = field(default_factory=dict)
     jobs: set[int] = field(default_factory=set)
     finished: bool = False
-    # The master's `hint_used` for the lookup the request was scheduled with.
-    hint_used: str = ""
 
 
 class MooncakeStoreScheduler:
@@ -241,8 +233,11 @@ class MooncakeStoreScheduler:
         self._finished_lookahead_metas: dict[str, ReqMeta] = {}
 
         # A capacity-only instance transfers no KV; its worker ignores it too.
-        if kvc_extra_config.get("enable_snapshot", False) and not self._capacity_only:
-            kv_unit_tokens = kvc_extra_config.get("snapshot_kv_unit_tokens")
+        if (
+            kvc_extra_config.get("enable_prefix_index", False)
+            and not self._capacity_only
+        ):
+            kv_unit_tokens = kvc_extra_config.get("prefix_index_kv_unit_tokens")
             self._init_snapshot_mode(
                 get_store_snapshot_layout(vllm_config, kv_cache_config),
                 None if kv_unit_tokens is None else int(kv_unit_tokens),
@@ -263,7 +258,7 @@ class MooncakeStoreScheduler:
             kv_unit_tokens <= 0 or kv_unit_tokens % granularity
         ):
             raise ValueError(
-                f"snapshot_kv_unit_tokens={kv_unit_tokens} must be a positive "
+                f"prefix_index_kv_unit_tokens={kv_unit_tokens} must be a positive "
                 f"multiple of the snapshot granularity {granularity}"
             )
         self._snapshot_unit = kv_unit_tokens
@@ -293,10 +288,7 @@ class MooncakeStoreScheduler:
         ):
             return
         self.client.prefetch(
-            request.request_id,
-            request.num_tokens,
-            request.block_hashes,
-            self._snapshot_hint(request),
+            request.request_id, request.num_tokens, request.block_hashes
         )
 
     def get_num_new_matched_tokens(
@@ -320,14 +312,13 @@ class MooncakeStoreScheduler:
             request.num_tokens,
             request.block_hashes,
             non_block=self.lookup_async,
-            hint_position=self._snapshot_hint(request),
         )
         if lookup_result is None:
             # Lookup not ready yet; scheduler will retry on a later step.
             return None, False
         num_external_hit_tokens = lookup_result.hit_length
         if self.snapshot_mode:
-            self._snapshot_matched_at(request, lookup_result)
+            self._snapshot_matched_at(request, num_external_hit_tokens)
 
         if num_external_hit_tokens < num_computed_tokens:
             need_to_allocate = 0
@@ -405,9 +396,7 @@ class MooncakeStoreScheduler:
             if (rec := self._snapshot_reqs.get(req_id)) is not None:
                 # The workers drop the queued puts of a preempted request.
                 for job_id in rec.jobs:
-                    self._snapshot_jobs[job_id] = self._snapshot_jobs[job_id]._replace(
-                        kv_end=0, tail_end=0, states=[]
-                    )
+                    self._snapshot_drop_job(job_id)
         for req_meta in meta.requests:
             job_id = req_meta.store_job_id
             if job_id in self._pinned_saves and job_id not in self._snapshot_jobs:
@@ -929,31 +918,7 @@ class MooncakeStoreScheduler:
             self.snapshot_mode and bool(self._snapshot_commits)
         )
 
-    def _snapshot_hint(self, request: Request) -> int:
-        """The request's validated snapshot hint position for the store
-        match, 0 if none. The engine epoch gates only the HBM side: the
-        master judges the position against its own table."""
-        if not self.snapshot_mode or request.snapshot is None:
-            return 0
-        if not request.snapshot.hint_ignored:
-            return request.snapshot.hint
-        params = request.kv_transfer_params or {}
-        hint = params.get(SNAPSHOT_HINT_KEY)
-        epoch = hint.get("epoch") if isinstance(hint, Mapping) else None
-        if not isinstance(epoch, int):  # Ignored for another reason.
-            return 0
-        snapshot = parse_snapshot_hint(
-            params,
-            request.block_hashes,
-            request.num_tokens,
-            self._snapshot_layout,
-            epoch,
-        )
-        return 0 if snapshot is None else snapshot.hint
-
-    def _snapshot_matched_at(
-        self, request: Request, result: MooncakeLookupResult
-    ) -> None:
+    def _snapshot_matched_at(self, request: Request, hit_length: int) -> None:
         """Start (or restart, after preemption) the request's chain at its
         store hit."""
         rid = request.request_id
@@ -963,10 +928,12 @@ class MooncakeStoreScheduler:
             )
         else:
             rec.finished = False
-        rec.parent = result.hit_length
-        # The report keeps the hits of the first scheduling (see `Scheduler`).
-        if request.num_preemptions <= 0:
-            rec.hint_used = result.hint_used
+        rec.parent = hit_length
+
+    def _snapshot_drop_job(self, job_id: int) -> None:
+        """Take away a queued job's credit: its puts are dropped or failed."""
+        if (job := self._snapshot_jobs.get(job_id)) is not None:
+            self._snapshot_jobs[job_id] = job._replace(kv_end=0, tail_end=0, states=[])
 
     def _snapshot_job(self, req_meta: ReqMeta) -> _SnapshotJob:
         state_groups = self._boundary_state_group_ids
@@ -1039,22 +1006,15 @@ class MooncakeStoreScheduler:
     ) -> dict[str, Any]:
         """The request's `kv_transfer_params["snapshot"]` (see
         `vllm.v1.core.prefix_snapshot.snapshot_report`): `deepest` also
-        covers the snapshots the request commits to the store, and a request
-        that resumed from the store reports the master's `hint_used`, the
-        verdict of the probe that found its resume position."""
+        covers the snapshots the request commits to the store."""
         assert request.snapshot is not None
-        report = snapshot_report(
+        return snapshot_report(
             request.snapshot,
             request.block_hashes,
             max(num_cached_tokens, self._snapshot_tip(request)),
             self._snapshot_layout,
             epoch,
         )
-        rec = self._snapshot_reqs.get(request.request_id)
-        # Empty when the store match got no hint (see `_snapshot_hint`).
-        if request.snapshot.num_remote_tokens and rec is not None and rec.hint_used:
-            report["hit"]["hint_used"] = rec.hint_used
-        return report
 
     def _snapshot_positions(self, rec: _SnapshotReq) -> list[int]:
         """Resumable positions past the chain's parent whose KV and states are
@@ -1074,6 +1034,9 @@ class MooncakeStoreScheduler:
             unit = self._snapshot_unit
             top = rec.kv_end // granularity * granularity
             ends = [*range((rec.parent // unit + 1) * unit, top + 1, unit)]
+            # `num_prompt_tokens - lookahead`, not `snapshot_top`'s
+            # `max(1, lookahead)`: the prompt-end node serves follow-up turns,
+            # whose own top caps their match.
             prompt_end = (
                 max(0, rec.num_prompt_tokens - coord.num_hash_lookahead_tokens)
                 // granularity

@@ -217,15 +217,11 @@ class MooncakeLookupResult:
         tail_key_boundaries: Hash boundary used to store each cache group's
             tail block when `hit_length` does not identify its store key.
             There is one entry per group for every nonzero hit.
-        hint_used: Snapshot mode: how the master's match used the request's
-            snapshot hint (`resolved`, `walked`, `deeper`, `fallback`; empty
-            without a hint).
 
     """
 
     hit_length: int
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
-    hint_used: str = ""
 
 
 @dataclass(slots=True)
@@ -454,7 +450,7 @@ class SnapshotCommit:
     parent: int
     positions: list[int]
     # The prefix up to the last position, which only worker rank 0 reads (a
-    # rejected chain is retried on a parent matched from the whole prefix).
+    # chain whose parent is gone is retried on the deepest one still there).
     # The metadata reaches every worker; each save job's `ReqMeta` already
     # carries the request's full hashes, and a chain follows a finished job.
     block_hashes: Sequence[BlockHash]
@@ -478,14 +474,14 @@ def get_store_snapshot_layout(
     layout = get_snapshot_layout(vllm_config, kv_cache_config)
     if layout is None:
         raise ValueError(
-            "enable_snapshot needs a prefix-cacheable KV cache group and a "
+            "enable_prefix_index needs a prefix-cacheable KV cache group and a "
             "cryptographic prefix_caching_hash_algo (sha256 or sha256_cbor)"
         )
     if layout.resume == "state" and not any(
         map(is_mamba_group, kv_cache_config.prefix_cacheable_groups)
     ):
         raise ValueError(
-            "enable_snapshot supports full-attention models and models with "
+            "enable_prefix_index supports full-attention models and models with "
             "Mamba layers, not sliding-window or chunked-local attention "
             "without Mamba layers"
         )
@@ -493,15 +489,15 @@ def get_store_snapshot_layout(
     kv_role = vllm_config.kv_transfer_config.kv_role
     if kv_role != "kv_both":
         raise ValueError(
-            f"enable_snapshot needs kv_role kv_both, not {kv_role}. For "
+            f"enable_prefix_index needs kv_role kv_both, not {kv_role}. For "
             "disaggregated prefill, run the store as kv_both next to the "
             "transfer connector on the prefill instance (MultiConnector), or "
-            "use the store as the transfer without enable_snapshot"
+            "use the store as the transfer without enable_prefix_index"
         )
     extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
     if extra_config.get("cache_prefix"):
         raise ValueError(
-            "enable_snapshot does not support cache_prefix: snapshot ids do not "
+            "enable_prefix_index does not support cache_prefix: snapshot ids do not "
             "include the store key prefix"
         )
     return layout
