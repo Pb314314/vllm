@@ -6,7 +6,7 @@ from fastapi.responses import JSONResponse
 
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.serve.tokenize.serving import ServingTokenization
-from vllm.exceptions import VLLMNotFoundError
+from vllm.exceptions import VLLMNotFoundError, VLLMValidationError
 from vllm.version import __version__ as VLLM_VERSION
 
 router = APIRouter()
@@ -72,3 +72,38 @@ async def snapshot_layout(raw_request: Request):
             "connector, and a cryptographic --prefix-caching-hash-algo."
         )
     return layout
+
+
+def _parse_since(since: str | None) -> dict[int, int] | int:
+    """`since` is one version for every engine, or `rank:version,...`."""
+    if not since:
+        return -1
+    try:
+        if ":" not in since:
+            return int(since)
+        return {
+            int(rank): int(version)
+            for rank, version in (item.split(":") for item in since.split(","))
+        }
+    except ValueError as exc:
+        raise VLLMValidationError(
+            "since must be a version or a list of `dp_rank:version`",
+            parameter="since",
+        ) from exc
+
+
+@router.get("/snapshot/keys")
+async def snapshot_keys(raw_request: Request, since: str | None = None):
+    """Each engine's resumable snapshot ids added and removed since `since`,
+    keyed by DP rank. An engine sends its whole set, with `full` set, when
+    `since` is missing or older than its change log."""
+    client: EngineClient | None = raw_request.app.state.engine_client
+    if client is None:
+        raise VLLMNotFoundError("This server has no engine.")
+    keys = await client.get_snapshot_keys(_parse_since(since))
+    if not any(keys.values()):
+        raise VLLMNotFoundError(
+            "This server has no snapshots: they need prefix caching or a KV "
+            "connector, and a cryptographic --prefix-caching-hash-algo."
+        )
+    return {str(rank): delta for rank, delta in keys.items()}
