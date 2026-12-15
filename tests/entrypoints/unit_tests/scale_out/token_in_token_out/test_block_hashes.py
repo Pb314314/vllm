@@ -54,14 +54,14 @@ def _lora_request(lora: dict[str, str] | None) -> LoRARequest | None:
     return LoRARequest(name, 1, name if lora["path"] == name else lora["path"])
 
 
-@pytest.mark.parametrize(
-    "case",
-    _VECTORS["mm_cases"],
-    ids=[f"{c['hash_algo']}-{c['name']}" for c in _VECTORS["mm_cases"]],
-)
-def test_mm_vectors_from_json_alone(case):
+def test_mm_vectors_from_json_alone():
     """The router's contract: the JSON vector inputs and the engine's hash
     parameters are all it needs to reproduce the engine's hashes."""
+    for case in _VECTORS["mm_cases"]:
+        _check_mm_vector(case)
+
+
+def _check_mm_vector(case: dict) -> None:
     hashes = prompt_block_hashes(
         # The API rejects an empty salt, which the engine hashes as no salt.
         _rendered_request(
@@ -76,7 +76,7 @@ def test_mm_vectors_from_json_alone(case):
         lora_request=_lora_request(case["lora"]),
         enable_tower_connector_lora=case["tower_connector_lora"],
     )
-    assert [h.hex() for h in hashes] == case["block_hashes"]
+    assert [h.hex() for h in hashes] == case["block_hashes"], case["name"]
 
 
 @pytest.mark.parametrize("hash_algo", ["xxhash", "xxhash_cbor"])

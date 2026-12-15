@@ -31,15 +31,15 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.multimodal.utils import argsort_mm_positions
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import get_hash_fn_by_name
-from vllm.v1.core.kv_cache_utils import BlockHash, get_request_block_hasher
+from vllm.v1.core.kv_cache_utils import (
+    _NON_CRYPTO_HASH_FUNCTIONS,
+    BlockHash,
+    get_request_block_hasher,
+)
 from vllm.v1.engine import EngineCoreRequest, PrefixHashConfig
 from vllm.v1.engine.input_processor import get_mm_identifier
 from vllm.v1.request import Request
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
-
-# xxhash is not collision resistant, so its NONE_HASH must not leave the engine
-# (#12621).
-_SHAREABLE_HASH_ALGOS = ("sha256", "sha256_cbor")
 
 
 def _mm_features(
@@ -95,10 +95,11 @@ def prompt_block_hashes(
             request has `content_parts`, which the server expands itself.
 
     """
-    if config.hash_algo not in _SHAREABLE_HASH_ALGOS:
+    hash_fn = get_hash_fn_by_name(config.hash_algo)
+    if hash_fn in _NON_CRYPTO_HASH_FUNCTIONS:
         raise ValueError(
-            f"{config.hash_algo!r} is not collision resistant, so its NONE_HASH "
-            f"must not leave the engine; use one of {_SHAREABLE_HASH_ALGOS}."
+            f"{config.hash_algo!r} is not collision resistant, so the engine "
+            "keeps its NONE_HASH secret (see `init_none_hash`)."
         )
     if request.content_parts:
         raise ValueError(
@@ -130,7 +131,7 @@ def prompt_block_hashes(
         engine_core_request,
         get_request_block_hasher(
             config.hash_block_size,
-            get_hash_fn_by_name(config.hash_algo),
+            hash_fn,
             config.num_lookahead_tokens,
             BlockHash(config.none_hash),
         ),

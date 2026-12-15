@@ -332,18 +332,6 @@ class InputProcessor:
                 "[lora_path]` to use the LoRA tokenizer."
             )
 
-    def _get_mm_identifier(
-        self,
-        mm_hash: str,
-        lora_request: LoRARequest | None,
-    ) -> str:
-        return get_mm_identifier(
-            mm_hash,
-            lora_request,
-            self.lora_config is not None
-            and self.lora_config.enable_tower_connector_lora,
-        )
-
     def inject_into_mm_cache(
         self,
         mm_hashes: dict[str, list[str]],
@@ -592,9 +580,11 @@ class InputProcessor:
                     MultiModalFeatureSpec(
                         data=mm_item,
                         modality=modality,
-                        identifier=self._get_mm_identifier(
+                        identifier=get_mm_identifier(
                             base_mm_hash,
                             lora_request,
+                            self.lora_config is not None
+                            and self.lora_config.enable_tower_connector_lora,
                         ),
                         mm_position=decoder_mm_positions[modality][idx],
                         mm_hash=base_mm_hash,

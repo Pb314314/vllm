@@ -23,7 +23,6 @@ import json
 import os
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -40,7 +39,7 @@ from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.prefix_snapshot import SnapshotLayout, snapshot_candidates
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.engine.core_client import _with_packed_prompt
-from vllm.v1.engine.input_processor import InputProcessor
+from vllm.v1.engine.input_processor import get_mm_identifier
 from vllm.v1.request import Request
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
@@ -319,9 +318,8 @@ def _mm_case_inputs() -> list[dict[str, Any]]:
                 tower_connector_lora=True,
             )
         )
-    return [
-        {"hash_algo": hash_algo, **case} for hash_algo in HASH_FNS for case in cases
-    ]
+    # Routers outside Python hash with CBOR; `sha256` pickles Python objects.
+    return [{"hash_algo": "sha256_cbor", **case} for case in cases]
 
 
 def engine_mm_block_hashes(case: dict[str, Any]) -> list[str]:
@@ -351,16 +349,12 @@ def engine_mm_block_hashes(case: dict[str, Any]) -> list[str]:
         ]
         for modality, ranges in features["mm_placeholders"].items()
     }
-    input_processor = InputProcessor.__new__(InputProcessor)
-    input_processor.lora_config = SimpleNamespace(
-        enable_tower_connector_lora=case["tower_connector_lora"]
-    )
     mm_features = [
         MultiModalFeatureSpec(
             data=None,
             modality=modality,
-            identifier=input_processor._get_mm_identifier(
-                mm_hashes[modality][idx], lora_request
+            identifier=get_mm_identifier(
+                mm_hashes[modality][idx], lora_request, case["tower_connector_lora"]
             ),
             mm_position=mm_positions[modality][idx],
             mm_hash=mm_hashes[modality][idx],
