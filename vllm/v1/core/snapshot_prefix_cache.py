@@ -260,10 +260,10 @@ class SnapshotIndex:
     # Match.
 
     def match(
-        self, block_hashes: Sequence[BlockHash], max_length: int, hint: int
-    ) -> tuple[SnapshotNode | None, str | None]:
+        self, block_hashes: Sequence[BlockHash], max_length: int
+    ) -> SnapshotNode | None:
         """The deepest resumable snapshot on the request's path, at most
-        `max_length` tokens, and how the hint was used (None without one)."""
+        `max_length` tokens."""
         g = self.g
         top = min(max_length, len(block_hashes) * self.hash_block_size) // g
 
@@ -271,20 +271,7 @@ class SnapshotIndex:
             node = self.nodes.get(self._key(block_hashes, k * g))
             return node if self._resumable(node) else None
 
-        lo, best, used = 0, None, None
-        h = hint // g
-        if 0 < h <= top:
-            node = self.nodes.get(self._key(block_hashes, h * g))
-            used = "resolved"
-            # As the Mooncake master: a hinted snapshot that lost its state
-            # walks back to the nearest ancestor with a state.
-            while node is not None and not self._resumable(node):
-                node, used = node.parent, "walked"
-            if node is None:
-                used = "fallback"
-            else:
-                lo, best = node.position // g, node
-        start = lo
+        lo, best = 0, None
         if not self.hybrid:
             # Downward-closed along the path: gallop, then bisect.
             step = 1
@@ -299,13 +286,10 @@ class SnapshotIndex:
                     hi = mid - 1
         else:
             # States are sparse: top-down, first hit wins.
-            for k in range(top, lo, -1):
+            for k in range(top, 0, -1):
                 if (node := ok(k)) is not None:
-                    lo, best = k, node
-                    break
-        if used in ("resolved", "walked") and lo > start:
-            used = "deeper"
-        return best, used
+                    return node
+        return best
 
     # Pin and commit.
 
@@ -979,14 +963,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         request: Request | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         index = self.index
-        snapshot = request.snapshot if request is not None else None
-        node, used = index.match(
-            block_hashes,
-            max_cache_hit_length,
-            snapshot.hint if snapshot is not None else 0,
-        )
-        if snapshot is not None and request is not None and not request.num_preemptions:
-            snapshot.hint_used = used
+        node = index.match(block_hashes, max_cache_hit_length)
         hit_blocks: list[list[KVCacheBlock]] = [[] for _ in self.single_type_managers]
         if node is None:
             position = 0

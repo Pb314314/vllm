@@ -35,7 +35,6 @@ from vllm.v1.core.kv_cache_utils import (
     make_block_hash_with_group_id,
     maybe_convert_block_hash,
 )
-from vllm.v1.core.prefix_snapshot import SnapshotRequest, get_snapshot_layout
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.snapshot_prefix_cache import (
@@ -601,15 +600,12 @@ def _trace_prompts(rng: random.Random, num: int) -> list[list[int]]:
 def test_match_equals_main_finder(layout: str, seed: int):
     rng = random.Random(seed)
     groups = LAYOUTS[layout]()
-    hybrid = layout != "fa"
     scheduler = _scheduler(
         groups, num_blocks=48 * len(groups), max_num_batched_tokens=64
     )
     coordinator = scheduler.kv_cache_manager.coordinator
     assert isinstance(coordinator, SnapshotKVCacheCoordinator)
     oracle = _oracle(scheduler)
-    index = _index(scheduler)
-    g = index.g
     prompts = _trace_prompts(rng, 40)
     for i in range(0, len(prompts), 3):
         _run(scheduler, *(_request(p, max_tokens=3) for p in prompts[i : i + 3]))
@@ -622,124 +618,15 @@ def test_match_equals_main_finder(layout: str, seed: int):
             )
             _, hit, junction = coordinator.find_longest_cache_hit(hashes, max_len)
             assert (hit, junction) == (expected, expected_junction)
-            top = max_len // g * g
-            path = [
-                p
-                for p in range(g, top + 1, g)
-                if (n := index.nodes.get(hashes[p // BS - 1])) is not None
-                and (not hybrid or n.state is not None)
-            ]
-            hints = [(hit, "resolved")] if hit else []
-            hints += [(p, "deeper") for p in path if p < hit]
-            for p in range(g, top + 1, g):
-                if p in path:
-                    continue
-                # A hinted node without a state walks back to the nearest
-                # ancestor with one (Mooncake's `walked`), then searches deeper.
-                node = index.nodes.get(hashes[p // BS - 1])
-                while node is not None and (node.position == p or not node.state):
-                    node = node.parent
-                if node is None:
-                    hints.append((p, "fallback"))
-                else:
-                    hints.append((p, "deeper" if hit > node.position else "walked"))
-            for position, hint_used in hints:
-                request.snapshot = SnapshotRequest(hint=position, hint_ignored=False)
-                _, hit_with_hint, _ = coordinator.find_longest_cache_hit(
-                    hashes, max_len, request=request
-                )
-                assert hit_with_hint == expected
-                assert request.snapshot.hint_used == hint_used
-
-
-def _enable_reports(scheduler: Scheduler) -> None:
-    """Give the scheduler the snapshot layout the engine publishes."""
-    kv_cache_config = scheduler.kv_cache_config
-    kv_cache_config.hash_block_size = BS
-    kv_cache_config.cache_hit_alignment_tokens = scheduler.block_size
-    scheduler.snapshot_layout = get_snapshot_layout(
-        scheduler.vllm_config, kv_cache_config
-    )
-
-
-def _hinted_request(tokens: list[int], position: int, **kwargs) -> Request:
-    return _request(
-        tokens,
-        extra_args={"kv_transfer_params": {"snapshot_hint": {"position": position}}},
-        **kwargs,
-    )
-
-
-def _report(scheduler: Scheduler, tokens: list[int], position: int, **kwargs) -> dict:
-    """Run a request with a snapshot hint; return its snapshot report."""
-    request = _hinted_request(tokens, position, **kwargs)
-    scheduler.add_request(request)
-    for _ in range(100):
-        finished = _step(scheduler)[1]
-        if request.request_id in finished:
-            params = finished[request.request_id]
-            assert params is not None
-            return params["snapshot"]
-    raise AssertionError("request did not finish")
-
-
-def test_report_carries_the_lookup_s_hint_outcome():
-    """The report labels the hint as the Mooncake master does: a hinted
-    snapshot that lost its state is `walked` back to its nearest ancestor
-    with a state, or `deeper` if a deeper state is found; with no such
-    ancestor (or no node at all) it is `fallback`, even when a deeper state
-    is hit. Comparing the hit with the hint would say `fallback` or `deeper`
-    instead."""
-    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=64)
-    _enable_reports(scheduler)
-    pool = scheduler.kv_cache_manager.block_pool
-    index = _index(scheduler)
-    g = index.g
-    prompt = list(range(4 * g + g // 2))
-    # Chain g -> 2g -> 4g; a fork from g makes 2g the least recently used.
-    for n in (g + g // 2, 2 * g + g // 2, len(prompt)):
-        _run(scheduler, _request(prompt[:n]))
-    _run(scheduler, _request(prompt[:g] + [9000] * (g + g // 2)))
-    n2 = index.nodes[_request(prompt).block_hashes[2 * g // BS - 1]]
-    assert n2.position == 2 * g and n2.children
-    held = _pop_uncached(scheduler)
-    held += pool.get_new_blocks(1)
-    assert n2.alive and n2.state is None
-    pool.free_blocks(held)
-
-    def hit(tokens: list[int], hint: int) -> dict:
-        return _report(scheduler, tokens, hint)["hit"]
-
-    assert hit(prompt + [1] * g, 2 * g) == {
-        "hbm": 4 * g,
-        "remote": 0,
-        "hint_used": "deeper",
-    }
-    assert hit(prompt[: 3 * g] + [2] * g, 2 * g) == {
-        "hbm": g,
-        "remote": 0,
-        "hint_used": "walked",
-    }
-    other = list(range(5000, 5000 + 3 * g + g // 2))
-    _run(scheduler, _request(other))
-    assert hit(other + [3] * g, g) == {
-        "hbm": 3 * g,
-        "remote": 0,
-        "hint_used": "fallback",
-    }
-    assert hit(other + [4] * g, 3 * g)["hint_used"] == "resolved"
 
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
 def test_deepest_is_the_decode_crossed_state(mode: str):
     """A hybrid request that decodes past a block boundary leaves that state
-    cached on free; its report names it as `deepest` and the next turn hits
-    it, in both modes."""
+    cached on free, and the next turn hits it, in both modes."""
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=64, mode=mode)
-    _enable_reports(scheduler)
     prompt = list(range(53))
-    report = _report(scheduler, prompt, 0, max_tokens=20)
-    assert report["deepest"]["position"] == 64
+    _run(scheduler, _request(prompt, max_tokens=20))
     assert _hit(scheduler, prompt + [7] * 19 + [1]) == 64
 
 
@@ -1288,7 +1175,6 @@ def _load_scheduler(hybrid: bool, mode: str, policy: str = "recompute") -> Sched
             kv_connector_extra_config={"matched_tokens": 0, "is_async": False},
         ),
     )
-    _enable_reports(scheduler)
     return scheduler
 
 
@@ -1309,14 +1195,13 @@ def test_async_load_extends_the_local_hit(hybrid: bool, mode: str):
     """A request with a 32-token local hit waits for 32 more tokens from the
     connector. Its hit stays pinned while the pool runs dry; when the load
     lands it resumes at 64, and later requests hit what it cached as in block
-    mode. The report splits the hit and labels the hint by length, not by
-    the HBM probe (`resolved`)."""
+    mode."""
     scheduler = _load_scheduler(hybrid, mode)
     pool = scheduler.kv_cache_manager.block_pool
     prompt = list(range(40))
     _run(scheduler, _request(prompt))
     tokens = prompt[:32] + list(range(500, 569))
-    request = _hinted_request(tokens, 32, max_tokens=2)
+    request = _request(tokens, max_tokens=2)
     _start_load(scheduler, request, 32)
     if mode == "snapshot":
         index = _index(scheduler)
@@ -1335,9 +1220,8 @@ def test_async_load_extends_the_local_hit(hybrid: bool, mode: str):
     output, _ = _step(scheduler)
     (new_req,) = output.scheduled_new_reqs
     assert new_req.num_computed_tokens == 64
-    reports = {}
     while scheduler.requests:
-        reports.update(_step(scheduler)[1])
+        _step(scheduler)
     if mode == "snapshot":
         index.check(quiescent=True)
         # The request's chain grew from its hit through the loaded tokens.
@@ -1346,13 +1230,6 @@ def test_async_load_extends_the_local_hit(hybrid: bool, mode: str):
         assert [n.position for n in chain] == (
             [32, 96] if hybrid else [16, 32, 48, 64, 80, 96]
         )
-    params = reports[request.request_id]
-    assert params is not None
-    assert params["snapshot"]["hit"] == {
-        "hbm": 32,
-        "remote": 32,
-        "hint_used": "deeper",
-    }
     # Main saves no state at the loaded end (64) or inside the prompt, so
     # hybrid forks resume at 32.
     forks = [_hit(scheduler, tokens[:p] + [9999] * 20) for p in (32, 48, 64, 80)]

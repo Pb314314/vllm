@@ -311,10 +311,9 @@ class CacheConfig:
     - "block": every cached block is an entry; blocks are evicted in LRU order.
     - "snapshot": the cache is indexed by snapshot, a prefix the engine can
       resume from (for hybrid models, a prefix with a saved recurrent state).
-      Hits are the deepest snapshot on the request's path (a
-      `kv_transfer_params.snapshot_hint` position is probed first), and
-      eviction frees whole snapshots, leaves first, so no cached block is left
-      that no request can resume from. See the "Snapshot mode" section of
+      Hits are the deepest snapshot on the request's path, and eviction
+      frees whole snapshots, leaves first, so no cached block is left that
+      no request can resume from. See the "Snapshot mode" section of
       `docs/features/automatic_prefix_caching.md` for the supported setups."""
     prefix_cache_retention_interval: int | None = Field(default=0, ge=0)
     """Token interval between retained sliding-window and Mamba prefix-cache
