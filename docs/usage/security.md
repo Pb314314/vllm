@@ -261,6 +261,7 @@ The following endpoints **do not require authentication** even when `--api-key` 
 - `/metrics` - Prometheus metrics, including model, throughput, queue, and KV-cache statistics
 - `/kv_event_sources` - KV-event publisher configuration for each data-parallel rank, which may reveal internal transport endpoints (when KV events are configured)
 - `/snapshot/layout` - Prefix-cache block hash parameters and snapshot namespace (only with a cryptographic hash algorithm; see [Prefix Snapshots for Routers](../features/prefix_snapshots.md))
+- `/snapshot/keys` - Block hashes of the prompt prefixes each engine holds (snapshot mode only). With the published hash parameters, a client can test whether a known prompt is cached; give tenants a `cache_salt` to keep their prefixes apart
 - `/tokenize` - Tokenize text (not gated by `--enable-scale-out`)
 - `/detokenize` - Detokenize tokens
 - `/health` - Health check

@@ -52,6 +52,27 @@ def _has_multimodal_data(prompt: object) -> bool:
     )
 
 
+def get_mm_identifier(
+    mm_hash: str,
+    lora_request: LoRARequest | None,
+    enable_tower_connector_lora: bool,
+) -> str:
+    """The identifier a multimodal item is cached and hashed by.
+
+    With `enable_tower_connector_lora`, multi-modal embeddings vary depending
+    on the LoRA request. Therefore, the mm_hash must be generated based on the
+    adapter name and path to prevent incorrect cache hits when the same name is
+    loaded from a different path. Paths must identify immutable adapter
+    versions for persistent cache reuse.
+    """
+    if lora_request is None or not enable_tower_connector_lora:
+        return mm_hash
+    adapter_hash = hash_factors(
+        {"lora_name": lora_request.lora_name, "lora_path": lora_request.lora_path}
+    )
+    return f"{adapter_hash}:{mm_hash}"
+
+
 class InputProcessor:
     def __init__(
         self,
@@ -316,22 +337,12 @@ class InputProcessor:
         mm_hash: str,
         lora_request: LoRARequest | None,
     ) -> str:
-        """When enable_tower_connector_lora is True, multi-modal embeddings
-        vary depending on the LoRA request. Therefore, the mm_hash must be
-        generated based on the adapter name and path to prevent incorrect
-        cache hits when the same name is loaded from a different path.
-        Paths must identify immutable adapter versions for persistent cache reuse.
-        """
-        if (
-            lora_request is None
-            or self.lora_config is None
-            or not self.lora_config.enable_tower_connector_lora
-        ):
-            return mm_hash
-        adapter_hash = hash_factors(
-            {"lora_name": lora_request.lora_name, "lora_path": lora_request.lora_path}
+        return get_mm_identifier(
+            mm_hash,
+            lora_request,
+            self.lora_config is not None
+            and self.lora_config.enable_tower_connector_lora,
         )
-        return f"{adapter_hash}:{mm_hash}"
 
     def inject_into_mm_cache(
         self,

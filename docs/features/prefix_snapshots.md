@@ -1,10 +1,29 @@
 # Prefix Snapshots for Routers
 
-A snapshot is a prompt prefix that the engine can resume from without recomputing it. Each snapshot has a content-addressed id, so a router can compute the ids of a prompt's snapshots itself. Snapshots build on [automatic prefix caching](automatic_prefix_caching.md) and on KV connectors.
+A router that sends a request to the instance that already holds most of its prompt saves prefill. vLLM lets a router ask, for each request, how many prompt tokens each instance holds in its prefix cache (HBM), and how many a Mooncake store holds. The router needs only the request's token ids and the hash function. It does not need to know the model architecture, keep per-session state, or subscribe to KV events.
 
-They are not related to [initialized snapshots](initialized_snapshots.md).
+A snapshot is a prompt prefix the engine can resume from without recomputing it. Its key is the prompt's block hash at that position, so the engine, a router and a store all name the same prefix the same way. Snapshots build on [automatic prefix caching](automatic_prefix_caching.md) and on KV connectors. They are not related to [initialized snapshots](initialized_snapshots.md).
 
-## Layout: `GET /snapshot/layout`
+## How a router uses them
+
+```text
+ vLLM server       GET /snapshot/layout        GET /snapshot/keys?since=v
+                   (once per engine)           (about once a second)
+                          |                              |
+                          v                              v
+ router            hash parameters             resumable keys per instance
+                          |                              |
+ per request:  /render output                            |
+                  -> prompt_block_hashes ----> deepest prompt hash in each set -> HBM tokens per instance
+                                         \---> all prompt hashes to the store  -> store tokens
+```
+
+1. Read the hash parameters from `GET /snapshot/layout`, once per engine.
+2. Compute the request's block hashes from its `/render` output.
+3. Keep each instance's set of resumable keys by pulling `GET /snapshot/keys` about once a second.
+4. Per request, the HBM hit on an instance is the deepest prompt block hash found in its set. The store hit comes from one read-only call to the store with all the prompt's block hashes.
+
+## 1. Hash parameters: `GET /snapshot/layout`
 
 ```console
 $ curl http://localhost:8000/snapshot/layout
@@ -16,23 +35,104 @@ $ curl http://localhost:8000/snapshot/layout
   "none_hash": "066b1e8987e027138e98701c46128929378935f9b6cd1549105ae6b4f0d71198",
   "lookahead": 0,
   "resume": "kv_prefix",
+  "enable_tower_connector_lora": false,
   "epoch": 1765456789012
 }
 ```
 
 | Field | Meaning |
 | --- | --- |
-| `namespace` | Prefix of every snapshot id. It changes with the model, its revision, quantization and dtype, the tensor, pipeline and context parallel sizes, the KV cache groups and the hash parameters. It takes `--model` as given, so the same weights loaded from two paths get two namespaces, and it does not cover every setting that changes the KV (e.g. `--hf-overrides`): run the engines a router groups by namespace with the same settings. |
-| `granularity` | `g`: snapshots sit at multiples of `g` tokens, where prefix-cache hits land. |
-| `hash_block_size`, `hash_algo`, `none_hash` | What a router needs to reproduce the engine's prompt block hashes: tokens per hash, the `--prefix-caching-hash-algo`, and the parent hash of the first block, in hex. A router that is not written in Python needs `sha256_cbor`: `sha256` hashes Python pickles. |
-| `lookahead` | Tokens after each hashed block that its hash also covers (MTP drafters). |
-| `resume` | `kv_prefix`: the engine can resume at every multiple of `g` its cached KV covers, so the cached positions are contiguous from 0. `state`: hybrid models resume only where a recurrent state is saved, so cached positions can have gaps. |
-| `epoch` | Changes when the engine drops its cached prefixes: at startup, on every prefix-cache reset (also one that fails because requests are running, as a failed reset can clear part of the cache), and when sleeping at level 1 or 2. Compare for equality only. |
+| `hash_block_size`, `hash_algo`, `none_hash`, `lookahead` | What a router needs to reproduce the engine's prompt block hashes: tokens per hash, the `--prefix-caching-hash-algo`, the parent hash of the first block (hex), and the tokens after each block that its hash also covers (MTP drafters). |
+| `enable_tower_connector_lora` | With `--enable-tower-connector-lora`, multimodal items hash with a LoRA prefix, so the router must know it. |
+| `namespace` | Changes with the model, its revision, quantization and dtype, the parallel sizes, the KV cache groups and the hash parameters. Engines with equal namespaces name the same prefix with the same key, and a Mooncake index of their snapshots is named by it. It takes `--model` as given and does not cover every setting that changes the KV (e.g. `--hf-overrides`), so run the engines a router groups by namespace with the same settings. |
+| `epoch` | Changes when the engine drops its cached prefixes: at startup, on a prefix-cache reset and when sleeping at level 1 or 2. With data parallelism behind one API server, it is the first engine's. |
+| `granularity`, `resume` | Informational. Snapshots sit at multiples of `granularity` tokens. `resume` is `kv_prefix` when every cached prefix is resumable and `state` when a recurrent or window state must also be saved (hybrid and sliding-window models). A router needs neither: the key set holds only resumable positions. |
 
-The server returns 404 when the engine has no snapshots: prefix caching is off and no KV connector is configured, no KV cache group is prefix cacheable (e.g. attention-free models), or the hash algorithm is not cryptographic (`xxhash`, `xxhash_cbor`), whose `none_hash` must stay secret. The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) does not serve this endpoint yet. With data parallelism behind one API server, the endpoint reports the first engine's epoch; each engine has its own.
+The server returns 404 when the engine has no snapshots: prefix caching is off and no KV connector is configured, no KV cache group is prefix cacheable, or the hash algorithm is `xxhash` or `xxhash_cbor`, whose `none_hash` must stay secret. The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) does not serve these endpoints yet.
 
-## Snapshot ids
+## 2. Block hashes from a `/render` request
 
-The snapshot at position `m` has the id `{namespace}/{hex}`, where `hex` is the prompt block hash that ends at token `m`: hash number `m / hash_block_size`, counting from 1. Block hashes are chained, so the id covers every token before `m`. The candidates of a prompt of `n` tokens are `m = g, 2g, ...` up to `top = floor((n - max(1, lookahead)) / g) * g`: the engine always computes at least the last prompt token, and a block is hashed only once its lookahead tokens exist. With `lookahead > 0`, the id at `m` therefore also covers tokens `m` to `m + lookahead - 1`.
+`/v1/chat/completions/render` turns a chat request into token ids and multimodal features without running the model. `prompt_block_hashes` computes the engine's block hashes from that output:
 
-The block hashes also cover LoRA adapters, `cache_salt` and multimodal inputs. The shared test vectors in `rust/src/engine-core-client/src/tests/prompt_block_hash_vectors.json` pin both the block hashes and the snapshot ids.
+```python
+import requests
+
+from vllm.entrypoints.scale_out.token_in_token_out.block_hashes import (
+    prompt_block_hashes,
+)
+from vllm.entrypoints.scale_out.token_in_token_out.protocol import GenerateRequest
+from vllm.v1.engine import PrefixHashConfig
+
+layout = requests.get(f"{url}/snapshot/layout").json()
+config = PrefixHashConfig(
+    hash_algo=layout["hash_algo"],
+    hash_block_size=layout["hash_block_size"],
+    none_hash=bytes.fromhex(layout["none_hash"]),
+    num_lookahead_tokens=layout["lookahead"],
+)
+rendered = requests.post(f"{url}/v1/chat/completions/render", json=chat).json()
+block_hashes = prompt_block_hashes(
+    GenerateRequest.model_validate(rendered),
+    config,
+    enable_tower_connector_lora=layout["enable_tower_connector_lora"],
+)
+```
+
+It builds the request the frontend would send, passes it through the engine's own transport and runs the engine's own block hasher, so the hashes are the engine's by construction: tokens, `cache_salt`, LoRA, and images, video and audio at any position. The router never runs the tokenizer or the multimodal processor.
+
+- Keep the `features` of the render output as they are. The order of their modality keys decides how items that share an offset are hashed (e.g. a video and its audio track).
+- Pass `lora_request` with the adapter the serving path resolves for the request. `/v1/chat/completions` also applies a `--default-mm-loras` adapter when the messages contain that modality; `/render` followed by generate does not.
+- Requests with `content_parts` (media the server expands itself) and prompt embeddings cannot be hashed outside the engine; the function raises.
+- The hashes are for matching only. Never send them to the engine as `EngineCoreRequest.block_hashes`.
+
+Routers not written in Python reproduce the same hashes from the shared test vectors in `rust/src/engine-core-client/src/tests/prompt_block_hash_vectors.json`: `cases` for text with LoRA and `cache_salt`, and `mm_cases` for multimodal requests in the render format. Prefer `--prefix-caching-hash-algo sha256_cbor` for such routers: `sha256` hashes Python pickles, whose bytes depend on which equal strings in a block are the same object.
+
+## 3. What each instance holds: `GET /snapshot/keys`
+
+```console
+$ curl "http://localhost:8000/snapshot/keys?since=1041"
+{"0": {"version": 1057, "full": false, "added": ["9a3e…", "51c0…"], "removed": ["e77b…"]}}
+```
+
+The keys are the block hashes (hex) at the positions the engine can resume from: for full-attention models every cached snapshot, for hybrid and sliding-window models only those whose state is saved too. Each engine keeps a version counter and a bounded change log.
+
+| Field | Meaning |
+| --- | --- |
+| top-level key | The engine's data-parallel rank. An engine without snapshot keys maps to `null`. |
+| `version` | Pass it back as `since` on the next pull. |
+| `full` | `true` when the response is the whole set: `since` was missing, negative, newer than the engine's version, or older than its change log (also after a prefix-cache reset). Replace the set. Otherwise apply `removed`, then `added`. |
+| `added`, `removed` | Keys that became resumable or stopped being resumable after `since`. A key that changed back and forth appears once, with its last state. |
+
+`since` is one version for every engine, or `dp_rank:version,...` per engine. The server returns 404 when no engine has snapshot keys: the default block mode has none, `--prefix-caching-mode snapshot` serves them.
+
+The set is at most one pull interval old. A key that left the set after the pull can still look held, and one added since can be missed. Both cost a routing decision, never correctness: the engine matches every request against its own cache.
+
+## 4. Per request: HBM and store hits
+
+```python
+ids = [bytes(h).hex() for h in block_hashes]
+if num_prompt_tokens % config.hash_block_size == 0:
+    ids = ids[:-1]  # the engine always computes the last prompt token
+hbm = {
+    instance: next(
+        (
+            (i + 1) * config.hash_block_size
+            for i in reversed(range(len(ids)))
+            if ids[i] in keys
+        ),
+        0,
+    )
+    for instance, keys in key_sets.items()
+}
+store = requests.post(
+    f"{master}/api/v1/prefix_index/match",
+    json={"name": layout["namespace"], "ids": ids, "block_size": config.hash_block_size},
+    timeout=0.1,
+).json()["matched_tokens"]
+```
+
+- **HBM**: a key covers its whole prefix (block hashes are chained), so the deepest prompt key in an instance's set is how many prompt tokens that instance holds. No architecture rule is needed, because the set holds only resumable positions.
+- **Store**: the Mooncake master's read-only match takes all the prompt's block hashes and returns the deepest resumable one it holds. It never leases, so lookups do not keep anything alive. Treat an error or a timeout as a miss.
+- **Using the numbers**: on instance `i`, about `max(hbm[i], store)` prompt tokens are cached: `hbm[i]` in HBM, and `store - hbm[i]` more, when positive, loaded from the store. The other `n - max(hbm[i], store)` tokens are computed.
+
+`examples/online_serving/prefix_snapshot_match.py` is a complete reference matcher, with the key-set pulls.

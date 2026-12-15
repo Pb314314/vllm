@@ -4,7 +4,7 @@
 import itertools
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal, overload
+from typing import Any, Literal, overload
 
 from vllm.config.cache import PrefixCachingMode
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
@@ -769,6 +769,9 @@ class KVCacheManager:
 
         """
         self.block_pool.evict_blocks(block_ids)
+
+    def get_snapshot_keys(self, since: int) -> dict[str, Any] | None:
+        return self.coordinator.get_snapshot_keys(since)
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
