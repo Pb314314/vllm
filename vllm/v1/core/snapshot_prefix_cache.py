@@ -425,7 +425,8 @@ class SnapshotIndex:
         `limit`, where other snapshots hold every block a hit needs (full
         attention from `node` on, and each window), made a snapshot under
         `node`. Main's finder hits there, combining blocks that different
-        requests cached."""
+        requests cached. A lookup may only probe, so this does not touch the
+        LRU: a hit that pins the snapshot does."""
         g = self.g
         lo = node.position if node is not None else 0
         top = round_down(limit, g)
@@ -450,9 +451,8 @@ class SnapshotIndex:
             if (existing := self.nodes.get(key)) is not None:
                 # A KV-only node (its state was dropped).
                 self._set_state(existing, window)
-                if self.eligible(existing):
-                    self._touch(existing)
-                    self.lru[existing] = None
+                if self.eligible(existing) and existing not in self.lru:
+                    self._insert_lru(existing)
                 return existing
             delta = tuple(
                 b[: cdiv(q, self.block_sizes[gid]) - lo // self.block_sizes[gid]]
@@ -466,8 +466,7 @@ class SnapshotIndex:
             self.nodes[key] = new
             if node is not None:
                 node.children.append(new)
-            self._touch(new)
-            self.lru[new] = None
+            self._insert_lru(new)
             return new
         return None
 

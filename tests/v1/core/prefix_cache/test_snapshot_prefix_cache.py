@@ -884,6 +884,22 @@ def test_window_hit_from_blocks_two_requests_cached(mode: str):
     assert _hit(scheduler, prompt[:48] + [1]) == 48
 
 
+def test_a_lookup_that_composes_a_window_hit_keeps_the_eviction_order():
+    """A lookup may only probe (waiting-prefill estimates): the snapshot it
+    composes from two requests' window blocks is the first eviction candidate
+    and leaves the others' order as it was."""
+    scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=400, mode="snapshot")
+    prompt = list(range(1000, 1080))
+    _run(scheduler, _request(prompt))
+    _run(scheduler, _request(prompt[:40]))
+    index = _index(scheduler)
+    before = list(index.lru)
+    assert _hit(scheduler, prompt[:48] + [1]) == 48
+    (composed,) = (n for n in index.nodes.values() if n.position == 48)
+    assert list(index.lru) == [composed, *before]
+    index.check()
+
+
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
 def test_session_window_takes_another_request_s_copy(mode: str):
     """Sliding window 40: a streaming session decodes past window block 6
