@@ -375,7 +375,7 @@ class KVCacheCoordinator(ABC):
                 )
 
     def get_snapshot_keys(self, since: int) -> dict[str, Any] | None:
-        """Resumable snapshot ids added and removed since version `since`;
+        """Resumable snapshot keys added and removed since version `since`;
         block mode has none."""
         return None
 
