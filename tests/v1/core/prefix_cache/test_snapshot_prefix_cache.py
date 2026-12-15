@@ -38,6 +38,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 from vllm.v1.core.snapshot_prefix_cache import (
     SnapshotIndex,
     SnapshotKVCacheCoordinator,
@@ -96,6 +97,19 @@ def _chunked_group(chunk: int = 64) -> KVCacheGroup:
     )
 
 
+def _dflash_group() -> KVCacheGroup:
+    """A DFlash/DSpark drafter: a sliding window over context KV that
+    allocations back only near the end of the request."""
+    return new_kv_cache_group(
+        ["drafter"],
+        DFlashSlidingWindowManager.layer_config(
+            new_kv_cache_spec(block_size=BS, num_kv_heads=1, head_size=1),
+            sliding_window=40,
+            num_speculative_tokens=3,
+        ),
+    )
+
+
 def _kimi_groups() -> list[KVCacheGroup]:
     """Kimi-K3.1's layout, scaled down: three KDA (Mamba-like) groups and an
     MLA group of the same block size, the one group DCP shards."""
@@ -120,6 +134,7 @@ LAYOUTS = {
     "kimi": _kimi_groups,
     # The hash block (16) is below the Mamba block: hits inside it.
     "mamba32": lambda: [_fa_group(), _mamba_group(block_size=32)],
+    "dflash": lambda: [_fa_group(), _dflash_group()],
 }
 
 
@@ -131,6 +146,7 @@ def _scheduler(
     kv_transfer_config: KVTransferConfig | None = None,
     dcp: int = 1,
     prefix_match_unit: int | None = None,
+    mamba_shared_prefix_checkpoint: bool = False,
     **kwargs,
 ) -> Scheduler:
     """A scheduler over `groups`, built as `create_scheduler` and the engine
@@ -147,6 +163,9 @@ def _scheduler(
     vllm_config = base.vllm_config
     vllm_config.cache_config.prefix_caching_mode = mode  # type: ignore[assignment]
     vllm_config.cache_config.prefix_match_unit = prefix_match_unit
+    vllm_config.cache_config.enable_mamba_shared_prefix_checkpoint = (
+        mamba_shared_prefix_checkpoint
+    )
     vllm_config.parallel_config.decode_context_parallel_size = dcp
     if kv_transfer_config is not None:
         vllm_config.kv_transfer_config = kv_transfer_config
@@ -339,7 +358,9 @@ def test_hybrid_fork_hits_after_an_open_tail(aborted: bool):
     junction state from R2's live KV and only R4 hits it: one request hits
     shallower, by junction - R1's last state. A finished R1 keeps its KV up
     to its last state (128) in a snapshot and leaves less than a block past
-    it, so R2 saves the junction state in both modes."""
+    it, so R2 saves the junction state in both modes (see
+    `test_full_attention_past_a_coarse_state_is_kept` for a state block
+    larger than the full-attention block)."""
     shared = list(range(100))
     hits = {}
     for mode in ("block", "snapshot"):
@@ -368,6 +389,38 @@ def test_hybrid_fork_hits_after_an_open_tail(aborted: bool):
         assert hits["snapshot"] == [0, 0, 96, 96]
     else:
         assert hits["block"] == hits["snapshot"] == [0, 96, 96, 96]
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+def test_full_attention_past_a_coarse_state_is_kept(mode: str):
+    """Mamba block 32 over 16-token full-attention blocks: R0 finishes at 81
+    computed tokens, its last state at 64 (the 32-token grid). Its
+    full-attention block [64, 80) stays cached, so R1, which continues R0's
+    history, saves a shared-prefix state at 80, and R2, forking from R1
+    there, hits 80."""
+    scheduler = _scheduler(
+        LAYOUTS["mamba32"](),
+        num_blocks=400,
+        mode=mode,
+        mamba_shared_prefix_checkpoint=True,
+    )
+    history = list(range(1000, 1078))
+    _run(scheduler, _request(history, max_tokens=4))
+    history += [7] * 3
+    _run(scheduler, _request(history + list(range(2000, 2038))))
+    assert _hit(scheduler, history + list(range(3000, 3020))) == 80
+
+
+@pytest.mark.parametrize("layout", ["swa", "conv", "swa+mamba"])
+def test_window_layout_keeps_the_decode_crossed_window(layout: str):
+    """A finished request saves its windows at its last scheduler block, as
+    Mamba keeps its decode-crossed state, so the next turn hits the end of
+    the previous turn's decode (block mode: the prompt end, 32, and only
+    the turn after it hits 96)."""
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=400)
+    prompt = list(range(40))
+    _run(scheduler, _request(prompt, max_tokens=60))
+    assert _hit(scheduler, prompt + [7] * 60 + list(range(1000, 1030))) == 96
 
 
 # 2. Eviction by snapshot.
@@ -816,6 +869,86 @@ def test_tail_block_shared_with_a_deeper_snapshot():
     assert make_block_hash_with_group_id(n32.key, 3) in index._keys(block)
     assert _eviction_order(scheduler, {n32: "32", n64: "64"}) == ["32", "64"]
     assert not _hashed(scheduler)
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+def test_window_hit_from_blocks_two_requests_cached(mode: str):
+    """Sliding window 40: R1 (80 tokens) caches window blocks 1 to 4 at its
+    save points, R2 (R1's first 40 tokens) blocks 0 and 1. A request sharing
+    R1's first 48 tokens hits 48, from R2's block 0 and R1's block 2, as
+    main's finder combines them."""
+    scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=400, mode=mode)
+    prompt = list(range(1000, 1080))
+    _run(scheduler, _request(prompt))
+    _run(scheduler, _request(prompt[:40]))
+    assert _hit(scheduler, prompt[:48] + [1]) == 48
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+def test_session_window_takes_another_request_s_copy(mode: str):
+    """Sliding window 40: a streaming session decodes past window block 6
+    ([96, 112)) without caching it; then F, whose prompt ends at 112,
+    caches its own copy. The session's next turn ends at 152 and saves its
+    window at 144 (blocks 6 to 8) from F's copy and its own blocks 7, 8."""
+    scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=400, mode=mode)
+
+    def add(tokens: list[int], resumable: bool) -> None:
+        scheduler.add_request(
+            Request(
+                request_id="session",
+                prompt_token_ids=tokens,
+                sampling_params=SamplingParams(max_tokens=2, ignore_eos=True),
+                pooling_params=None,
+                block_hasher=get_request_block_hasher(BS, sha256),
+                resumable=resumable,
+            )
+        )
+
+    def run_until(done) -> None:
+        while not done():
+            _step(scheduler)
+
+    def paused() -> bool:
+        return session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+
+    add(list(range(1000, 1111)), resumable=True)
+    session = scheduler.requests["session"]
+    run_until(paused)
+    fork = _request(list(session.all_token_ids)[:112] + [1])
+    scheduler.add_request(fork)
+    run_until(lambda: fork.request_id not in scheduler.requests)
+    add(list(range(5000, 5040)), resumable=True)
+    run_until(paused)
+    assert session.num_prompt_tokens == 152
+    assert _hit(scheduler, list(session.prompt_token_ids or ()) + [9]) == 144
+    add([1], resumable=False)
+    _drain(scheduler)
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+def test_drafter_reads_only_before_the_request_end(mode: str):
+    """DFlash/DSpark drafter (window 40): a 100-token request caches drafter
+    KV only near its end. A 100-token request sharing its first 80 tokens
+    reads drafter blocks only from 61 on, which are cached, and hits 80."""
+    scheduler = _scheduler(LAYOUTS["dflash"](), num_blocks=400, mode=mode)
+    prompt = list(range(100))
+    _run(scheduler, _request(prompt, max_tokens=4))
+    assert _hit(scheduler, prompt[:80] + [5] * 20) == 80
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+def test_drafter_blocks_under_an_existing_snapshot_are_kept(mode: str):
+    """DFlash/DSpark drafter (window 40) over a 70-token system prompt. R1
+    (125 tokens) caches full attention past 64 but drafter KV only near its
+    end. R2 (96 tokens) hits 48 and caches drafter block 3 ([48, 64)) below
+    R1's snapshot at 64, which keeps it. A third 96-token request reads
+    drafter blocks from 57 on and hits 64."""
+    scheduler = _scheduler(LAYOUTS["dflash"](), num_blocks=400, mode=mode)
+    system = list(range(70))
+    _run(scheduler, _request(system + list(range(1000, 1055))))
+    assert _hit(scheduler, system + list(range(2000, 2026))) == 48
+    _run(scheduler, _request(system + list(range(2000, 2026))))
+    assert _hit(scheduler, system + list(range(3000, 3026))) == 64
 
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
