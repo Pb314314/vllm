@@ -125,7 +125,7 @@ def get_snapshot_layout(
                 g.manager_cls.__name__,
                 g.block_size,
                 g.dcp_sharded,
-                [repr(spec) for spec in g.distinct_specs],
+                sorted({repr(spec) for spec in g.kv_cache_specs.values()}),
             ]
             for g in kv_cache_config.kv_cache_groups
         ],
