@@ -40,7 +40,6 @@ class PrefixIndexStatus(enum.IntEnum):
     CONFLICT = -1802
     PARENT_NOT_FOUND = -1803
     LIMIT = -1804
-    EPOCH_MISMATCH = -1805
     OBJECT_NOT_FOUND = -704
     # Any other code (an RPC error), or the binding raised.
     ERROR = 1
@@ -53,8 +52,6 @@ class PrefixIndexReply:
     code: int = 0
     # Match: the deepest resumable candidate (-1: none).
     deepest_index: int = -1
-    # Create: the index's epoch, new with every creation.
-    epoch: int = 0
     # What the binding raised, for logs.
     detail: str = ""
 
@@ -119,10 +116,8 @@ class MooncakePrefixIndex:
 
     Commits are fail-closed: a node is rejected unless every key is a
     complete object. Duplicate ids are idempotent (a resumable node is
-    touched). `match` returns the deepest resumable candidate. `create`
-    records the index's `epoch`; `match` and `commit_batch` fail with
-    `EPOCH_MISMATCH` once the index was created again since. No call raises:
-    what the binding raises is an `ERROR` reply.
+    touched). `match` returns the deepest resumable candidate. No call
+    raises: what the binding raises is an `ERROR` reply.
     """
 
     def __init__(
@@ -136,7 +131,6 @@ class MooncakePrefixIndex:
         self.name = name
         self.resume = resume
         self.compat_token = compat_token
-        self.epoch = 0
         # Mooncake's limits, as `mooncake.store` exports them (the defaults
         # are its first release's).
         try:
@@ -154,8 +148,7 @@ class MooncakePrefixIndex:
         )
 
     def create(self) -> PrefixIndexReply:
-        """Create the index, or find it with the same resume and token, and
-        record its epoch."""
+        """Create the index, or find it with the same resume and token."""
         if not hasattr(self._store, "create_prefix_index"):
             return PrefixIndexReply(PrefixIndexStatus.NOT_SUPPORTED)
         try:
@@ -164,10 +157,7 @@ class MooncakePrefixIndex:
             )
         except Exception as e:
             return PrefixIndexReply.raised(e)
-        reply = PrefixIndexReply.of(result["code"], epoch=result["epoch"])
-        if reply.ok:
-            self.epoch = reply.epoch
-        return reply
+        return PrefixIndexReply.of(result)
 
     def commit_batch(self, nodes: Sequence[PrefixNode]) -> list[PrefixIndexReply]:
         """Commit `nodes` in order, one reply per node, in calls of at most
@@ -210,7 +200,6 @@ class MooncakePrefixIndex:
                     }
                     for n in nodes
                 ],
-                expected_epoch=self.epoch,
             )
         except Exception as e:
             replies += [PrefixIndexReply.raised(e)] * len(nodes)
@@ -224,11 +213,7 @@ class MooncakePrefixIndex:
         load."""
         try:
             result = self._store.prefix_match(
-                self.name,
-                candidates,
-                lease=lease,
-                expected_epoch=self.epoch,
-                id_len=id_len,
+                self.name, candidates, lease=lease, id_len=id_len
             )
         except Exception as e:
             return PrefixIndexReply.raised(e)

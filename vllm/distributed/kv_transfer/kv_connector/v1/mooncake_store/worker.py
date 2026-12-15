@@ -157,14 +157,8 @@ _PREFIX_INDEX_OFF_REASONS = {
     ),
     PrefixIndexStatus.LIMIT: "the tenant holds as many prefix indexes as allowed",
 }
-# The index was created again since this engine created it: create it again
-# (or find the new one), which also checks its compat token.
-_PREFIX_INDEX_RECREATE = (
-    PrefixIndexStatus.NOT_FOUND,
-    PrefixIndexStatus.EPOCH_MISMATCH,
-)
-# A commit the master refused for missing objects, or because the tenant's
-# nodes are at its heap budget (until eviction frees room), not an error.
+# A commit the master refused for missing objects, or because the tenant
+# holds as many nodes as allowed (until eviction frees room), not an error.
 _PREFIX_COMMIT_REJECTED = (
     PrefixIndexStatus.OBJECT_NOT_FOUND,
     PrefixIndexStatus.PARENT_NOT_FOUND,
@@ -2910,19 +2904,15 @@ class MooncakeStoreWorker:
         self, index: MooncakePrefixIndex, reply: PrefixIndexReply
     ) -> bool:
         """Whether to repeat a call that got `reply`. An index lost (a master
-        restart, a store reset) or created again since by another engine is
-        created again. A refusal turns the index off; a failed re-create is
-        tried again by later calls (which miss meanwhile) for
-        `PREFIX_INDEX_RECREATE_TIMEOUT_S`, then turns it off too."""
-        if reply.status in _PREFIX_INDEX_RECREATE:
+        restart, a store reset) is created again. A refusal turns the index
+        off; a failed re-create is tried again by later calls (which miss
+        meanwhile) for `PREFIX_INDEX_RECREATE_TIMEOUT_S`, then turns it off
+        too."""
+        if reply.status is PrefixIndexStatus.NOT_FOUND:
             reply = index.create()
             if reply.ok:
                 self._prefix_index_lost_at = None
-                logger.info(
-                    "Mooncake prefix index %s created again (epoch %d)",
-                    index.name,
-                    index.epoch,
-                )
+                logger.info("Mooncake prefix index %s created again", index.name)
                 return True
             now = time.monotonic()
             lost_at = self._prefix_index_lost_at = self._prefix_index_lost_at or now
@@ -2941,7 +2931,7 @@ class MooncakeStoreWorker:
                 )
         elif (
             reply.status in _PREFIX_INDEX_OFF_REASONS
-            and reply.status is not PrefixIndexStatus.LIMIT  # a commit's budget
+            and reply.status is not PrefixIndexStatus.LIMIT  # a commit's node cap
         ):
             self._prefix_index_off(index, reply)
         return False

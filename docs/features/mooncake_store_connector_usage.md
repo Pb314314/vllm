@@ -509,9 +509,9 @@ keeps it from eviction until rank 0 commits it or `--prefix_index_pending_ttl_ms
   instance with other store keys (e.g. other Store layout settings), a tenant
   that holds as many indexes as the master allows, or an error creating it; and
   at runtime when the master restarts without the index or refuses to create it
-  again. An index lost in a master restart or created again since (by another
-  instance with the same store keys) is created again, or found; if creating it
-  fails, later calls try again (and miss) for 30 seconds before the fallback.
+  again. An index lost in a master restart or a store reset is created again,
+  or found if another instance created it first; if creating it fails, later
+  calls try again (and miss) for 30 seconds before the fallback.
   The engine returns to the index only when it restarts.
 - `POST /reset_prefix_cache?reset_external=true` drops the queued commits, waits
   up to 30 seconds for the one in flight (the reset fails otherwise), then runs
@@ -528,9 +528,9 @@ keeps it from eviction until rank 0 commits it or `--prefix_index_pending_ttl_ms
   `operation="prefix_match"` (lookups; `status` `ok` or `error`, an error is a
   miss), `operation="prefix_probe"` (the commit path's lease-free probe for a
   live parent) and `operation="prefix_commit"` (`ok`; `rejected` when the master
-  refused a node whose objects are gone, or the tenant's nodes are at
-  `--prefix_index_tenant_heap_bytes` (the index stays on and grows again once
-  eviction frees room); `error`; `dropped` for commits past the queue). For these
+  refused a node whose objects are gone, or the tenant holds as many nodes as
+  the master allows (2^20; the index stays on and grows again once eviction
+  frees room); `error`; `dropped` for commits past the queue). For these
   operations `keys` counts candidates or nodes, not store keys. Failures are
   logged at most once a minute.
 - A request's `kv_transfer_params["snapshot"]` report (see

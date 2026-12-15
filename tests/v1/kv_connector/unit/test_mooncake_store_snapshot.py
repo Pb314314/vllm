@@ -736,7 +736,6 @@ class _FakeNode:
 class _FakeIndex:
     resume: str
     compat_token: bytes
-    epoch: int
     nodes: dict[bytes, _FakeNode] = dataclasses.field(default_factory=dict)
 
     def resolve(self, node_id):
@@ -757,12 +756,12 @@ _NODE_KINDS = {"tip", "checkpoint"}
 class FakePrefixStore(_DictStore):
     """A `MooncakeDistributedStore` with Mooncake's prefix index, at the
     binding level: fail-closed commits over the stored objects, idempotent
-    ids, aliases (`node`), tails and segments (`tail`), epochs, strict node
-    fields and the entry and tail-window limits. `fail[op] = code` answers
-    every `op` call (create, commit, match) with `code`; `supported=False`
-    is a master older than the index, `enabled=False` one without
-    `--enable_prefix_index`, `takes_kind=False` a binding before node kinds
-    (superseded-first eviction)."""
+    ids, aliases (`node`), tails and segments (`tail`), strict node fields,
+    packed match candidates and the entry and tail-window limits.
+    `fail[op] = code` answers every `op` call (create, commit, match) with
+    `code`; `supported=False` is a master older than the index,
+    `enabled=False` one without `--enable_prefix_index`, `takes_kind=False`
+    a binding before node kinds (superseded-first eviction)."""
 
     def __init__(self, max_node_entries=2048):
         super().__init__()
@@ -771,7 +770,6 @@ class FakePrefixStore(_DictStore):
         self.supported = True
         self.takes_kind = True
         self.max_node_entries = max_node_entries
-        self.epochs = itertools.count(1)
         self.fail: dict[str, int] = {}
         self.calls: list[str] = []
         self.match_leases: list[bool] = []
@@ -806,7 +804,7 @@ class FakePrefixStore(_DictStore):
             del index.nodes[gone]
             doomed += [n for n, v in index.nodes.items() if v.parent == gone]
 
-    def _refusal(self, op, name, expected_epoch=0):
+    def _refusal(self, op, name):
         self.calls.append(op)
         if op in self.fail:
             return self.fail[op]
@@ -814,30 +812,17 @@ class FakePrefixStore(_DictStore):
             return -1012
         if not self.enabled:
             return -1800
-        if op == "create":
-            return 0
-        index = self.indexes.get(name)
-        if index is None:
-            return -1801
-        if expected_epoch and expected_epoch != index.epoch:
-            return -1805
-        return 0
+        return 0 if op == "create" or name in self.indexes else -1801
 
     def create_prefix_index(self, name, resume="node", compat_token=b""):
         if code := self._refusal("create", name):
-            return {"code": code, "epoch": 0}
-        index = self.indexes.setdefault(
-            name, _FakeIndex(resume, compat_token, next(self.epochs))
-        )
-        if (index.resume, index.compat_token) != (resume, compat_token):
-            return {"code": -1802, "epoch": 0}
-        return {"code": 0, "epoch": index.epoch}
+            return code
+        index = self.indexes.setdefault(name, _FakeIndex(resume, compat_token))
+        same = (index.resume, index.compat_token) == (resume, compat_token)
+        return 0 if same else -1802
 
-    def drop_prefix_index(self, name):
-        return 0 if self.indexes.pop(name, None) else -1801
-
-    def prefix_commit_batch(self, name, nodes, expected_epoch=0):
-        if code := self._refusal("commit", name, expected_epoch):
+    def prefix_commit_batch(self, name, nodes):
+        if code := self._refusal("commit", name):
             return [code] * len(nodes)
         fields = _NODE_FIELDS | ({"kind"} if self.takes_kind else set())
         if any(
@@ -886,11 +871,13 @@ class FakePrefixStore(_DictStore):
         index.nodes[node.id] = _FakeNode(parent, bool(node.tail_keys), node.aliases)
         return 0
 
-    def prefix_match(self, name, candidates, lease=True, expected_epoch=0, id_len=0):
+    def prefix_match(self, name, candidates, lease=True, id_len=0):
         self.match_leases.append(lease)
-        if code := self._refusal("match", name, expected_epoch):
-            return {"code": code, "deepest_index": -1, "epoch": 0}
-        assert isinstance(candidates, bytes) and len(candidates) % id_len == 0
+        packed = isinstance(candidates, bytes) and (
+            not candidates or id_len and len(candidates) % id_len == 0
+        )
+        if code := self._refusal("match", name) if packed else -600:
+            return {"code": code, "deepest_index": -1}
         ids = [candidates[i : i + id_len] for i in range(0, len(candidates), id_len)]
         index = self.indexes[name]
         first = max(0, len(ids) - 4096) if index.resume == "tail" else 0
@@ -899,7 +886,7 @@ class FakePrefixStore(_DictStore):
         )
         if lease and deepest >= 0:
             self.leased.append(ids[deepest])
-        return {"code": 0, "deepest_index": deepest, "epoch": index.epoch}
+        return {"code": 0, "deepest_index": deepest}
 
 
 # ---------------------------------------------------------------------------
@@ -1302,8 +1289,8 @@ def test_node_kinds_are_sent_iff_the_binding_exports_them(takes_kind):
     assert worker.lookup(40, hashes).hit_length == 32
 
 
-def test_a_commit_at_the_tenant_heap_budget_is_rejected():
-    """`LIMIT` on a commit means the tenant's nodes are at its heap budget:
+def test_a_commit_at_the_tenant_node_cap_is_rejected():
+    """`LIMIT` on a commit means the tenant holds as many nodes as allowed:
     the commit is rejected (counted, warned), the index stays on, and
     commits land again once eviction frees room."""
     worker = _snapshot_worker()
@@ -1478,9 +1465,8 @@ def test_startup_falls_back_to_the_per_key_lookup(case, reason):
 @pytest.mark.parametrize("by_a_peer", [False, True])
 def test_a_lost_index_is_created_again(by_a_peer):
     """A master restart loses the index (it is soft state): the next call
-    gets NOT_FOUND, or EPOCH_MISMATCH if an engine with the same store keys
-    created it again first; either way this engine creates (finds) it and
-    keeps using it."""
+    gets NOT_FOUND and creates it again, unless an engine with the same store
+    keys created it first; either way this engine keeps using it."""
     worker = _snapshot_worker()
     _attach(worker)
     store = worker.store
@@ -1494,7 +1480,7 @@ def test_a_lost_index_is_created_again(by_a_peer):
         _committed(worker, [16], hashes)
         assert worker.lookup(40, hashes).hit_length == 16
     log.warning.assert_not_called()
-    assert store.calls.count("create") == (3 if by_a_peer else 2)
+    assert store.calls.count("create") == 2
     assert worker._prefix_index is not None
 
 
@@ -1540,8 +1526,8 @@ def test_a_failed_recreate_is_retried_until_a_timeout(monkeypatch):
 )
 def test_runtime_falls_back_to_the_per_key_lookup(case, reason):
     """A master restarted without the index (DISABLED), or one where an engine
-    with other store keys created it first (EPOCH_MISMATCH, then CONFLICT on
-    the re-create): the per-key lookup from then on."""
+    with other store keys created it before this one could (NOT_FOUND, then
+    CONFLICT on the re-create): the per-key lookup from then on."""
     worker = _snapshot_worker()
     _attach(worker)
     store = worker.store
@@ -1550,6 +1536,7 @@ def test_runtime_falls_back_to_the_per_key_lookup(case, reason):
     assert worker.lookup(40, hashes).hit_length == 16
     store.restart(enabled=case != "restarted-without-index")
     if case == "restarted-and-taken":
+        store.fail["match"] = -1801
         _foreign_engine(store)
     with patch(f"{WORKER}.logger") as log:
         # The lookup that finds the index unavailable is a per-key one.
@@ -1857,10 +1844,6 @@ def test_a_prompt_the_engine_saved_and_committed_resumes_from_the_store():
 # ---------------------------------------------------------------------------
 
 
-# The indexes a real-master test created, dropped after it.
-_real_index_names: list[str] = []
-
-
 @pytest.fixture
 def real_store():
     master = os.environ.get("VLLM_TEST_MC_MASTER")
@@ -1871,8 +1854,7 @@ def real_store():
     rc = store.setup("127.0.0.1", "P2PHANDSHAKE", 64 << 20, 16 << 20, "tcp", "", master)
     assert rc == 0
     yield store
-    while _real_index_names:
-        store.drop_prefix_index(_real_index_names.pop())
+    store.remove_all(True)  # also drops the test's prefix indexes
     store.close()
 
 
@@ -1881,8 +1863,6 @@ def _real_worker(real_store, full_attention=False, prefixes=None):
     if prefixes is not None:
         worker._lookup_key_prefixes = prefixes
     layout = _worker_layout(full_attention, ns=uuid.uuid4().hex[:8])
-    if hasattr(real_store, "drop_prefix_index"):
-        _real_index_names.append(layout.namespace)
     keys = [p for ps in worker._lookup_key_prefixes for p in ps]
     worker._attach_prefix_index(snapshot_prefix_index(real_store, layout, keys), layout)
     return worker
@@ -1893,7 +1873,6 @@ def real_index_store(real_store):
     probe = snapshot_prefix_index(real_store, _layout(), [])
     if probe.create().status is not PrefixIndexStatus.OK:
         pytest.skip("the master has no prefix index")
-    real_store.drop_prefix_index(probe.name)
     return real_store
 
 
@@ -2040,7 +2019,6 @@ def test_real_master_without_the_index_uses_the_per_key_lookup(real_store):
     save path stored."""
     probe = snapshot_prefix_index(real_store, _layout(), [])
     if probe.create().status is PrefixIndexStatus.OK:
-        real_store.drop_prefix_index(probe.name)
         pytest.skip("the master has the prefix index")
     with patch(f"{WORKER}.logger") as log:
         worker = _real_worker(real_store)
