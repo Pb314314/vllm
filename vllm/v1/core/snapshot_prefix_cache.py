@@ -40,7 +40,11 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_block_hashes,
 )
 from vllm.v1.core.prefix_snapshot import SnapshotResume, snapshot_resume
-from vllm.v1.core.single_type_kv_cache_manager import _FALLBACK_TIP, MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    _FALLBACK_TIP,
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import Request, RequestStatus
 
@@ -910,12 +914,15 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         unsupported = None
         if not kv_group_ids:
             unsupported = "models without full-attention layers"
-        elif dcp_world_size > 1:
-            unsupported = "decode context parallelism"
+        elif dcp_world_size > 1 and any(
+            group.dcp_sharded and not isinstance(manager, FullAttentionManager)
+            for group, manager in zip(groups, self.single_type_managers)
+        ):
+            unsupported = "decode context parallelism with this layout"
         elif partial_hash_hits_enabled(
             groups,
             hash_block_size,
-            dcp_world_size,
+            1,
             [type(manager) for manager in self.single_type_managers],
         ) or kv_cache_config.cache_hit_alignment_tokens not in (
             None,

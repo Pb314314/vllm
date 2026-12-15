@@ -995,8 +995,9 @@ def resolve_cache_hit_alignment_tokens(
     managers: fine-grained hits land on `hash_block_size`, all others on
     `scheduler_block_size`.
     """
+    cache_config = vllm_config.cache_config
     groups = kv_cache_config.kv_cache_groups
-    if not vllm_config.cache_config.enable_prefix_caching or len(groups) <= 1:
+    if not cache_config.enable_prefix_caching or len(groups) <= 1:
         return scheduler_block_size
     manager_classes = [group.manager_cls for group in groups]
     if partial_hash_hits_enabled(
@@ -1004,6 +1005,11 @@ def resolve_cache_hit_alignment_tokens(
         hash_block_size,
         vllm_config.parallel_config.decode_context_parallel_size,
         manager_classes,
+    ) and (
+        # Snapshot mode keeps DCP hits on the scheduler block: only a hash
+        # block smaller than the Mamba block gives it finer hits.
+        partial_hash_hits_enabled(groups, hash_block_size, 1, manager_classes)
+        or cache_config.prefix_caching_mode != "snapshot"
     ):
         return hash_block_size
     return scheduler_block_size

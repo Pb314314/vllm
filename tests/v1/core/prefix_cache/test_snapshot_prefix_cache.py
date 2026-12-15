@@ -8,7 +8,7 @@ Every scenario checks the index invariants after each step."""
 
 import random
 from collections import Counter
-from math import lcm
+from math import gcd, lcm
 
 import pytest
 
@@ -34,6 +34,7 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
     make_block_hash_with_group_id,
     maybe_convert_block_hash,
+    resolve_cache_hit_alignment_tokens,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -95,6 +96,12 @@ def _chunked_group(chunk: int = 64) -> KVCacheGroup:
     )
 
 
+def _kimi_groups() -> list[KVCacheGroup]:
+    """Kimi-K3.1's layout, scaled down: three KDA (Mamba-like) groups and an
+    MLA group of the same block size, the one group DCP shards."""
+    return [*(_mamba_group(f"kda{i}") for i in range(3)), _fa_group(name="mla")]
+
+
 # Layouts every index scenario runs on. Window groups: sliding window (window
 # of 3 blocks), chunked local, a short-conv-like window of one block that a
 # request may not hit in the step that fills it (Inkling), and a sliding window
@@ -110,6 +117,7 @@ LAYOUTS = {
         _swa_group(4, name="conv", same_step_hits=False),
     ],
     "swa+mamba": lambda: [_fa_group(), _swa_group(), _mamba_group()],
+    "kimi": _kimi_groups,
 }
 
 
@@ -119,9 +127,13 @@ def _scheduler(
     mode: str = "snapshot",
     max_num_batched_tokens: int = 8192,
     kv_transfer_config: KVTransferConfig | None = None,
+    dcp: int = 1,
+    prefix_match_unit: int | None = None,
     **kwargs,
 ) -> Scheduler:
-    """A scheduler over `groups`, built as `create_scheduler` builds one."""
+    """A scheduler over `groups`, built as `create_scheduler` and the engine
+    core build one (DCP scales the sharded groups' blocks). Requests must
+    hash at `_hash_block_size(scheduler)`."""
     base = create_scheduler(
         enable_prefix_caching=True,
         block_size=BS,
@@ -132,23 +144,36 @@ def _scheduler(
     )
     vllm_config = base.vllm_config
     vllm_config.cache_config.prefix_caching_mode = mode  # type: ignore[assignment]
+    vllm_config.cache_config.prefix_match_unit = prefix_match_unit
+    vllm_config.parallel_config.decode_context_parallel_size = dcp
     if kv_transfer_config is not None:
         vllm_config.kv_transfer_config = kv_transfer_config
-    block_sizes = [g.block_size for g in groups]
+    block_sizes = [g.block_size * (dcp if g.dcp_sharded else 1) for g in groups]
+    scheduler_block_size = lcm(*block_sizes)
+    hash_block_size = prefix_match_unit or gcd(*block_sizes)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+        # The engine default: keep only main's semantic save points.
+        prefix_cache_retention_interval=0,
+    )
+    kv_cache_config.hash_block_size = hash_block_size
+    kv_cache_config.cache_hit_alignment_tokens = resolve_cache_hit_alignment_tokens(
+        kv_cache_config, vllm_config, scheduler_block_size, hash_block_size
+    )
     return Scheduler(
         vllm_config=vllm_config,
-        kv_cache_config=KVCacheConfig(
-            num_blocks=num_blocks,
-            kv_cache_tensors=[],
-            kv_cache_groups=groups,
-            # The engine default: keep only main's semantic save points.
-            prefix_cache_retention_interval=0,
-        ),
+        kv_cache_config=kv_cache_config,
         structured_output_manager=base.structured_output_manager,
-        block_size=lcm(*block_sizes),
-        hash_block_size=min(block_sizes),
+        block_size=scheduler_block_size,
+        hash_block_size=hash_block_size,
         collect_stats=True,
     )
+
+
+def _hash_block_size(scheduler: Scheduler) -> int:
+    return scheduler.kv_cache_manager.block_pool.hash_block_size
 
 
 def _index(scheduler: Scheduler) -> SnapshotIndex:
@@ -161,7 +186,11 @@ _next_id = iter(range(1 << 30))
 
 
 def _request(
-    tokens: list[int], max_tokens: int = 1, priority: int = 0, **params
+    tokens: list[int],
+    max_tokens: int = 1,
+    priority: int = 0,
+    hash_block_size: int = BS,
+    **params,
 ) -> Request:
     return Request(
         request_id=f"r{next(_next_id)}",
@@ -171,7 +200,7 @@ def _request(
         ),
         pooling_params=None,
         priority=priority,
-        block_hasher=get_request_block_hasher(BS, sha256),
+        block_hasher=get_request_block_hasher(hash_block_size, sha256),
     )
 
 
@@ -229,7 +258,8 @@ def _run(scheduler: Scheduler, *requests: Request) -> None:
 
 
 def _hit(scheduler: Scheduler, tokens: list[int]) -> int:
-    _, num_hit, _ = scheduler.kv_cache_manager.get_computed_blocks(_request(tokens))
+    request = _request(tokens, hash_block_size=_hash_block_size(scheduler))
+    _, num_hit, _ = scheduler.kv_cache_manager.get_computed_blocks(request)
     return num_hit
 
 
@@ -557,7 +587,8 @@ def test_unfinished_turn_supersedes_nothing(preempted: bool):
 
 
 def _oracle(scheduler: Scheduler):
-    """Main's coordinator for this layout, reading the snapshot pool."""
+    """Main's coordinator for this layout, reading the snapshot pool, with
+    the snapshot coordinator's DCP size and partial hits."""
     coordinator = scheduler.kv_cache_manager.coordinator
     oracle = get_kv_cache_coordinator(
         kv_cache_config=scheduler.kv_cache_config,
@@ -565,10 +596,12 @@ def _oracle(scheduler: Scheduler):
         max_in_flight_tokens=scheduler.max_model_len,
         enable_caching=True,
         enable_kv_cache_events=False,
-        dcp_world_size=1,
+        dcp_world_size=scheduler.dcp_world_size,
         scheduler_block_size=coordinator.scheduler_block_size,
         hash_block_size=coordinator.block_pool.hash_block_size,
+        allow_partial_hash_hits=coordinator.enable_partial_hash_hits,
     )
+    assert oracle.enable_partial_hash_hits == coordinator.enable_partial_hash_hits
     assert not isinstance(oracle, SnapshotKVCacheCoordinator)
     oracle.block_pool = coordinator.block_pool
     for manager in oracle.single_type_managers:
@@ -595,22 +628,37 @@ def _trace_prompts(rng: random.Random, num: int) -> list[list[int]]:
     return prompts
 
 
-@pytest.mark.parametrize("layout", list(LAYOUTS))
+# Layouts and DCP sizes of the cross-mode scenarios: every layout, plus full
+# attention and full attention + Mamba under decode context parallelism.
+CASES = [
+    *((layout, 1) for layout in LAYOUTS),
+    *((layout, dcp) for layout in ("fa", "mamba", "kimi") for dcp in (2, 4)),
+]
+
+
+@pytest.mark.parametrize(("layout", "dcp"), CASES)
 @pytest.mark.parametrize("seed", [0, 1])
-def test_match_equals_main_finder(layout: str, seed: int):
+def test_match_equals_main_finder(layout: str, dcp: int, seed: int):
     rng = random.Random(seed)
     groups = LAYOUTS[layout]()
     scheduler = _scheduler(
-        groups, num_blocks=48 * len(groups), max_num_batched_tokens=64
+        groups, num_blocks=48 * len(groups) * dcp, max_num_batched_tokens=64, dcp=dcp
     )
+    hbs = _hash_block_size(scheduler)
     coordinator = scheduler.kv_cache_manager.coordinator
     assert isinstance(coordinator, SnapshotKVCacheCoordinator)
     oracle = _oracle(scheduler)
     prompts = _trace_prompts(rng, 40)
     for i in range(0, len(prompts), 3):
-        _run(scheduler, *(_request(p, max_tokens=3) for p in prompts[i : i + 3]))
+        _run(
+            scheduler,
+            *(
+                _request(p, max_tokens=3, hash_block_size=hbs)
+                for p in prompts[i : i + 3]
+            ),
+        )
         for probe in rng.sample(prompts, 8):
-            request = _request(probe + [1])
+            request = _request(probe + [1], hash_block_size=hbs)
             max_len = request.get_max_cache_hit_length()
             hashes = request.block_hashes
             _, expected, expected_junction = oracle.find_longest_cache_hit(
@@ -618,6 +666,57 @@ def test_match_equals_main_finder(layout: str, seed: int):
             )
             _, hit, junction = coordinator.find_longest_cache_hit(hashes, max_len)
             assert (hit, junction) == (expected, expected_junction)
+
+
+def _sessions(rng: random.Random, num: int) -> list[list[int]]:
+    """Prompts of multi-turn sessions over one shared system prompt: each turn
+    is the previous one, its output and a new user message."""
+    system = list(range(70))
+    sessions: list[list[int]] = []
+    prompts = []
+    for _ in range(num):
+        if sessions and rng.random() < 0.7:
+            i = rng.randrange(len(sessions))
+            base = sessions[i] + [7] * 3
+            if len(base) > 300:
+                base = list(system)
+        else:
+            i, base = len(sessions), list(system)
+            sessions.append([])
+        prompt = base + [rng.randrange(2000, 3000) for _ in range(rng.randrange(1, 60))]
+        sessions[i] = prompt
+        prompts.append(prompt)
+    return prompts
+
+
+@pytest.mark.parametrize("dcp", [2, 4])
+@pytest.mark.parametrize("budget", ["block", "sub-block"])
+@pytest.mark.parametrize("num_blocks", [512, 80])
+def test_dcp_multi_turn_trace(dcp: int, budget: str, num_blocks: int):
+    """Kimi's layout under DCP: multi-turn sessions, with a step budget of one
+    scheduler block or below it (Kimi: 8192 tokens, 10240-token block), with
+    and without memory pressure. The index invariants hold after every step,
+    and once drained every cached block is resumable."""
+    scheduler_block = BS * dcp
+    scheduler = _scheduler(
+        _kimi_groups(),
+        num_blocks=num_blocks,
+        dcp=dcp,
+        max_num_batched_tokens=(
+            scheduler_block if budget == "block" else scheduler_block * 3 // 4
+        ),
+    )
+    hbs = _hash_block_size(scheduler)
+    prompts = _sessions(random.Random(dcp), 30)
+    for i in range(0, len(prompts), 3):
+        _run(
+            scheduler,
+            *(
+                _request(p, max_tokens=5, hash_block_size=hbs)
+                for p in prompts[i : i + 3]
+            ),
+        )
+        assert _hit(scheduler, prompts[i] + [7] * 4 + [1]) > 0
 
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
@@ -1072,13 +1171,17 @@ def test_connectors(connectors: list[tuple[str, str]], supported: bool):
 
 
 def test_context_parallel_and_disabled_caching_are_rejected():
+    """Decode context parallelism is supported, prefill context parallelism
+    is not."""
     vllm_config = create_scheduler(enable_prefix_caching=True).vllm_config
     vllm_config.cache_config.prefix_caching_mode = "snapshot"
     vllm_config._verify_prefix_caching_mode()
     vllm_config.parallel_config.decode_context_parallel_size = 2
-    with pytest.raises(ValueError, match="context parallelism"):
+    vllm_config._verify_prefix_caching_mode()
+    vllm_config.parallel_config.prefill_context_parallel_size = 2
+    with pytest.raises(ValueError, match="prefill context parallelism"):
         vllm_config._verify_prefix_caching_mode()
-    vllm_config.parallel_config.decode_context_parallel_size = 1
+    vllm_config.parallel_config.prefill_context_parallel_size = 1
     vllm_config.cache_config.enable_prefix_caching = False
     with pytest.raises(ValueError, match="disabled prefix caching"):
         vllm_config._verify_prefix_caching_mode()

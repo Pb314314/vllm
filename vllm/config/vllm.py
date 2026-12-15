@@ -1549,11 +1549,8 @@ class VllmConfig:
         kv_transfer_config = self.kv_transfer_config
         if not self.cache_config.enable_prefix_caching:
             unsupported = "disabled prefix caching"
-        elif (
-            parallel_config.decode_context_parallel_size > 1
-            or parallel_config.prefill_context_parallel_size > 1
-        ):
-            unsupported = "context parallelism"
+        elif parallel_config.prefill_context_parallel_size > 1:
+            unsupported = "prefill context parallelism"
         elif kv_transfer_config is not None and kv_transfer_config.kv_connector:
             # Prefill side of P/D (KV sent from blocks held until sent), and
             # MooncakeStore loads into this instance. KV received from a
