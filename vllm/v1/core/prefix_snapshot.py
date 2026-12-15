@@ -50,6 +50,8 @@ class SnapshotLayout:
     # `kv_prefix`: resumable at every multiple of g that the cached KV
     # covers. `state`: resumable only where a state (e.g. Mamba) is saved.
     resume: SnapshotResume
+    # Multimodal identifiers carry a LoRA prefix (see `get_mm_identifier`).
+    enable_tower_connector_lora: bool = False
 
     def to_json(self, epoch: int) -> dict[str, Any]:
         """The `GET /snapshot/layout` body."""
@@ -61,6 +63,7 @@ class SnapshotLayout:
             "none_hash": self.none_hash.hex(),
             "lookahead": self.lookahead,
             "resume": self.resume,
+            "enable_tower_connector_lora": self.enable_tower_connector_lora,
             "epoch": epoch,
         }
 
@@ -142,6 +145,10 @@ def get_snapshot_layout(
         none_hash=none_hash,
         lookahead=vllm_config.num_hash_lookahead_tokens,
         resume=resume,
+        enable_tower_connector_lora=(
+            vllm_config.lora_config is not None
+            and vllm_config.lora_config.enable_tower_connector_lora
+        ),
     )
 
 
