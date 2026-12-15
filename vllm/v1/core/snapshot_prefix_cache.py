@@ -960,7 +960,6 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
-        request: Request | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         index = self.index
         node = index.match(block_hashes, max_cache_hit_length)
