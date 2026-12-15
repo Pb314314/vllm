@@ -2957,9 +2957,11 @@ class MooncakeStoreWorker:
         the granularity is a multiple of the hash block size)."""
         g = self._snapshot_layout.granularity
         positions = range(g, top + 1, g)
+        if positions:
+            fit = index.max_match_bytes // len(block_hashes[0])
+            positions = positions[max(len(positions) - fit, 0) :]
         if not positions:
             return positions, b""
-        positions = positions[-(index.max_match_bytes // len(block_hashes[0])) :]
         hbs = self._snapshot_layout.hash_block_size
         first, last = positions[0] // hbs - 1, positions[-1] // hbs
         return positions, b"".join(block_hashes[first : last : g // hbs])

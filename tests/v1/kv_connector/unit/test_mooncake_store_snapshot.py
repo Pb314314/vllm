@@ -880,9 +880,8 @@ class FakePrefixStore(_DictStore):
             return {"code": code, "deepest_index": -1}
         ids = [candidates[i : i + id_len] for i in range(0, len(candidates), id_len)]
         index = self.indexes[name]
-        first = max(0, len(ids) - 4096) if index.resume == "tail" else 0
         deepest = max(
-            (i for i in range(first, len(ids)) if index.resumable(ids[i])), default=-1
+            (i for i in range(len(ids)) if index.resumable(ids[i])), default=-1
         )
         if lease and deepest >= 0:
             self.leased.append(ids[deepest])
@@ -1030,6 +1029,19 @@ def test_lookup_matches_the_deepest_snapshot():
     # The engine computes the last token: a 32-token prompt resumes at 16.
     assert worker.lookup(32, hashes) == MooncakeLookupResult(16)
     assert _stat_statuses(worker, "prefix_match") == ["ok"] * 4
+
+
+def test_lookup_sends_the_deepest_candidates_that_fit():
+    """Past the binding's match cap the shallowest candidates are cut, so the
+    deepest snapshot still matches; a cap below one id sends none."""
+    worker = _snapshot_worker()
+    index = _attach(worker)
+    hashes = _hashes(10)
+    _committed(worker, [16, 32], hashes)
+    index.max_match_bytes = len(hashes[0])
+    assert worker.lookup(40, hashes) == MooncakeLookupResult(32)
+    index.max_match_bytes = len(hashes[0]) - 1
+    assert worker.lookup(40, hashes) == MooncakeLookupResult(0)
 
 
 def test_commit_names_the_stored_kv_and_states():
