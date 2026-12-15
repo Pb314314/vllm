@@ -30,6 +30,7 @@ import itertools
 import time
 from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from math import lcm
 from typing import Any
 
 from vllm.logger import init_logger
@@ -54,6 +55,7 @@ from vllm.v1.core.prefix_snapshot import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     _FALLBACK_TIP,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
 )
@@ -90,7 +92,8 @@ class SnapshotNode:
         self.position = position
         # Per KV cache group, the blocks overlapping `[parent.position,
         # position)`; with hits finer than a block, the first one can also be
-        # the parent's last. Empty for window and scratch groups.
+        # the parent's last. For a tail group, those of them it has cached.
+        # Empty for window and scratch groups.
         self.blocks = blocks
         # Hybrid: the window blocks ending at `position` of every window group,
         # concatenated in group order (one block per Mamba group). Windows of
@@ -151,6 +154,7 @@ class SnapshotIndex:
         resume: SnapshotResume,
         skipped: Mapping[int, Callable[[int], int]] | None = None,
         pending_group_ids: Sequence[int] | None = None,
+        tail_reach: Mapping[int, int] | None = None,
     ) -> None:
         self.pool = block_pool
         self.block_sizes = tuple(block_sizes)
@@ -180,10 +184,21 @@ class SnapshotIndex:
         self.sub_block = any(
             self.block_sizes[gid] > granularity for gid in self.cacheable_group_ids
         )
+        # Drafter groups that read only the window before a request's end
+        # (DFlash), by the tokens they read: a hit at `p` for a request of
+        # `L` tokens needs their blocks in `[L - reach, p)`, which lookups
+        # check in the pool. A node holds those its delta covers.
+        self.tail_reach = dict(tail_reach or {})
+        self.cacheable_group_ids = tuple(
+            sorted((*self.cacheable_group_ids, *self.tail_reach))
+        )
         self.hash_block_size = block_pool.hash_block_size
+        # Window-only layouts: snapshots composed at lookup (`compose`).
+        self.composable = self.hybrid and not self.pending_group_ids
         self.nodes: dict[BlockHash, SnapshotNode] = {}
         # block_id -> [(node, group id)] for every block live nodes hold: one
-        # entry for a prefix or state block, several for a shared window block.
+        # entry for a prefix or state block, several for a shared window block
+        # or a composed snapshot's prefix block.
         self.owner: dict[int, list[tuple[SnapshotNode, int]]] = {}
         # Eviction candidates, least recently used first (by `last_use`).
         self.lru: OrderedDict[SnapshotNode, None] = OrderedDict()
@@ -294,7 +309,10 @@ class SnapshotIndex:
     def eligible(self, node: SnapshotNode) -> bool:
         if not node.alive or node.pins:
             return False
-        return node.state is not None if self.hybrid else not node.children
+        if self.hybrid:
+            # A KV-only leaf is a finished request's tail (`keep_tail`).
+            return node.state is not None or not node.children
+        return not node.children
 
     def _resumable(self, node: SnapshotNode | None) -> bool:
         return node is not None and (not self.hybrid or node.state is not None)
@@ -334,16 +352,26 @@ class SnapshotIndex:
     # Match.
 
     def match(
-        self, block_hashes: Sequence[BlockHash], max_length: int
+        self,
+        block_hashes: Sequence[BlockHash],
+        max_length: int,
+        num_request_tokens: int | None = None,
     ) -> SnapshotNode | None:
         """The deepest resumable snapshot on the request's path, at most
-        `max_length` tokens."""
+        `max_length` tokens, for a request of `num_request_tokens` tokens
+        (default `max_length + 1`)."""
         g = self.g
         top = min(max_length, len(block_hashes) * self.hash_block_size) // g
+        if num_request_tokens is None:
+            num_request_tokens = max_length + 1
 
         def ok(k: int) -> SnapshotNode | None:
             node = self.nodes.get(self._key(block_hashes, k * g))
-            return node if self._resumable(node) else None
+            if not self._resumable(node) or not self.tail_cached(
+                block_hashes, k * g, num_request_tokens
+            ):
+                return None
+            return node
 
         lo, best = 0, None
         if not self.hybrid:
@@ -364,6 +392,108 @@ class SnapshotIndex:
                 if (node := ok(k)) is not None:
                     return node
         return best
+
+    def tail_start(self, gid: int, num_request_tokens: int) -> int:
+        """The first block of tail group `gid` a request of
+        `num_request_tokens` tokens reads (main's DFlash finder)."""
+        reach = self.tail_reach[gid]
+        return max(num_request_tokens - reach, 0) // self.block_sizes[gid]
+
+    def tail_cached(
+        self, block_hashes: Sequence[BlockHash], position: int, num_request_tokens: int
+    ) -> bool:
+        """Whether every tail group's blocks a hit at `position` reads are
+        cached."""
+        for gid in self.tail_reach:
+            bs = self.block_sizes[gid]
+            for i in range(self.tail_start(gid, num_request_tokens), position // bs):
+                key = self._key(block_hashes, (i + 1) * bs)
+                if self.pool.get_cached_block(key, [gid]) is None:
+                    return False
+        return True
+
+    def _owned_copy(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
+        """The pool's copy of `key` if a snapshot holds it (a block cached by
+        a running request alone is its own to commit)."""
+        copy = self.pool.cached_block_hash_to_block.get_one_block(key)
+        return copy if copy is not None and copy.block_id in self.owner else None
+
+    def compose(
+        self,
+        block_hashes: Sequence[BlockHash],
+        node: SnapshotNode | None,
+        limit: int,
+        num_request_tokens: int,
+    ) -> SnapshotNode | None:
+        """For window-only layouts: the deepest position past `node`, up to
+        `limit`, where other snapshots hold every block a hit needs (full
+        attention from `node` on, and each window), made a snapshot under
+        `node`. Main's finder hits there, combining blocks that different
+        requests cached. A lookup may only probe, so this does not touch the
+        LRU: a hit that pins the snapshot does."""
+        g = self.g
+        lo = node.position if node is not None else 0
+        top = round_down(limit, g)
+        blocks: list[list[KVCacheBlock]] = [[] for _ in self.block_sizes]
+        for gid in self.kv_group_ids:
+            bs = self.block_sizes[gid]
+            for i in range(lo // bs, top // bs):
+                key = make_block_hash_with_group_id(
+                    self._key(block_hashes, (i + 1) * bs), gid
+                )
+                if (copy := self._owned_copy(key)) is None:
+                    break
+                blocks[gid].append(copy)
+            top = min(top, round_down((lo // bs + len(blocks[gid])) * bs, g))
+        for q in range(top, lo, -g):
+            window = self._pooled_windows(block_hashes, q)
+            if window is None or not self.tail_cached(
+                block_hashes, q, num_request_tokens
+            ):
+                continue
+            key = self._key(block_hashes, q)
+            if (existing := self.nodes.get(key)) is not None:
+                # A KV-only node (its state was dropped).
+                self._set_state(existing, window)
+                if self.eligible(existing) and existing not in self.lru:
+                    self._insert_lru(existing)
+                return existing
+            delta = tuple(
+                b[: cdiv(q, self.block_sizes[gid]) - lo // self.block_sizes[gid]]
+                for gid, b in enumerate(blocks)
+            )
+            new = SnapshotNode(key, node, q, delta, None)
+            for gid in self.kv_group_ids:
+                for block in delta[gid]:
+                    self._own(new, gid, block)
+            self._set_state(new, window)
+            self.nodes[key] = new
+            if node is not None:
+                node.children.append(new)
+            self._insert_lru(new)
+            return new
+        return None
+
+    def _pooled_windows(
+        self, block_hashes: Sequence[BlockHash], position: int
+    ) -> list[KVCacheBlock] | None:
+        """Every window group's window at `position` from copies snapshots
+        hold, concatenated, or None if a block is missing."""
+        out: list[KVCacheBlock] = []
+        for gid in self.state_group_ids:
+            bs = self.block_sizes[gid]
+            start = self.skipped[gid](position) // bs
+            window = []
+            # Last block first: a lookup usually misses there.
+            for i in reversed(range(start, position // bs)):
+                key = make_block_hash_with_group_id(
+                    self._key(block_hashes, (i + 1) * bs), gid
+                )
+                if (copy := self._owned_copy(key)) is None:
+                    return None
+                window.append(copy)
+            out.extend(reversed(window))
+        return out
 
     # Pin and commit.
 
@@ -433,11 +563,11 @@ class SnapshotIndex:
         node.pins -= 1
         if not node.alive or node.pins:
             return
-        if self.eligible(node):
+        if self.hybrid and node.state is None and not node.children:
+            self._remove(node)
+        elif self.eligible(node):
             self._touch(node)
             self.lru[node] = None
-        elif self.hybrid and node.state is None and not node.children:
-            self._remove(node)
 
     def _take_states(
         self, request: Request
@@ -473,7 +603,9 @@ class SnapshotIndex:
         position: int,
     ) -> list[KVCacheBlock] | None:
         """The request's blocks of window group `gid` ending at `position`, if
-        every one is hashed at its place."""
+        every one is hashed at its place. A block the request freed or passed
+        unhashed is taken from another snapshot's copy, as main's finder
+        takes any cached copy."""
         bs = self.block_sizes[gid]
         start = self.skipped[gid](position) // bs
         end = position // bs
@@ -481,10 +613,14 @@ class SnapshotIndex:
             return None
         window = list(tables[gid][start:end])
         for i, block in enumerate(window, start):
-            if block.is_null or block.block_hash != make_block_hash_with_group_id(
+            key = make_block_hash_with_group_id(
                 self._key(request.block_hashes, (i + 1) * bs), gid
-            ):
+            )
+            if block.block_hash == key:
+                continue
+            if block.block_hash is not None or (copy := self._owned_copy(key)) is None:
                 return None
+            window[i - start] = copy
         return window
 
     def _windows_at(
@@ -567,14 +703,34 @@ class SnapshotIndex:
                     rs.committing = False
                     logger.debug("Snapshot commit of %s stopped", request.request_id)
                     break
-            elif self.hybrid and node.state is None:
-                self._set_state(node, windows[p])
+            else:
+                if self.hybrid and node.state is None:
+                    self._set_state(node, windows[p])
+                self._adopt_tails(node, tables)
             self._move_pin(rs, node)
             pos0 = p
         for window in states.values():
             for block in window:
                 if block.block_id not in self.owner:
                     self.pool._maybe_evict_cached_block(block)
+
+    def _adopt_tails(
+        self, node: SnapshotNode, tables: Sequence[Sequence[KVCacheBlock]]
+    ) -> None:
+        """Hold the tail-group blocks of `node`'s delta that the request
+        cached and no node holds yet."""
+        start = node.parent.position if node.parent is not None else 0
+        for gid in self.tail_reach:
+            bs = self.block_sizes[gid]
+            held = {b.block_hash for b in node.blocks[gid]}
+            for block in tables[gid][start // bs : node.position // bs]:
+                if (
+                    block.block_hash is not None
+                    and block.block_hash not in held
+                    and block.block_id not in self.owner
+                ):
+                    node.blocks[gid].append(block)
+                    self._own(node, gid, block)
 
     def _set_state(self, node: SnapshotNode, window: list[KVCacheBlock]) -> None:
         node.state = window
@@ -655,11 +811,12 @@ class SnapshotIndex:
                 ):
                     return None
             blocks[gid] = delta
-        assert (window is not None) == self.hybrid
+        assert window is None or self.hybrid
         node = SnapshotNode(key, parent, end, tuple(blocks), None)
         for gid in self.kv_group_ids:
             for block in blocks[gid]:
                 self._own(node, gid, block)
+        self._adopt_tails(node, tables)
         if window is not None:
             self._set_state(node, window)
         self.nodes[key] = node
@@ -669,6 +826,34 @@ class SnapshotIndex:
             # The parent is the committing request's pinned tip.
             parent.children.append(node)
         return node
+
+    def keep_tail(
+        self,
+        request: Request,
+        tables: Sequence[Sequence[KVCacheBlock]],
+        end: int,
+        last_state: int,
+    ) -> None:
+        """Keep the finishing request's full-attention KV from its tip to
+        `end` as a KV-only leaf, which main's finder sees as a shared-prefix
+        junction, if the tip is at the request's `last_state` position or
+        deeper: states sit on the scheduler grid, coarser than full
+        attention, and block mode keeps the full-attention blocks past the
+        last one. Evicted before the tip."""
+        rs = self.reqs.get(request.request_id)
+        if rs is None or not rs.committing:
+            return
+        tip = rs.tip
+        start = tip.position if tip is not None else 0
+        if not last_state <= start < end or (tip is not None and not tip.alive):
+            return
+        key = self._key(request.block_hashes, end)
+        if key in self.nodes:
+            return
+        node = self._new_node(tip, start, end, key, tables, None)
+        if node is not None:
+            self._touch(node)
+            self.lru[node] = None
 
     # Release.
 
@@ -883,7 +1068,10 @@ class SnapshotIndex:
             for node, gid in group:
                 if not node.alive:
                     continue
-                if gid in self.state_group_ids:
+                if gid in self.tail_reach:
+                    # Lookups check these in the pool.
+                    node.blocks[gid].remove(block)
+                elif gid in self.state_group_ids:
                     assert node.state is not None
                     node.state.remove(block)
                     self._drop_state(node)
@@ -925,7 +1113,7 @@ class SnapshotIndex:
                 assert len(node.blocks[gid]) == cdiv(node.position, bs) - first
                 for k, block in enumerate(node.blocks[gid], first):
                     entries = self.owner[block.block_id]
-                    if self.sub_block:
+                    if self.sub_block or self.composable:
                         assert (node, gid) in entries
                     else:
                         assert entries == [(node, gid)]
@@ -940,6 +1128,13 @@ class SnapshotIndex:
                 assert last.block_hash is not None
                 if node.position % bs == 0:
                     assert get_block_hash(last.block_hash) == node.key
+            for gid in self.tail_reach:
+                for block in node.blocks[gid]:
+                    assert (node, gid) in self.owner[block.block_id]
+                    assert block.block_hash is not None
+                    assert get_group_id(block.block_hash) == gid
+                    assert block.block_hash_num_tokens is not None
+                    assert start < block.block_hash_num_tokens <= node.position
             if node.state is not None:
                 assert len(node.state) == sum(
                     self.window_len(gid, node.position) for gid in self.state_group_ids
@@ -958,8 +1153,6 @@ class SnapshotIndex:
                         assert window[-1].block_hash == make_block_hash_with_group_id(
                             node.key, gid
                         )
-            elif self.hybrid:
-                assert node.children or node.pins, "KV-only leaf"
             assert (node in self.lru) + (node in self.deprioritized) == (
                 self.eligible(node)
             )
@@ -1177,8 +1370,12 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         state_group_ids: list[int] = []
         pending_group_ids: list[int] = []
         skipped: dict[int, Callable[[int], int]] = {}
+        tail_reach: dict[int, int] = {}
         for gid, (group, manager) in enumerate(zip(groups, self.single_type_managers)):
             if not group.prefix_cacheable:
+                continue
+            if isinstance(manager, DFlashSlidingWindowManager):
+                tail_reach[gid] = manager.num_retained_tokens
                 continue
             if not is_window_group(group):
                 kv_group_ids.append(gid)
@@ -1216,17 +1413,24 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             )
         if unsupported is not None:
             self._unsupported(unsupported)
+        index_group_ids = sorted((*kv_group_ids, *state_group_ids))
         self.index = SnapshotIndex(
             self.block_pool,
             self.group_block_sizes,
             kv_group_ids,
             state_group_ids,
             granularity=alignment,
-            resume=snapshot_resume(kv_cache_config.prefix_cacheable_groups),
+            # A tail group alone resumes at every snapshot, as full attention.
+            resume=snapshot_resume([groups[gid] for gid in index_group_ids]),
             skipped=skipped,
             pending_group_ids=pending_group_ids,
+            tail_reach=tail_reach,
         )
         self.block_pool.index = self.index
+        # Hits past a finished request's last state that main's finder sees.
+        self.kv_tail_unit = lcm(
+            alignment, *(self.group_block_sizes[gid] for gid in kv_group_ids)
+        )
         # As on `HybridKVCacheCoordinator` (read by the aux output connector).
         self.full_attention_group_id = kv_group_ids[0]
 
@@ -1253,47 +1457,20 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+        if num_request_tokens is None:
+            num_request_tokens = max_cache_hit_length + 1
         if self.enable_partial_hash_hits:
-            return self._find_sub_block_hit(block_hashes, max_cache_hit_length)
+            return self._find_sub_block_hit(
+                block_hashes, max_cache_hit_length, num_request_tokens
+            )
         index = self.index
-        node = index.match(block_hashes, max_cache_hit_length)
-        hit_blocks: list[list[KVCacheBlock]] = [[] for _ in self.single_type_managers]
-        if node is None:
-            position = 0
-        else:
-            position = node.position
-            if not index.hybrid:
-                chain = node.chain()
-                for gid in index.kv_group_ids:
-                    hit_blocks[gid] = [b for n in chain for b in n.blocks[gid]]
-            else:
-                # Hybrid roots can overlap (a junction root inside an older
-                # root's delta): take the copies main would, so running
-                # requests share them.
-                for gid in index.kv_group_ids:
-                    bs = self.group_block_sizes[gid]
-                    hashes = resolve_block_hashes(
-                        block_hashes, index.hash_block_size, bs
-                    )
-                    for i in range(position // bs):
-                        cached = self.block_pool.get_cached_block(hashes[i], [gid])
-                        assert cached is not None
-                        hit_blocks[gid].append(cached[0])
-                for gid, window in index.windows(node).items():
-                    bs = self.group_block_sizes[gid]
-                    num_skipped = position // bs - len(window)
-                    hashes = resolve_block_hashes(
-                        block_hashes, index.hash_block_size, bs
-                    )
-                    hit_blocks[gid] = [self.block_pool.null_block] * num_skipped
-                    for i in range(num_skipped, position // bs):
-                        cached = self.block_pool.get_cached_block(hashes[i], [gid])
-                        assert cached is not None
-                        hit_blocks[gid].append(cached[0])
+        node = index.match(block_hashes, max_cache_hit_length, num_request_tokens)
+        position = node.position if node is not None else 0
         num_uncached_common_prefix_tokens = 0
-        if index.hybrid:
+        if index.hybrid or index.tail_reach:
             # Main's shared-prefix junction: full-attention KV cached past the
-            # hit (by another branch), so the request saves a state there.
+            # hit (by another branch), so the request saves a state (or the
+            # drafter blocks a tail group reads) there.
             gid = index.kv_group_ids[0]
             bs = self.group_block_sizes[gid]
             hbs = index.hash_block_size
@@ -1303,13 +1480,57 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                 block_hashes[(end + bs) // hbs - 1], [gid]
             ):
                 end += bs
+            if index.composable and end >= position + index.g:
+                composed = index.compose(block_hashes, node, end, num_request_tokens)
+                if composed is not None:
+                    node, position = composed, composed.position
             num_uncached_common_prefix_tokens = (
                 round_down(end, self.scheduler_block_size) - position
             )
+        hit_blocks: list[list[KVCacheBlock]] = [[] for _ in self.single_type_managers]
+        if node is not None and not index.hybrid:
+            chain = node.chain()
+            for gid in index.kv_group_ids:
+                hit_blocks[gid] = [b for n in chain for b in n.blocks[gid]]
+        elif node is not None:
+            # Hybrid roots can overlap (a junction root inside an older
+            # root's delta): take the copies main would, so running
+            # requests share them.
+            for gid in index.kv_group_ids:
+                bs = self.group_block_sizes[gid]
+                hashes = resolve_block_hashes(block_hashes, index.hash_block_size, bs)
+                for i in range(position // bs):
+                    cached = self.block_pool.get_cached_block(hashes[i], [gid])
+                    assert cached is not None
+                    hit_blocks[gid].append(cached[0])
+            for gid, window in index.windows(node).items():
+                hit_blocks[gid] = self._window_hit(
+                    block_hashes, gid, position, len(window)
+                )
+        self._tail_hits(hit_blocks, block_hashes, position, num_request_tokens)
         return tuple(hit_blocks), position, num_uncached_common_prefix_tokens
 
+    def _tail_hits(
+        self,
+        hit_blocks: list[list[KVCacheBlock]],
+        block_hashes: list[BlockHash],
+        position: int,
+        num_request_tokens: int,
+    ) -> None:
+        """Fill each tail group's hit at `position`: the blocks a request of
+        `num_request_tokens` tokens reads, after nulls."""
+        for gid in self.index.tail_reach:
+            num_blocks = position // self.group_block_sizes[gid]
+            start = min(self.index.tail_start(gid, num_request_tokens), num_blocks)
+            hit_blocks[gid] = self._window_hit(
+                block_hashes, gid, position, num_blocks - start
+            )
+
     def _find_sub_block_hit(
-        self, block_hashes: list[BlockHash], max_cache_hit_length: int
+        self,
+        block_hashes: list[BlockHash],
+        max_cache_hit_length: int,
+        num_request_tokens: int,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         """`find_longest_cache_hit` with partial hits: full attention takes
         the blocks and the shared-prefix junction main's finder takes, and
@@ -1333,7 +1554,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             )
             if longest is None:
                 longest = limit
-        node = index.match(block_hashes, limit)
+        node = index.match(block_hashes, limit, num_request_tokens)
         position = node.position if node is not None else 0
         for gid in index.kv_group_ids:
             bs = self.group_block_sizes[gid]
@@ -1349,7 +1570,10 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                     blocks[-1] = cached[0]
         if node is not None:
             for gid, window in index.windows(node).items():
-                hit_blocks[gid] = self._window_hit(block_hashes, gid, position, window)
+                hit_blocks[gid] = self._window_hit(
+                    block_hashes, gid, position, len(window)
+                )
+        self._tail_hits(hit_blocks, block_hashes, position, num_request_tokens)
         assert longest is not None
         return tuple(hit_blocks), position, longest - position
 
@@ -1358,13 +1582,13 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         block_hashes: list[BlockHash],
         gid: int,
         position: int,
-        window: Sequence[KVCacheBlock],
+        num_window_blocks: int,
     ) -> list[KVCacheBlock]:
         """Window group `gid`'s hit at `position`: nulls, then the copies main's
-        finder takes of the window's blocks."""
+        finder takes of the window's last `num_window_blocks` blocks."""
         bs = self.group_block_sizes[gid]
         num_blocks = cdiv(position, bs)
-        hit = [self.block_pool.null_block] * (num_blocks - len(window))
+        hit = [self.block_pool.null_block] * (num_blocks - num_window_blocks)
         for i in range(len(hit), num_blocks):
             key = self.index._key(block_hashes, min((i + 1) * bs, position))
             cached = self.block_pool.get_cached_block(key, [gid])
@@ -1415,6 +1639,39 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         super().cache_blocks(request, num_computed_tokens)
         self._commit(request)
 
+    def _cache_windows_on_free(
+        self, request: Request, tables: Sequence[list[KVCacheBlock]]
+    ) -> None:
+        """Hash the windows ending at the request's last scheduler block, as
+        `MambaManager.cache_blocks_on_free` keeps the decode-crossed state, so
+        the snapshot there is committed. Block mode keeps the full-attention
+        KV instead, and only the next request on the branch saves a window
+        at its end."""
+        index = self.index
+        processed = max(0, request.num_computed_tokens - request.num_in_flight_tokens)
+        boundary = round_down(processed, self.scheduler_block_size)
+        if not 0 < boundary <= len(request.block_hashes) * index.hash_block_size:
+            return
+        for gid in index.state_group_ids:
+            if gid in index.pending_group_ids:
+                continue
+            bs = self.group_block_sizes[gid]
+            start = index.skipped[gid](boundary) // bs
+            end = boundary // bs
+            blocks = tables[gid]
+            if end > len(blocks):
+                continue
+            self.block_pool.cache_full_blocks(
+                request=request,
+                blocks=blocks,
+                num_cached_blocks=start,
+                num_full_blocks=end,
+                block_size=bs,
+                kv_cache_group_id=gid,
+                block_mask=[b.block_hash is None for b in blocks[start:end]],
+                materialized=True,
+            )
+
     def _release(self, request: Request) -> None:
         """Index the request's last snapshots and drop the rest of what it
         hashed, before its blocks return to the pool."""
@@ -1439,7 +1696,16 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                     pool._maybe_evict_cached_block(block)
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
+        self._cache_windows_on_free(request, tables)
         self._commit(request)
+        if self.kv_tail_unit < self.scheduler_block_size:
+            processed = request.num_computed_tokens - request.num_in_flight_tokens
+            index.keep_tail(
+                request,
+                tables,
+                round_down(processed, self.kv_tail_unit),
+                round_down(processed, self.scheduler_block_size),
+            )
         # Open tails, duplicate copies and states no snapshot uses. In the hit,
         # only blocks left with a partial-tail key (their node was dropped):
         # no snapshot can own them. A block another request holds is
