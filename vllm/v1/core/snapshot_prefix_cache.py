@@ -27,8 +27,10 @@ which repairs the node from another cached copy or drops it and its subtree.
 """
 
 import itertools
+import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from typing import Any
 
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
@@ -194,12 +196,14 @@ class SnapshotIndex:
         ] = []
         # Changes to the set of resumable snapshot keys, for routers that pull
         # them (`keys_since`): (version, added, key), bounded.
-        self.version = 0
+        # Starts past any earlier process's versions (microseconds), so a
+        # router's version from before a restart gets the full set.
+        self.version = time.time_ns() // 1000
         self.changes: deque[tuple[int, bool, BlockHash]] = deque(
             maxlen=2 * block_pool.num_gpu_blocks + 1024
         )
         # Versions up to here are no longer in `changes`.
-        self.changes_floor = 0
+        self.changes_floor = self.version
 
     def _key(self, block_hashes: Sequence[BlockHash], position: int) -> BlockHash:
         return block_hashes[position // self.hash_block_size - 1]
@@ -1186,7 +1190,6 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
-        request: Request | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         if self.enable_partial_hash_hits:
             return self._find_sub_block_hit(block_hashes, max_cache_hit_length)
@@ -1407,7 +1410,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             blocks.extend(manager.pop_blocks_for_free(request.request_id))
         return blocks
 
-    def get_snapshot_keys(self, since: int) -> dict:
+    def get_snapshot_keys(self, since: int) -> dict[str, Any]:
         return self.index.keys_since(since)
 
     def reset_prefix_cache(self) -> bool:

@@ -4,7 +4,7 @@
 import itertools
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal, overload
+from typing import Any, Literal, overload
 
 from vllm.config.cache import PrefixCachingMode
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
@@ -23,7 +23,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     get_kv_cache_kind,
 )
-from vllm.v1.core.snapshot_prefix_cache import SnapshotKVCacheCoordinator
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -359,15 +358,9 @@ class KVCacheManager:
         # num_computed_tokens to be block-size aligned. Removing this limitation
         # could slightly improve performance in the future.
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
-        # The snapshot index probes the request's hint first.
-        extra = (
-            {"request": request}
-            if isinstance(self.coordinator, SnapshotKVCacheCoordinator)
-            else {}
-        )
         computed_blocks, num_new_computed_tokens, num_uncached = (
             self.coordinator.find_longest_cache_hit(
-                request.block_hashes, max_cache_hit_length, request.num_tokens, **extra
+                request.block_hashes, max_cache_hit_length, request.num_tokens
             )
         )
 
@@ -776,6 +769,9 @@ class KVCacheManager:
 
         """
         self.block_pool.evict_blocks(block_ids)
+
+    def get_snapshot_keys(self, since: int) -> dict[str, Any] | None:
+        return self.coordinator.get_snapshot_keys(since)
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF

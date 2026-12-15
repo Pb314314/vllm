@@ -340,6 +340,14 @@ class EngineClient(ABC):
         None if it has no snapshots. With data parallelism, the first engine's."""
         return None
 
+    async def get_snapshot_keys(
+        self, since: dict[int, int]
+    ) -> dict[int, dict[str, Any] | None]:
+        """Each engine's resumable snapshot keys added and removed since the
+        version given for its DP rank (all of them for a rank not in `since`),
+        keyed by DP rank; None for an engine without snapshot keys."""
+        return {}
+
     async def init_weight_transfer_engine(
         self, init_request: WeightTransferInitRequest
     ) -> None:

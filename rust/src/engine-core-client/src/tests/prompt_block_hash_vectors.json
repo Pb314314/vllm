@@ -963,5 +963,1082 @@
         ]
       ]
     }
+  ],
+  "mm_cases": [
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "image_in_block",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 15838, 23757, 31676, 39595, 47514, 55433, 63352, 71271, 79190, 87109, 95028, 102947, 110866, 118785, 126704, 134623, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 55894, 63813, 71732, 79651, 87570, 95489, 103408, 111327, 119246, 127165, 135084, 143003, 922, 8841, 16760, 24679, 32598, 40517, 48436, 56355, 64274, 72193],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 18,
+              "length": 8,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "5caf31f78fe760c7ce672e04e6b5abbbddbf42f68fc289821778ba314b9f3ccc",
+        "85d554a389e3351686ea9ab5b570be24b53eed1368ea37986baac84751262271",
+        "57e87ef55a4a321b4f905a4147218e5aeae23bbf7cff798ede8543fb8894ce85"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "image_spans_boundary",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 15838, 23757, 31676, 39595, 47514, 55433, 63352, 71271, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 24218, 32137, 40056, 47975, 55894, 63813, 71732, 79651, 87570, 95489, 103408, 111327, 119246, 127165, 135084, 143003, 922, 8841, 16760, 24679, 32598, 40517, 48436, 56355, 64274, 72193],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 10,
+              "length": 12,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "febf1f8acb4cf3ee7f9291e6d81b6a1ad3598dc12d96a5e3b7e3bf9993b4ec1a",
+        "1ae75be3357ba3aeec6a852831442435f9bcd6decb488ba873debb03abead7e9",
+        "bd8f87aab9780e4d8300ab4ae0061619046d283d76bb9dc1c09de237e7ee82fe"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "image_block_aligned",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 15838, 23757, 31676, 39595, 47514, 55433, 63352, 71271, 79190, 87109, 95028, 102947, 110866, 118785, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 103408, 111327, 119246, 127165, 135084, 143003, 922, 8841, 16760, 24679, 32598, 40517, 48436, 56355, 64274, 72193],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 16,
+              "length": 16,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "5caf31f78fe760c7ce672e04e6b5abbbddbf42f68fc289821778ba314b9f3ccc",
+        "9c5d78f76ceeee4709a4c4c19fa8d6c9affa118551ec20491ebe8bbce6714295",
+        "925be3313f6af62d8aff9bd0c8739af493c4c9e480d49cb894b81106c0ff6909"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "image_ends_on_boundary_next_starts_there",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 15838, 23757, 31676, 39595, 47514, 55433, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 40056, 47975, 55894, 63813, 71732, 79651, 87570, 95489, 103408, 111327, 119246, 127165, 135084, 143003, 922, 8841, 16760, 24679, 32598, 40517, 48436, 56355, 64274, 72193],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a",
+            "img-b"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 8,
+              "length": 8,
+              "is_embed": null
+            },
+            {
+              "offset": 16,
+              "length": 8,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "92c7f7833e42a715e998c790afbefd52e40b960a6555c6077964cf76104562f4",
+        "be91e70b7ec3e329c7cb5377ae09fffa4431f4c0b8946ffb048e42d95d85fa1d",
+        "414e30e7859b3217828fc0dea2aeb6b8e9f1a50532eb337d5e2a6c55e3b653a9"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "two_images_one_block",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 151655, 151655, 151655, 151655, 47514, 55433, 151655, 151655, 151655, 151655, 151655, 102947, 110866, 118785, 126704, 134623, 142542, 461, 8380, 16299, 24218, 32137, 40056, 47975, 55894, 63813, 71732, 79651, 87570, 95489],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a",
+            "img-b"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 2,
+              "length": 4,
+              "is_embed": null
+            },
+            {
+              "offset": 8,
+              "length": 5,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "ee823ed35e0ec7b26ac6273cd9a58b35553c004937833eda9275383d2617518f",
+        "fe184efc38c58f320f9a6683a8d6bc7b00d43d21a3c71e36d938d4e4fc20c397"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "same_identifier_twice_one_block",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 151655, 151655, 151655, 151655, 47514, 55433, 151655, 151655, 151655, 151655, 151655, 102947, 110866, 118785, 126704, 134623, 142542, 461, 8380, 16299, 24218, 32137, 40056, 47975, 55894, 63813, 71732, 79651, 87570, 95489],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a",
+            "img-a"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 2,
+              "length": 4,
+              "is_embed": null
+            },
+            {
+              "offset": 8,
+              "length": 5,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "ebbf24f9c9573979b4af859447ae941135198bd0726a6244872d933d96cd297c",
+        "78786b4f1705411e238d5e7ad4f4655fcb156a01d0b95256fa757d5353658f5a"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "image_at_offset_0_with_salt",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": "tenant-1",
+      "token_ids": [151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 79190, 87109, 95028, 102947, 110866, 118785, 126704, 134623, 142542, 461, 8380, 16299, 24218, 32137, 40056, 47975, 55894, 63813, 71732, 79651, 87570, 95489, 103408, 111327, 119246, 127165, 135084, 143003, 922, 8841],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 0,
+              "length": 10,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "bfb61d2d51b14fe358bdd619d81e39f06ad35a182cbd9eff5c851b6b82a950f9",
+        "39029bec45bdab28bb7b0b99755cc47ac9f1788901ede43193d53ae8489081c7"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "image_partly_in_tail",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 15838, 23757, 31676, 39595, 47514, 55433, 63352, 71271, 79190, 87109, 95028, 102947, 110866, 118785, 126704, 134623, 142542, 461, 8380, 16299, 24218, 32137, 40056, 47975, 55894, 63813, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 922, 8841],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 28,
+              "length": 10,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "5caf31f78fe760c7ce672e04e6b5abbbddbf42f68fc289821778ba314b9f3ccc",
+        "7fd082f4241d8f4ae7c06b7a795991fa870b3ef216db5d018bda15f13c401134"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "image_wholly_in_tail",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 15838, 23757, 31676, 39595, 47514, 55433, 63352, 71271, 79190, 87109, 95028, 102947, 110866, 118785, 126704, 134623, 142542, 461, 8380, 16299, 24218, 32137, 40056, 47975, 55894, 63813, 71732, 79651, 87570, 95489, 103408, 151655, 151655, 151655, 151655, 151655, 151655, 8841],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 33,
+              "length": 6,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "5caf31f78fe760c7ce672e04e6b5abbbddbf42f68fc289821778ba314b9f3ccc",
+        "14ab665f0efce758f8a6374c54ab98e8f94de2ec1c3388db41f6364ed10f356b"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "image_covers_4_blocks",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 15838, 23757, 31676, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 135545, 143464, 1383, 9302, 17221, 25140, 33059, 40978, 48897, 56816, 64735, 72654, 80573, 88492, 96411, 104330, 112249, 120168, 128087, 136006, 143925, 1844, 9763, 17682, 25601],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 5,
+              "length": 50,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "0b3cea41f42f230788f73b8d28f5d923c1374671656574bc68759e08fb18eb3f",
+        "9f7a206a561039d844abe3d30e527c81502be63ea9ebddf171724eb757d42817",
+        "2191f7a6c0f65c4beab84c7cd2bad055c912bac46109a6e26d67d7e7edcad9a9",
+        "8374155fc33a662955a44c4fa331bc10739a783e7c3d19d94f9741461b3a6937",
+        "d2e96476643d0995c46e76128fb1c18e6d3e6dc7225cd2f3b347fc1fac0c0e19"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "image_only_in_lookahead_1",
+      "block_size": 16,
+      "num_lookahead_tokens": 1,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 15838, 23757, 31676, 39595, 47514, 55433, 63352, 71271, 79190, 87109, 95028, 102947, 110866, 118785, 126704, 134623, 142542, 461, 8380, 16299, 24218, 32137, 40056, 47975, 55894, 63813, 71732, 79651, 87570, 95489, 151655],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 32,
+              "length": 1,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "7f21a26f6869f90eaf2f9c52fafd521893c6d9b594b28c3537f2eeed8c4b1a4d",
+        "33455ed588358e8cf98067514cb2a1fc6a1738cc0b3122b520a86640824e1152"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "image_only_in_lookahead_3",
+      "block_size": 16,
+      "num_lookahead_tokens": 3,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 15838, 23757, 31676, 39595, 47514, 55433, 63352, 71271, 79190, 87109, 95028, 102947, 110866, 118785, 126704, 134623, 142542, 461, 8380, 16299, 24218, 32137, 40056, 47975, 55894, 63813, 71732, 79651, 87570, 95489, 151655, 151655, 151655],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 32,
+              "length": 3,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "61171de7a3c26f53810ffbed672875c009018003cdc9fa8af61a3306e41ea06f",
+        "d5679e93e44adf0049cf6ba4e4000e29969ae5cf1154190bd7d67f953a76cf63"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "video_is_embed_mask",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 15838, 23757, 31676, 39595, 47514, 55433, 63352, 71271, 79190, 87109, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 8380, 16299, 24218, 32137, 40056, 47975, 55894, 63813, 71732, 79651, 87570, 95489, 103408, 111327, 119246, 127165, 135084, 143003, 922, 8841],
+      "features": {
+        "mm_hashes": {
+          "video": [
+            "img-a"
+          ]
+        },
+        "mm_placeholders": {
+          "video": [
+            {
+              "offset": 12,
+              "length": 8,
+              "is_embed": [false, true, true, true, true, true, true, false]
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "b951608b8f2b8f7d0327627270d0e965142684fbb4664a9f1e39187c8a5a0088",
+        "b7d86fc92cc4c5ec9caf9fe73b4bd31e804a68908a9fc75e38f6506ca3ff7544"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "video_is_embed_none",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 15838, 23757, 31676, 39595, 47514, 55433, 63352, 71271, 79190, 87109, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 8380, 16299, 24218, 32137, 40056, 47975, 55894, 63813, 71732, 79651, 87570, 95489, 103408, 111327, 119246, 127165, 135084, 143003, 922, 8841],
+      "features": {
+        "mm_hashes": {
+          "video": [
+            "img-a"
+          ]
+        },
+        "mm_placeholders": {
+          "video": [
+            {
+              "offset": 12,
+              "length": 8,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "b951608b8f2b8f7d0327627270d0e965142684fbb4664a9f1e39187c8a5a0088",
+        "b7d86fc92cc4c5ec9caf9fe73b4bd31e804a68908a9fc75e38f6506ca3ff7544"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "audio_identifier_a",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 15838, 23757, 31676, 39595, 47514, 55433, 63352, 71271, 79190, 87109, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 8380, 16299, 24218, 32137, 40056, 47975, 55894, 63813, 71732, 79651, 87570, 95489, 103408, 111327, 119246, 127165, 135084, 143003, 922, 8841],
+      "features": {
+        "mm_hashes": {
+          "audio": [
+            "img-a"
+          ]
+        },
+        "mm_placeholders": {
+          "audio": [
+            {
+              "offset": 12,
+              "length": 8,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "b951608b8f2b8f7d0327627270d0e965142684fbb4664a9f1e39187c8a5a0088",
+        "b7d86fc92cc4c5ec9caf9fe73b4bd31e804a68908a9fc75e38f6506ca3ff7544"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "image_identifier_a",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 15838, 23757, 31676, 39595, 47514, 55433, 63352, 71271, 79190, 87109, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 8380, 16299, 24218, 32137, 40056, 47975, 55894, 63813, 71732, 79651, 87570, 95489, 103408, 111327, 119246, 127165, 135084, 143003, 922, 8841],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 12,
+              "length": 8,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "b951608b8f2b8f7d0327627270d0e965142684fbb4664a9f1e39187c8a5a0088",
+        "b7d86fc92cc4c5ec9caf9fe73b4bd31e804a68908a9fc75e38f6506ca3ff7544"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "key_order_video_audio_image_offsets_reversed",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 15838, 23757, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 95028, 102947, 110866, 118785, 126704, 134623, 142542, 461, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 87570, 95489, 103408, 111327, 119246, 127165, 135084, 143003, 922, 8841, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 111788, 119707, 127626, 135545, 143464, 1383, 9302, 17221, 25140, 33059, 40978, 48897],
+      "features": {
+        "mm_hashes": {
+          "video": [
+            "img-c"
+          ],
+          "audio": [
+            "img-b"
+          ],
+          "image": [
+            "img-a"
+          ]
+        },
+        "mm_placeholders": {
+          "video": [
+            {
+              "offset": 40,
+              "length": 12,
+              "is_embed": null
+            }
+          ],
+          "audio": [
+            {
+              "offset": 20,
+              "length": 10,
+              "is_embed": null
+            }
+          ],
+          "image": [
+            {
+              "offset": 4,
+              "length": 8,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "aa52a0c1bc71b95ec58df8b0a2490a7ffef93e3f93716032b07f4a7e1461e9c2",
+        "121c92e7f5ae288e3b2a0a5eab7146ff00d8a120a1eaccb5e8725171bd071bc2",
+        "8c4d797203e0cf70fefb4e0cd023fad28a2374fb49ce2072bf480efe1c873ab3",
+        "0df4821d8418d7cfa1ebc0f810a603325ad19d1121617ddde675ddef12b1d55d"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "shared_span_video_first",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 15838, 23757, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 95028, 102947, 110866, 118785, 126704, 134623, 142542, 461, 8380, 16299, 24218, 32137, 40056, 47975, 55894, 63813, 71732, 79651, 87570, 95489],
+      "features": {
+        "mm_hashes": {
+          "video": [
+            "img-b"
+          ],
+          "audio": [
+            "img-c"
+          ]
+        },
+        "mm_placeholders": {
+          "video": [
+            {
+              "offset": 4,
+              "length": 8,
+              "is_embed": [true, false, true, false, true, false, true, false]
+            }
+          ],
+          "audio": [
+            {
+              "offset": 4,
+              "length": 8,
+              "is_embed": [false, true, false, true, false, true, false, true]
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "5d5c9f84400cb2b90022005f937f6e53db4fcadc40b62c2421f9cb72f40034da",
+        "1d024665b7d6ad415184c5df0d362b6a94730170f145be2d95e17b9dcf1026e3"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "shared_span_audio_first",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 15838, 23757, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 95028, 102947, 110866, 118785, 126704, 134623, 142542, 461, 8380, 16299, 24218, 32137, 40056, 47975, 55894, 63813, 71732, 79651, 87570, 95489],
+      "features": {
+        "mm_hashes": {
+          "audio": [
+            "img-c"
+          ],
+          "video": [
+            "img-b"
+          ]
+        },
+        "mm_placeholders": {
+          "audio": [
+            {
+              "offset": 4,
+              "length": 8,
+              "is_embed": [false, true, false, true, false, true, false, true]
+            }
+          ],
+          "video": [
+            {
+              "offset": 4,
+              "length": 8,
+              "is_embed": [true, false, true, false, true, false, true, false]
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "dfa1ec38493a509d913eff0cf8778718854b8adb2d5e21bdef94656810595b73",
+        "2d862c835e54d2b2bc89d43fe7d6fdc930402d4a746626d546f9aaa08936a8c0"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "image_salt_empty",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": "",
+      "token_ids": [0, 7919, 15838, 23757, 31676, 39595, 47514, 55433, 63352, 71271, 79190, 87109, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 8380, 16299, 24218, 32137, 40056, 47975, 55894, 63813, 71732, 79651, 87570, 95489, 103408, 111327, 119246, 127165, 135084, 143003, 922, 8841],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 12,
+              "length": 8,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "b951608b8f2b8f7d0327627270d0e965142684fbb4664a9f1e39187c8a5a0088",
+        "b7d86fc92cc4c5ec9caf9fe73b4bd31e804a68908a9fc75e38f6506ca3ff7544"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "lora_name_equals_path",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": {
+        "name": "org/adapter",
+        "path": "org/adapter"
+      },
+      "tower_connector_lora": false,
+      "cache_salt": "tenant-1",
+      "token_ids": [0, 7919, 151655, 151655, 151655, 151655, 151655, 151655, 63352, 71271, 79190, 87109, 95028, 102947, 110866, 118785, 126704, 134623, 142542, 461, 151655, 151655, 151655, 151655, 151655, 151655, 55894, 63813, 71732, 79651, 87570, 95489, 103408, 111327, 119246, 127165, 135084, 143003, 922, 8841],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a",
+            "img-a"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 2,
+              "length": 6,
+              "is_embed": null
+            },
+            {
+              "offset": 20,
+              "length": 6,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "f96f039c3c9b3070d54a75d39a271643b8382a880df696a5eed630da2d421dbf",
+        "a2fded5bb825288f9fbe87dbbcc48dba5932d89ae0237f2e137327a6f00804c5"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "lora_tower_connector",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": {
+        "name": "org/adapter",
+        "path": "org/adapter"
+      },
+      "tower_connector_lora": true,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 151655, 151655, 151655, 151655, 151655, 151655, 63352, 71271, 79190, 87109, 95028, 102947, 110866, 118785, 126704, 134623, 142542, 461, 151655, 151655, 151655, 151655, 151655, 151655, 55894, 63813, 71732, 79651, 87570, 95489, 103408, 111327, 119246, 127165, 135084, 143003, 922, 8841],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a",
+            "img-a"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 2,
+              "length": 6,
+              "is_embed": null
+            },
+            {
+              "offset": 20,
+              "length": 6,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "d6107e0c83c0aaad84a96633286a031f0a77c0d2641fc39acb7933218dcad4ce",
+        "3aa98de02586868657016a1644d4bbb52c11a8b9e338670487e33326e8c2f536"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "non_ascii_identifier_over_255_bytes",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 7919, 15838, 23757, 31676, 39595, 47514, 55433, 63352, 71271, 79190, 87109, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 8380, 16299, 24218, 32137, 40056, 47975, 55894, 63813, 71732, 79651, 87570, 95489, 103408, 111327, 119246, 127165, 135084, 143003, 922, 8841],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é图像-é"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 12,
+              "length": 8,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "b790353aaacddd79c0b8d4759706c456f16f6c6656de6d0713d2073b6a75c2fb",
+        "dbd1b48f6248eb8eb13ac0a9f01e2828c116e0ce71766006f91a9c51f137bc40"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "three_images_block_size_1",
+      "block_size": 1,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 151655, 151655, 151655, 31676, 39595, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 102947, 151655, 151655, 126704, 134623, 142542, 461, 8380, 16299, 24218, 32137],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a",
+            "img-b",
+            "img-c"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 1,
+              "length": 3,
+              "is_embed": null
+            },
+            {
+              "offset": 6,
+              "length": 7,
+              "is_embed": null
+            },
+            {
+              "offset": 14,
+              "length": 2,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "493f37dcda994a276ed9f9f27341b870a0da995cb22a36dc0e43fbf55d0cd662",
+        "0b0bd615083ea95fefda5a34546d0a4a48344e8e2e951e2ebd9742f4053fe4f0",
+        "696451cbe180d337a829d7cf922c1930f08c00914c24235d9a537ede80dfe806",
+        "51a9e2e529e419ec076b988cb5b4ee948ec5f72550807c72e1a60b93fd76f2c1",
+        "233adc4d274ce019a153cf96d8425c560f933f3161ab810e7caeb1d3996f5cc0",
+        "a7945ae9d09d3a9c211d5c536f1dbe8fdf0b9d5a4e19a1681deeaeb2e2d0bb33",
+        "e7e6bcb3afdd847ebeaa0cce676410cbe3b6dafac2c60d1af015e0115bc2566a",
+        "2d95157774ffcef24d1fce1e5ca84dd092fd447992adfefac5592b45ffe50336",
+        "676009ea05849e24e931927ffe81bf40eaf60d32a4c517df8f1f462e24ad7c7e",
+        "91fac2886c16d4a9ae9cb52db490faef2f797121de90b0da08d10737f6e4ee73",
+        "f130b095c2725f73e7de6087493de906ca0484036ad478e1a30bdbc81e275a06",
+        "951da2b88ca74964e68e5b553e054aa5da759e53efe61126f2e7f942f0208d28",
+        "9152bb72cf59ed969e07f781b3615f4f69b1f79057b1a2ad307d9bdaa197cc1f",
+        "c4d36b7f3c9281c7c21508facaeda59071f096374aa54796cf56a97cc20176d1",
+        "260912a8c1b17ba27f31668303504a367fe8b1212b164737eb575e2c604d73c3",
+        "fed4b82bdd559f775d7f714803607c35db259d7943438e831acad99e7bacc170",
+        "6ce8b48f013ce6a3e0cbadc4ea621e04c234696a3cab01707816035ce26b8707",
+        "32974e5876fc680be0a32263eaf6f60a1f0f3193f233b2912d2d2d0b7ff0c827",
+        "c9f917d1ae1a18d4d2847d8595410b8a01e561e20ac3803ab38b19cec81b3db5",
+        "900876d3614d60d9bd36320968b9929c8f443b78d8e259acf1252d4de405cd6a",
+        "a3d3b9c16b9bd4deac6e7e3eaae90af9310f6ec829097c7b02e59519d422607a",
+        "1cca23e04575b6def5a8b4385f0f8d1bd16ea960bc7478280fdc2b37eea43909",
+        "da3bd740c6ad7dc4a63be655eb3deb3f23c37c0cfdc3d0b8884efdca3bd7d14d",
+        "93375d7156bffc9835a5d207323099aeaf77be85c4e257cccac15825b9227bf1"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "three_images_block_size_5",
+      "block_size": 5,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 151655, 151655, 151655, 31676, 39595, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 102947, 151655, 151655, 126704, 134623, 142542, 461, 8380, 16299, 24218, 32137],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a",
+            "img-b",
+            "img-c"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 1,
+              "length": 3,
+              "is_embed": null
+            },
+            {
+              "offset": 6,
+              "length": 7,
+              "is_embed": null
+            },
+            {
+              "offset": 14,
+              "length": 2,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "bfa3864fe887e80fc801e9a4cc396d96084d862dfe38040146c7b8a5298841b7",
+        "e4e8f36741878e0c864e4956b8d8b87e5f41e77e13f74a959b248b3d2197fd9e",
+        "00552dcd421ddddeaf4a2a3d7af6da7288a519f7c4f33d4a921865552074d9aa",
+        "dda2d19a6d4c141f697133753f5001e87d9beb785b32bf87dec35fd68e013fad"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "three_images_block_size_16",
+      "block_size": 16,
+      "num_lookahead_tokens": 0,
+      "lora": null,
+      "tower_connector_lora": false,
+      "cache_salt": null,
+      "token_ids": [0, 151655, 151655, 151655, 31676, 39595, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 102947, 151655, 151655, 126704, 134623, 142542, 461, 8380, 16299, 24218, 32137],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a",
+            "img-b",
+            "img-c"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 1,
+              "length": 3,
+              "is_embed": null
+            },
+            {
+              "offset": 6,
+              "length": 7,
+              "is_embed": null
+            },
+            {
+              "offset": 14,
+              "length": 2,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "c7e67f46ba24d4034aab8681d587ef2c53cd1f219ab8a7b8f69038c057fa5923"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "lora_tower_salt_spanning_lookahead_0",
+      "block_size": 5,
+      "num_lookahead_tokens": 0,
+      "lora": {
+        "name": "adapter-é",
+        "path": "/m/é"
+      },
+      "tower_connector_lora": true,
+      "cache_salt": "tenant-1",
+      "token_ids": [0, 7919, 15838, 23757, 31676, 39595, 47514, 55433, 63352, 71271, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 24218, 32137, 40056, 47975, 55894, 63813, 71732, 79651, 151655, 151655, 151655, 151655, 151655, 127165, 135084, 143003, 922, 8841, 16760, 24679, 32598, 40517, 48436, 56355, 64274, 72193, 80112, 88031],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a"
+          ],
+          "audio": [
+            "img-b"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 10,
+              "length": 12,
+              "is_embed": null
+            }
+          ],
+          "audio": [
+            {
+              "offset": 30,
+              "length": 5,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "dcc325076f3b03bd55a913b2e66046b54515b679d862c4d7f2bbfa492103fa83",
+        "170a82f43b6e2d39554ebbfcf90a3ab0e35f33520494a6ef344ffb8c7a6d8225",
+        "2d6f77242a044780488a9d71dc9e7635bc0f14a59d24ef2caae567e46c0a6ce0",
+        "ad1e9edfd7a12ccefb19c83bb65205c59db145488f8696deb284bd3537c448ee",
+        "0d1c7442a52d80040b92666c7cca9ae139e2f2f4135b7d9e83172a08ff56719b",
+        "df74e31990c5d1e68e5c273721a6a03fccf29dae342dc89489400ed2498b14fb",
+        "966a46df847cc4e7c91b8db626240c0eb1f716ec760bbec5e4897e3b751c4556",
+        "e76109c62c1d4bf759c76742266f2c872490947673538def429d0740848b5641",
+        "1c184a1d73daca11f340213031c72339c57c877553eee272e98a93abb6ebcc56",
+        "5240ca173cc6fec5a98b05c3b67eb8e9805a478b5f79fc6361f653c63fa9502c"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "lora_tower_salt_spanning_lookahead_1",
+      "block_size": 5,
+      "num_lookahead_tokens": 1,
+      "lora": {
+        "name": "adapter-é",
+        "path": "/m/é"
+      },
+      "tower_connector_lora": true,
+      "cache_salt": "tenant-1",
+      "token_ids": [0, 7919, 15838, 23757, 31676, 39595, 47514, 55433, 63352, 71271, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 24218, 32137, 40056, 47975, 55894, 63813, 71732, 79651, 151655, 151655, 151655, 151655, 151655, 127165, 135084, 143003, 922, 8841, 16760, 24679, 32598, 40517, 48436, 56355, 64274, 72193, 80112, 88031],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a"
+          ],
+          "audio": [
+            "img-b"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 10,
+              "length": 12,
+              "is_embed": null
+            }
+          ],
+          "audio": [
+            {
+              "offset": 30,
+              "length": 5,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "20d86845572f004bc3df517eb16f2b9bf8c9a674080c59a48577dc424ce3d593",
+        "9849a210ebad764c9745dbc32e9f7a517c9ed487d0b5479b6d399e8a9ad51152",
+        "1e6a4575e2025510c757fc65fa175d9605c7de3ddd1af06328d1ac06fd1fa068",
+        "88dd4fd269f6936e3c1fcdbefcb7ab0e3d9b7997426d811222d12e151507762d",
+        "08d48f39dd91e45f378665d0abfb8b6b13214a7f0628c2e9e1f75a0adfebef30",
+        "383eb8bf20e6c133db7780f94616dc082a201175a409044c5084f07021114d34",
+        "1feccf0aaa6689577e5c8bdff5d23fea5353ca286d8285b263c020d6b1c0de71",
+        "85c504bc202c2fc2ef9bb9eb5c8b22ec5f7b6e8c42aabe5a918de46e63cee6e8",
+        "b7c6c11e7d6093425b7500d7c44f7c09680e1320ab0987b1bcaa271502de0256"
+      ]
+    },
+    {
+      "hash_algo": "sha256_cbor",
+      "name": "lora_tower_salt_spanning_lookahead_3",
+      "block_size": 5,
+      "num_lookahead_tokens": 3,
+      "lora": {
+        "name": "adapter-é",
+        "path": "/m/é"
+      },
+      "tower_connector_lora": true,
+      "cache_salt": "tenant-1",
+      "token_ids": [0, 7919, 15838, 23757, 31676, 39595, 47514, 55433, 63352, 71271, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 151655, 24218, 32137, 40056, 47975, 55894, 63813, 71732, 79651, 151655, 151655, 151655, 151655, 151655, 127165, 135084, 143003, 922, 8841, 16760, 24679, 32598, 40517, 48436, 56355, 64274, 72193, 80112, 88031],
+      "features": {
+        "mm_hashes": {
+          "image": [
+            "img-a"
+          ],
+          "audio": [
+            "img-b"
+          ]
+        },
+        "mm_placeholders": {
+          "image": [
+            {
+              "offset": 10,
+              "length": 12,
+              "is_embed": null
+            }
+          ],
+          "audio": [
+            {
+              "offset": 30,
+              "length": 5,
+              "is_embed": null
+            }
+          ]
+        }
+      },
+      "block_hashes": [
+        "78f90b94b72171d27b57393b50ffccfefb7308158a3074ee011991d9b68e04cf",
+        "e12d51478ff9b0037616e697e48d65b5901fa32e7f77a4906ad4a2b70be3dc1e",
+        "244419817acaacf31304809b05651f397bad33c76763d5b734b4ddf79a5741f0",
+        "41ace4a62c619d4ee3bc6c808a7a8fdb5f39c4f329eaa0d6ffe9478c429c33a7",
+        "ba92926600fddead4f8ccfe748884bb1f1d968c6bc23951fc8ed247dd1b5b97a",
+        "6a2094b2ac88d03a758828e27c8664643b6d7c78f2b27f370cf14c3c0f610776",
+        "f31c8c2cb4f787d48913aabde80f09898c29010603bb9bb982ddcfe394276064",
+        "3d4361d8c5a24c963ff92abd5e6fbb27c80f7d14c26c8a95b8a9364b0d2bebb9",
+        "9d5d22700c9ab80d9ca4c76109bc552b698fdec02ed8546d36c9fc8eeca8041f"
+      ]
+    }
   ]
 }

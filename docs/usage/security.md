@@ -228,6 +228,7 @@ When `--api-key` is configured, the following endpoints require Bearer token aut
 - `/v1/load_lora_adapter` - Load a LoRA adapter (can alter model behavior; only available when `--enable-lora` is set and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`)
 - `/v1/unload_lora_adapter` - Unload a LoRA adapter (can alter model behavior; only available when `--enable-lora` is set and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`)
 - `/inference/v1/generate` - Generate completions (available when `--enable-scale-out` is set, or with `--tokens-only`; otherwise returns HTTP 403 with instructions to enable it)
+- `/inference/v1/snapshot/keys` - Block hashes of the prompt prefixes each engine holds (same availability as `/inference/v1/generate`). With the hash parameters from `/snapshot/layout`, a caller can test whether a known prompt is cached; give tenants different `cache_salt` values to keep their prefixes apart
 - `/cohere/v2/chat/render` - Render Cohere Chat v2 requests (requires `VLLM_ENABLE_COHERE_API=1` and either `--enable-scale-out` or `--tokens-only`)
 - `/v2/embed` - Cohere Embed API
 - `/v2/rerank` - Cohere Rerank API
