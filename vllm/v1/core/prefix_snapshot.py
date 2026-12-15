@@ -32,9 +32,6 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 
 SnapshotResume = Literal["state", "kv_prefix"]
 
-# The request and response key in `kv_transfer_params`.
-SNAPSHOT_KEY = "snapshot"
-
 
 @dataclass(frozen=True, slots=True)
 class SnapshotLayout:
@@ -196,53 +193,3 @@ def next_snapshot_epoch(epoch: int = 0) -> int:
     """A new engine epoch: the wall clock in milliseconds, and always above
     `epoch`, so that it also differs from the epochs of earlier engines."""
     return max(epoch + 1, time.time_ns() // 1_000_000)
-
-
-@dataclass(slots=True)
-class SnapshotRequest:
-    """A request that asked for its snapshot report."""
-
-    # Tokens found in this engine's prefix cache and loaded by the KV
-    # connector when the request was first scheduled.
-    num_hbm_tokens: int = 0
-    num_remote_tokens: int = 0
-
-
-def snapshot_report(
-    request: SnapshotRequest,
-    block_hashes: Sequence[BlockHash],
-    num_cached_tokens: int,
-    layout: SnapshotLayout,
-    epoch: int,
-) -> dict[str, Any]:
-    """The response's `kv_transfer_params["snapshot"]`.
-
-    Args:
-        request: The request's snapshot state.
-        block_hashes: The request's block hashes.
-        num_cached_tokens: The request's longest prefix this engine keeps
-            cached, from `KVCacheManager.estimate_cached_tokens`. For a
-            hybrid request it can stop short of the prefix the request
-            resumed from (0 for a request that saved no new state), which
-            was cached when the request was scheduled.
-        layout: The engine's snapshot layout.
-        epoch: The engine's epoch.
-
-    """
-    g = layout.granularity
-    hit = request.num_hbm_tokens + request.num_remote_tokens
-    hashed = len(block_hashes) * layout.hash_block_size
-    deepest = min(max(num_cached_tokens, hit), hashed) // g * g
-    return {
-        "deepest": {
-            "position": deepest,
-            "snapshot_id": snapshot_id(
-                layout.namespace, block_hashes, deepest, layout.hash_block_size
-            ),
-        },
-        "hit": {
-            "hbm": request.num_hbm_tokens,
-            "remote": request.num_remote_tokens,
-        },
-        "epoch": epoch,
-    }

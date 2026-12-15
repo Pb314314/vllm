@@ -859,7 +859,7 @@ class KVCacheManager:
                 # Cross-attention groups are not prefix cached.
                 continue
 
-            group_cached_tokens = manager.estimate_cached_tokens(request)
+            group_cached_tokens = manager.estimate_cached_tokens(request.request_id)
             cached_tokens = (
                 group_cached_tokens
                 if cached_tokens is None
