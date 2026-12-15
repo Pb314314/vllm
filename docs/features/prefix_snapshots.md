@@ -112,6 +112,8 @@ The endpoint is served next to `/inference/v1/generate`: with `--enable-scale-ou
 
 The set is at most one pull interval old. A key that left the set after the pull can still look held, and one added since can be missed. Both cost a routing decision, never correctness: the engine matches every request against its own cache.
 
+With a DFlash or DSpark drafter, whose layers keep a sliding window over the context KV, a listed key is usable only if the drafter's blocks in the window before it are also cached; the engine checks this at lookup. Without memory pressure every listed key keeps them, so the set stays exact. Under memory pressure a drafter block can be evicted while its key stays listed, so the predicted hit can be longer than the real one; the engine then reuses the shorter prefix it still holds.
+
 ## 4. Per request: HBM and store hits
 
 `config` and `block_hashes` come from section 2, `num_prompt_tokens` is `len(rendered["token_ids"])`, `key_sets` maps each instance (or data-parallel rank) to the key set kept from section 3, and `master` is the Mooncake master's HTTP address (`http://<host>:<metrics_port>`).
