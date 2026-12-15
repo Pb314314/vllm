@@ -155,12 +155,17 @@ def get_snapshot_layout(
     )
 
 
+def is_window_group(group: KVCacheGroup) -> bool:
+    """Whether a prefix-cacheable group resumes from a window ending at the
+    position (sliding window, chunked local, Mamba state) rather than from
+    the KV of the whole prefix (full attention), whatever the window size."""
+    return not issubclass(group.manager_cls, FullAttentionManager)
+
+
 def snapshot_resume(groups: Sequence[KVCacheGroup]) -> SnapshotResume:
     """`kv_prefix` if every prefix-cacheable group is full attention, else
     `state`."""
-    if all(issubclass(g.manager_cls, FullAttentionManager) for g in groups):
-        return "kv_prefix"
-    return "state"
+    return "state" if any(is_window_group(g) for g in groups) else "kv_prefix"
 
 
 def snapshot_id(

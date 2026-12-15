@@ -47,7 +47,11 @@ from vllm.v1.core.kv_cache_utils import (
     partial_hash_hits_enabled,
     resolve_block_hashes,
 )
-from vllm.v1.core.prefix_snapshot import SnapshotResume, snapshot_resume
+from vllm.v1.core.prefix_snapshot import (
+    SnapshotResume,
+    is_window_group,
+    snapshot_resume,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     _FALLBACK_TIP,
     FullAttentionManager,
@@ -1154,7 +1158,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         for gid, (group, manager) in enumerate(zip(groups, self.single_type_managers)):
             if not group.prefix_cacheable:
                 continue
-            if manager.get_num_skipped_tokens(max_model_len) == 0:
+            if not is_window_group(group):
                 kv_group_ids.append(gid)
                 continue
             # A window group: resumable from the blocks of its window.

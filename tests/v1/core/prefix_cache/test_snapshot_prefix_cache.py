@@ -1327,6 +1327,25 @@ def test_unsupported_layouts_are_rejected(groups, dcp: int, match: str):
         _scheduler(groups(), num_blocks=32, dcp=dcp)
 
 
+@pytest.mark.parametrize("window", [_swa_group, _chunked_group])
+def test_window_covering_max_model_len_is_a_window_group(window):
+    """A sliding window or local-attention chunk of 4096 tokens skips nothing
+    within `max_model_len` (2048), yet block mode caches it as a window, at
+    its save points. So does snapshot mode: it starts, and hits as block
+    mode does."""
+    hits = {}
+    for mode in ("block", "snapshot"):
+        scheduler = _scheduler(
+            [_fa_group(), window(4096)],
+            num_blocks=256,
+            mode=mode,
+            max_num_batched_tokens=64,
+        )
+        hits[mode] = _hits(scheduler, _sessions(random.Random(0), 12))
+    assert hits["snapshot"] == hits["block"]
+    assert any(hits["block"])
+
+
 def test_full_attention_groups_of_different_block_sizes():
     """EAGLE-style layouts: snapshots every 32 tokens with per-group deltas;
     a preempted request resumes from its own snapshots."""
