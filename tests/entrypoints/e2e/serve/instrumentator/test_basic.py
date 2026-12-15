@@ -98,20 +98,18 @@ async def test_check_health(server: RemoteOpenAIServer):
 
 
 def _completion_kv_transfer_params(
-    server: RemoteOpenAIServer, prompt: list[int], snapshot_hint: dict | None
+    server: RemoteOpenAIServer, prompt: list[int], kv_transfer_params: dict | None
 ) -> dict | None:
     body: dict = {"model": MODEL_NAME, "prompt": prompt, "max_tokens": 1}
-    if snapshot_hint is not None:
-        body["kv_transfer_params"] = {"snapshot_hint": snapshot_hint}
+    if kv_transfer_params is not None:
+        body["kv_transfer_params"] = kv_transfer_params
     response = requests.post(server.url_for("v1/completions"), json=body)
     response.raise_for_status()
     return response.json()["kv_transfer_params"]
 
 
-def _snapshot_report(
-    server: RemoteOpenAIServer, prompt: list[int], snapshot_hint: dict
-) -> dict:
-    params = _completion_kv_transfer_params(server, prompt, snapshot_hint)
+def _snapshot_report(server: RemoteOpenAIServer, prompt: list[int]) -> dict:
+    params = _completion_kv_transfer_params(server, prompt, {"snapshot": {}})
     assert params is not None
     return params["snapshot"]
 
@@ -122,7 +120,7 @@ def _snapshot_report(
 )
 def test_snapshot_layout_names_the_reported_snapshots(server: RemoteOpenAIServer):
     """A router that hashes the prompt with the published layout gets the
-    snapshot id the engine reports, and a hint at it resolves next turn."""
+    snapshot id the engine reports."""
     response = requests.get(server.url_for("snapshot/layout"))
     response.raise_for_status()
     layout = response.json()
@@ -132,7 +130,7 @@ def test_snapshot_layout_names_the_reported_snapshots(server: RemoteOpenAIServer
     prompt = [1000 + i for i in range(4 * g + 3)]
 
     assert _completion_kv_transfer_params(server, prompt, None) is None
-    report = _snapshot_report(server, prompt, {"position": 0})
+    report = _snapshot_report(server, prompt)
 
     hash_fn = get_hash_fn_by_name(layout["hash_algo"])
     block_hashes = [BlockHash(bytes.fromhex(layout["none_hash"]))]
@@ -149,14 +147,9 @@ def test_snapshot_layout_names_the_reported_snapshots(server: RemoteOpenAIServer
                 layout["namespace"], block_hashes[1:], 4 * g, block_size
             ),
         },
-        "hit": {"hbm": 4 * g, "remote": 0, "hint_used": ""},
+        "hit": {"hbm": 4 * g, "remote": 0},
         "epoch": layout["epoch"],
     }
-
-    next_turn = prompt + [2000 + i for i in range(2 * g)]
-    hint = {"position": 4 * g, "epoch": layout["epoch"]}
-    report = _snapshot_report(server, next_turn, hint)
-    assert report["hit"] == {"hbm": 4 * g, "remote": 0, "hint_used": "resolved"}
 
 
 @pytest.mark.parametrize(

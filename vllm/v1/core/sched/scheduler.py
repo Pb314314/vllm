@@ -49,8 +49,8 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.prefix_snapshot import (
     SNAPSHOT_KEY,
+    SnapshotRequest,
     get_snapshot_layout,
-    parse_snapshot_hint,
     snapshot_report,
 )
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
@@ -3473,14 +3473,10 @@ class Scheduler(SchedulerInterface):
         else:
             if request.resumable:
                 request.streaming_queue = deque()
-            if self.snapshot_layout is not None:
-                request.snapshot = parse_snapshot_hint(
-                    request.kv_transfer_params,
-                    request.block_hashes,
-                    request.num_tokens,
-                    self.snapshot_layout,
-                    self.kv_cache_manager.prefix_cache_epoch,
-                )
+            if self.snapshot_layout is not None and SNAPSHOT_KEY in (
+                request.kv_transfer_params or ()
+            ):
+                request.snapshot = SnapshotRequest()
             if self.connector is not None:
                 # Before enqueueing: may_load_async can use what this records.
                 self.connector.on_new_request(request)

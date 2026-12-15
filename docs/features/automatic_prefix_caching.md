@@ -12,7 +12,7 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 [examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py](../../examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py)
 
-Routers can name the prefixes the cache holds and pass hints about them; see [Prefix Snapshots for Routers](prefix_snapshots.md).
+Routers can name the prefixes the cache holds; see [Prefix Snapshots for Routers](prefix_snapshots.md).
 
 ## Hybrid Mamba models
 

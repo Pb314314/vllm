@@ -1,6 +1,6 @@
 # Prefix Snapshots for Routers
 
-A snapshot is a prompt prefix that the engine can resume from without recomputing it. Each snapshot has a content-addressed id, so a router can compute the ids of a prompt's snapshots itself, send the engine a hint about where the last turn ended, and read back how much of the prompt the engine actually reused. Snapshots build on [automatic prefix caching](automatic_prefix_caching.md) and on KV connectors. Nothing changes for requests that do not ask for them.
+A snapshot is a prompt prefix that the engine can resume from without recomputing it. Each snapshot has a content-addressed id, so a router can compute the ids of a prompt's snapshots itself and read back how much of the prompt the engine actually reused. Snapshots build on [automatic prefix caching](automatic_prefix_caching.md) and on KV connectors. Nothing changes for requests that do not ask for them.
 
 They are not related to [initialized snapshots](initialized_snapshots.md).
 
@@ -29,7 +29,7 @@ $ curl http://localhost:8000/snapshot/layout
 | `resume` | `kv_prefix`: the engine can resume at every multiple of `g` its cached KV covers, so the cached positions are contiguous from 0. `state`: hybrid models resume only where a recurrent state is saved, so cached positions can have gaps. |
 | `epoch` | Changes when the engine drops its cached prefixes: at startup, on every prefix-cache reset (also one that fails because requests are running, as a failed reset can clear part of the cache), and when sleeping at level 1 or 2. Compare for equality only. |
 
-The server returns 404 when the engine has no snapshots: prefix caching is off and no KV connector is configured, no KV cache group is prefix cacheable (e.g. attention-free models), or the hash algorithm is not cryptographic (`xxhash`, `xxhash_cbor`), whose `none_hash` must stay secret. The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) does not serve this endpoint yet; hints and reports pass through it. With data parallelism behind one API server, the endpoint reports the first engine's epoch; each engine has its own, and responses carry the epoch of the engine that served them.
+The server returns 404 when the engine has no snapshots: prefix caching is off and no KV connector is configured, no KV cache group is prefix cacheable (e.g. attention-free models), or the hash algorithm is not cryptographic (`xxhash`, `xxhash_cbor`), whose `none_hash` must stay secret. The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) does not serve this endpoint yet; reports pass through it. With data parallelism behind one API server, the endpoint reports the first engine's epoch; each engine has its own, and responses carry the epoch of the engine that served them.
 
 ## Snapshot ids
 
@@ -37,15 +37,13 @@ The snapshot at position `m` has the id `{namespace}/{hex}`, where `hex` is the 
 
 The block hashes also cover LoRA adapters, `cache_salt` and multimodal inputs. The shared test vectors in `rust/src/engine-core-client/src/tests/prompt_block_hash_vectors.json` pin both the block hashes and the snapshot ids.
 
-## Hint in, report out
+## Snapshot report
 
-A request opts in by sending `snapshot_hint` in `kv_transfer_params`:
+A request asks for its snapshot report by sending the `snapshot` key in `kv_transfer_params`; its value is ignored:
 
 ```json
-{"kv_transfer_params": {"snapshot_hint": {"position": 2048, "epoch": 1765456789012}}}
+{"kv_transfer_params": {"snapshot": {}}}
 ```
-
-`position` is where the router expects the deepest snapshot of this prompt to be, usually the `deepest.position` of the previous turn; `0` asks for the report without a hint. `epoch` is optional. A hint is ignored, never rejected, unless its position is a multiple of `granularity` in `(0, top]` and its epoch, if given, equals the engine's.
 
 The final response (the last chunk when streaming) then carries `kv_transfer_params.snapshot`:
 
@@ -53,7 +51,7 @@ The final response (the last chunk when streaming) then carries `kv_transfer_par
 {
   "snapshot": {
     "deepest": {"position": 2048, "snapshot_id": "vllm-5f1c.../9a3e..."},
-    "hit": {"hbm": 2048, "remote": 0, "hint_used": "resolved"},
+    "hit": {"hbm": 2048, "remote": 0},
     "epoch": 1765456789012
   }
 }
@@ -61,10 +59,9 @@ The final response (the last chunk when streaming) then carries `kv_transfer_par
 
 | Field | Meaning |
 | --- | --- |
-| `deepest` | The deepest snapshot of this request the engine keeps cached when it finishes, including generated tokens. Position 0 and an empty id if none. Treat it as a hint: it can be evicted at any time. |
+| `deepest` | The deepest snapshot of this request the engine keeps cached when it finishes, including generated tokens. Position 0 and an empty id if none. It can be evicted at any time. |
 | `hit.hbm` | Prompt tokens found in this engine's prefix cache when the request was first scheduled. |
 | `hit.remote` | Prompt tokens a KV connector loaded on top of `hit.hbm`. |
-| `hit.hint_used` | `resolved`: the request resumed exactly at the hint. `deeper`: past it. `fallback`: before it, because the hinted snapshot is gone, the request may not read that far into the prefix cache (prompt logprobs, `skip_reading_prefix_cache`), or it finished before it was scheduled. `ignored`: the hint was invalid. Empty when the request sent position 0. A KV connector may also report `walked`. |
 | `epoch` | The engine's epoch when the request finished. |
 
-Without a KV connector, this is the only key in the response's `kv_transfer_params`. With one, the report sits next to the connector's own keys. In disaggregated prefill, send the hint to the prefill instance: its response carries the report, which the proxy must pass back to the router, since the decode instance gets no hint and returns none. A KV connector can return its own `snapshot` report, which replaces this one. For a streaming-input session, the hint and the hits are those of the first chunk.
+Without a KV connector, this is the only key in the response's `kv_transfer_params`. With one, the report sits next to the connector's own keys. In disaggregated prefill, ask the prefill instance: its response carries the report, which the proxy must pass back to the router. A KV connector can return its own `snapshot` report, which replaces this one. For a streaming-input session, the hits are those of the first chunk.

@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Snapshot layout, hint validation and the snapshot report a finished
-request returns in `kv_transfer_params`."""
+"""Snapshot layout and the snapshot report a finished request returns in
+`kv_transfer_params`."""
 
 import itertools
-from typing import Any
 
 import pytest
 
@@ -21,7 +20,6 @@ from vllm.v1.core.prefix_snapshot import (
     SnapshotLayout,
     SnapshotRequest,
     get_snapshot_layout,
-    parse_snapshot_hint,
     snapshot_id,
     snapshot_report,
 )
@@ -109,45 +107,22 @@ LAYOUT = SnapshotLayout(
 )
 
 
-@pytest.mark.parametrize(
-    ("hint", "expected"),
-    [
-        ({"position": 0}, (0, False)),
-        ({"position": 64}, (64, False)),
-        ({"position": 64, "epoch": 7}, (64, False)),
-        # 100 tokens: the engine computes the last one, so 96 is the deepest.
-        ({"position": 96}, (96, False)),
-        ({"position": 128}, (0, True)),
-        ({"position": 48}, (0, True)),
-        ({"position": 64, "epoch": 6}, (0, True)),
-        ({"position": -32}, (0, True)),
-        ({"position": True}, (0, True)),
-        ({"position": "64"}, (0, True)),
-        ({}, (0, True)),
-        (64, (0, True)),
-    ],
-)
-def test_invalid_hints_are_ignored(hint: Any, expected: tuple[int, bool]):
-    block_hashes = [bytes([i]) for i in range(100 // 16)]
-    state = parse_snapshot_hint({"snapshot_hint": hint}, block_hashes, 100, LAYOUT, 7)
-    assert state is not None
-    assert (state.hint, state.hint_ignored) == expected
-
-
-def test_no_report_unless_asked():
-    assert parse_snapshot_hint(None, [], 100, LAYOUT, 7) is None
-    assert parse_snapshot_hint({"do_remote_decode": True}, [], 100, LAYOUT, 7) is None
-
-
 _request_ids = itertools.count()
 
 
 def _finish(
-    scheduler: Scheduler, num_tokens: int, hint: Any = None, max_tokens: int = 2
+    scheduler: Scheduler,
+    num_tokens: int,
+    kv_transfer_params: dict | None = None,
+    max_tokens: int = 2,
 ) -> dict | None:
     """Run a request of `num_tokens` zeros that also generates zeros to the end;
     return its final `kv_transfer_params`."""
-    extra_args = None if hint is None else {"kv_transfer_params": hint}
+    extra_args = (
+        None
+        if kv_transfer_params is None
+        else {"kv_transfer_params": kv_transfer_params}
+    )
     (request,) = create_requests(
         num_requests=1,
         num_tokens=num_tokens,
@@ -171,10 +146,8 @@ def _finish(
                 return eco.kv_transfer_params
 
 
-def _report(
-    scheduler: Scheduler, num_tokens: int, hint: dict, max_tokens: int = 2
-) -> dict:
-    params = _finish(scheduler, num_tokens, hint, max_tokens)
+def _report(scheduler: Scheduler, num_tokens: int, max_tokens: int = 2) -> dict:
+    params = _finish(scheduler, num_tokens, {"snapshot": {}}, max_tokens)
     assert params is not None
     return params["snapshot"]
 
@@ -194,30 +167,18 @@ def test_finished_request_reports_its_snapshot():
     assert _finish(scheduler, 40) is None
 
     # 40 prompt and 2 output tokens: two full blocks are cached.
-    report = _report(scheduler, 40, {"snapshot_hint": {"position": 0}})
+    report = _report(scheduler, 40)
     assert report["epoch"] == epoch
-    assert report["hit"] == {"hbm": 32, "remote": 0, "hint_used": ""}
+    assert report["hit"] == {"hbm": 32, "remote": 0}
     assert report["deepest"]["position"] == 32
     assert report["deepest"]["snapshot_id"].startswith(layout.namespace + "/")
-
-    # Each 50-token request leaves three full blocks cached.
-    for position, hint_used in [
-        (48, "fallback"),
-        (48, "resolved"),
-        (16, "deeper"),
-        (40, "ignored"),
-    ]:
-        hint = {"snapshot_hint": {"position": position}}
-        report = _report(scheduler, 50, hint)
-        assert report["hit"]["hint_used"] == hint_used, position
 
     assert scheduler.reset_prefix_cache()
     new_epoch = _epoch(scheduler)
     assert new_epoch > epoch
-    stale = {"snapshot_hint": {"position": 32, "epoch": epoch}}
-    report = _report(scheduler, 50, stale)
+    report = _report(scheduler, 40)
     assert report["epoch"] == new_epoch
-    assert report["hit"] == {"hbm": 0, "remote": 0, "hint_used": "ignored"}
+    assert report["hit"] == {"hbm": 0, "remote": 0}
 
 
 @pytest.mark.parametrize("num_tokens", [40, 64])
@@ -233,10 +194,9 @@ def test_hybrid_deepest_covers_the_decode_crossed_state(num_tokens: int):
         prefix_cache_retention_interval=0,
     )
     assert _resolve(scheduler) is not None
-    hint = {"snapshot_hint": {"position": 0}}
-    deepest = _report(scheduler, num_tokens, hint, max_tokens=30)["deepest"]
+    deepest = _report(scheduler, num_tokens, max_tokens=30)["deepest"]
     # Prompt plus generated tokens; the state saved at 64 or 80 is cached.
-    hit = _report(scheduler, num_tokens + 40, hint)["hit"]
+    hit = _report(scheduler, num_tokens + 40)["hit"]
     assert deepest["position"] == hit["hbm"] > num_tokens
 
 
@@ -247,14 +207,14 @@ def test_report_rides_along_with_pd_params():
     assert _resolve(scheduler) is not None
     request = pd_utils.create_request(num_tokens=40, do_remote_decode=True)
     assert request.kv_transfer_params is not None
-    request.kv_transfer_params["snapshot_hint"] = {"position": 0}
+    request.kv_transfer_params["snapshot"] = {}
     scheduler.add_request(request)
     outputs = scheduler.update_from_output(
         scheduler.schedule(), pd_utils.create_model_runner_output(reqs=[request])
     )
     params = outputs[0].outputs[0].kv_transfer_params
     assert params is not None
-    assert params.pop("snapshot")["hit"] == {"hbm": 0, "remote": 0, "hint_used": ""}
+    assert params.pop("snapshot")["hit"] == {"hbm": 0, "remote": 0}
     assert params["do_remote_prefill"] is True
     assert params["remote_block_ids"]
 
@@ -270,6 +230,6 @@ def test_deepest_covers_the_resumed_prefix():
     """A hybrid request that resumed from a cached state and saved no new one
     still reports the state it resumed from."""
     block_hashes = [bytes([i]) for i in range(4)]
-    request = SnapshotRequest(hint=0, hint_ignored=False, num_hbm_tokens=32)
+    request = SnapshotRequest(num_hbm_tokens=32)
     report = snapshot_report(request, block_hashes, 0, LAYOUT, 7)
     assert report["deepest"] == {"position": 32, "snapshot_id": "ns/01"}
