@@ -224,7 +224,7 @@ async def _cached_tokens(client: httpx.AsyncClient, prompt: list[int]) -> int:
 @pytest.mark.asyncio
 @pytest.mark.skipif(
     envs.VLLM_USE_RUST_FRONTEND,
-    reason="The Rust frontend does not serve /snapshot/layout yet.",
+    reason="The Rust frontend does not serve the snapshot layout yet.",
 )
 @pytest.mark.parametrize(
     "server", [pytest.param((False, "snapshot"), id="snapshot")], indirect=True
@@ -238,7 +238,7 @@ async def test_snapshot_mode_resumes_from_the_deepest_state(
     async with httpx.AsyncClient(
         base_url=server.url_root, timeout=METRICS_TIMEOUT
     ) as client:
-        response = await client.get("/snapshot/layout")
+        response = await client.get("/inference/v1/snapshot/layout")
         response.raise_for_status()
         layout = response.json()
         assert layout["resume"] == "state"
@@ -265,7 +265,7 @@ def _image_turn(color: tuple[int, int, int], text: str) -> ChatCompletionMessage
 @pytest.mark.asyncio
 @pytest.mark.skipif(
     envs.VLLM_USE_RUST_FRONTEND,
-    reason="The Rust frontend does not serve /snapshot/layout yet.",
+    reason="The Rust frontend does not serve the snapshot layout yet.",
 )
 @pytest.mark.parametrize(
     "server", [pytest.param((False, "snapshot"), id="snapshot")], indirect=True
@@ -280,7 +280,7 @@ async def test_router_key_set_predicts_the_cache_hit(
     async with httpx.AsyncClient(
         base_url=server.url_root, timeout=METRICS_TIMEOUT
     ) as client:
-        layout = (await client.get("/snapshot/layout")).json()
+        layout = (await client.get("/inference/v1/snapshot/layout")).json()
         config = PrefixHashConfig(
             hash_algo=layout["hash_algo"],
             hash_block_size=layout["hash_block_size"],
