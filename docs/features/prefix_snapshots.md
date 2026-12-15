@@ -110,9 +110,11 @@ The keys are the block hashes (hex) at the positions the engine can resume from:
 
 The endpoint is served next to `/inference/v1/generate`: with `--enable-scale-out` (or `--tokens-only`), behind `--api-key`. It returns 404 when no engine keeps snapshot keys: only `--prefix-caching-mode snapshot` keeps them, with a hash algorithm other than `xxhash` and `xxhash_cbor`.
 
-The set is at most one pull interval old. A key that left the set after the pull can still look held, and one added since can be missed. Both cost a routing decision, never correctness: the engine matches every request against its own cache.
+The set is at most one pull interval old. A key that left the set after the pull can still look held, and one added since can be missed. On hybrid Mamba models that hit inside a block (`--prefix-match-unit`, decode context parallelism, or a hash block smaller than the Mamba block), a key can also be listed one engine step before the engine uses it. Both cost a routing decision, never correctness: the engine matches every request against its own cache.
 
-With a DFlash or DSpark drafter, whose layers keep a sliding window over the context KV, a listed key is usable only if the drafter's blocks in the window before it are also cached; the engine checks this at lookup. Without memory pressure every listed key keeps them, so the set stays exact. Under memory pressure a drafter block can be evicted while its key stays listed, so the predicted hit can be longer than the real one; the engine then reuses the shorter prefix it still holds.
+With a DFlash or DSpark drafter, whose layers keep a sliding window over the context KV, a hit also needs the drafter's KV in that window before the end of the request. A request computes drafter KV only near the end of each prefill chunk, so a key at a branch point (a shared system prompt followed by different user messages) is listed without it, and memory pressure can evict it. A request that ends within the drafter window past such a key then hits shorter than predicted; the engine reuses the shorter prefix it still holds.
+
+On sliding-window models without Mamba layers, the engine can also resume where no key is listed: after memory pressure drops a snapshot's window, a lookup can rebuild it from window blocks that other snapshots hold, and only then (or when a request saves the window there again) lists the key again. Until that lookup, the router underestimates the hit.
 
 ## 4. Per request: HBM and store hits
 

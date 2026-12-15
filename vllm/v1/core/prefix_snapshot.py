@@ -27,8 +27,15 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     resolve_none_hash_seed,
 )
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
+from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    FullAttentionManager,
+)
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroup,
+    get_reusable_prefix_length,
+)
 
 SnapshotResume = Literal["state", "kv_prefix"]
 
@@ -101,11 +108,7 @@ def get_snapshot_layout(
     if hash_fn in _NON_CRYPTO_HASH_FUNCTIONS:
         return None
     none_hash = BlockHash(hash_fn(resolve_none_hash_seed(hash_fn)))
-    resume: SnapshotResume = (
-        "kv_prefix"
-        if all(issubclass(g.manager_cls, FullAttentionManager) for g in groups)
-        else "state"
-    )
+    resume = snapshot_resume(groups)
     enable_tower_connector_lora = (
         vllm_config.lora_config is not None
         and vllm_config.lora_config.enable_tower_connector_lora
@@ -153,6 +156,23 @@ def get_snapshot_layout(
         resume=resume,
         enable_tower_connector_lora=enable_tower_connector_lora,
     )
+
+
+def is_window_group(group: KVCacheGroup) -> bool:
+    """Whether a prefix-cacheable group resumes from a window ending at the
+    position (sliding window, chunked local, Mamba state) rather than from
+    the KV of the whole prefix (full attention), whatever the window size.
+    A DFlash or DSpark drafter's window is read only before the request's end,
+    so its group is neither: a snapshot keeps no state for it."""
+    return not issubclass(
+        group.manager_cls, (FullAttentionManager, DFlashSlidingWindowManager)
+    )
+
+
+def snapshot_resume(groups: Sequence[KVCacheGroup]) -> SnapshotResume:
+    """`state` if a prefix-cacheable group is a window group, else
+    `kv_prefix`."""
+    return "state" if any(is_window_group(g) for g in groups) else "kv_prefix"
 
 
 def snapshot_id(
