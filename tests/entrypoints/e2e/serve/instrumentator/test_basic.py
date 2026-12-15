@@ -96,10 +96,21 @@ async def test_check_health(server: RemoteOpenAIServer):
 
 @pytest.mark.skipif(
     envs.VLLM_USE_RUST_FRONTEND,
-    reason="The Rust frontend does not serve /snapshot/layout yet.",
+    reason="The Rust frontend does not serve the snapshot layout yet.",
 )
+def test_snapshot_layout_needs_scale_out(server: RemoteOpenAIServer):
+    """The layout publishes `none_hash`, so a plain server must not serve it."""
+    response = requests.get(server.url_for("inference/v1/snapshot/layout"))
+    assert response.status_code == HTTPStatus.FORBIDDEN
+
+
+@pytest.mark.skipif(
+    envs.VLLM_USE_RUST_FRONTEND,
+    reason="The Rust frontend does not serve the snapshot layout yet.",
+)
+@pytest.mark.parametrize("server_args", [["--enable-scale-out"]], indirect=True)
 def test_snapshot_layout(server: RemoteOpenAIServer):
-    response = requests.get(server.url_for("snapshot/layout"))
+    response = requests.get(server.url_for("inference/v1/snapshot/layout"))
     response.raise_for_status()
     layout = response.json()
     assert layout["namespace"].startswith("vllm-")

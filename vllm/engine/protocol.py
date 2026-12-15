@@ -336,8 +336,9 @@ class EngineClient(ABC):
         raise NotImplementedError
 
     async def get_snapshot_layout(self) -> dict[str, Any] | None:
-        """The engine's snapshot layout and epoch (`GET /snapshot/layout`), or
-        None if it has no snapshots. With data parallelism, the first engine's."""
+        """The engine's snapshot layout and epoch
+        (`GET /inference/v1/snapshot/layout`), or None if it has no snapshots.
+        With data parallelism, the first engine's."""
         return None
 
     async def get_snapshot_keys(

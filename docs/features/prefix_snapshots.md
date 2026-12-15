@@ -7,8 +7,9 @@ A snapshot is a prompt prefix the engine can resume from without recomputing it.
 ## How a router uses them
 
 ```text
- vLLM server       GET /snapshot/layout        GET /inference/v1/snapshot/keys
-                   (once per engine)           (about once a second)
+ vLLM server     GET /inference/v1/             GET /inference/v1/
+                   snapshot/layout                 snapshot/keys
+                  (once per engine)            (about once a second)
                           |                              |
                           v                              v
  router            hash parameters             resumable keys per instance
@@ -18,15 +19,16 @@ A snapshot is a prompt prefix the engine can resume from without recomputing it.
                                          \---> all prompt hashes to the store  -> store tokens
 ```
 
-1. Read the hash parameters from `GET /snapshot/layout`, once per engine.
+1. Read the hash parameters from `GET /inference/v1/snapshot/layout`, once per engine.
 2. Compute the request's block hashes from its `/render` output.
 3. Keep each instance's set of resumable keys by pulling `GET /inference/v1/snapshot/keys` about once a second.
 4. Per request, the HBM hit on an instance is the deepest prompt block hash found in its set. The store hit comes from one read-only call to the store with all the prompt's block hashes.
 
-## 1. Hash parameters: `GET /snapshot/layout`
+## 1. Hash parameters: `GET /inference/v1/snapshot/layout`
 
 ```console
-$ curl http://localhost:8000/snapshot/layout
+$ curl -H "Authorization: Bearer $VLLM_API_KEY" \
+    http://localhost:8000/inference/v1/snapshot/layout
 {
   "namespace": "vllm-5f1c0d2a9e8b7c6d5e4f3a2b",
   "granularity": 16,
@@ -48,7 +50,7 @@ $ curl http://localhost:8000/snapshot/layout
 | `epoch` | Changes when the engine drops its cached prefixes: at startup, on a prefix-cache reset and when sleeping at level 1 or 2. With data parallelism behind one API server, it is the first engine's. |
 | `granularity`, `resume` | Informational. Snapshots sit at multiples of `granularity` tokens. `resume` is `kv_prefix` when every cached prefix is resumable and `state` when a recurrent or window state must also be saved (hybrid and sliding-window models). A router needs neither: the key set holds only resumable positions. |
 
-The server returns 404 when the engine has no snapshots: prefix caching is off and no KV connector is configured, no KV cache group is prefix cacheable, or the hash algorithm is `xxhash` or `xxhash_cbor`, whose `none_hash` must stay secret. The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) does not serve these endpoints yet.
+It is served next to `/inference/v1/generate`: with `--enable-scale-out` (or `--tokens-only`), behind `--api-key`, because `none_hash` lets a caller compute the server's block hashes. The server returns 404 when the engine has no snapshots: prefix caching is off and no KV connector is configured, no KV cache group is prefix cacheable, or the hash algorithm is `xxhash` or `xxhash_cbor`, whose `none_hash` must stay secret. The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) does not serve these endpoints yet.
 
 ## 2. Block hashes from a `/render` request
 
@@ -63,7 +65,8 @@ from vllm.entrypoints.scale_out.token_in_token_out.block_hashes import (
 from vllm.entrypoints.scale_out.token_in_token_out.protocol import GenerateRequest
 from vllm.v1.engine import PrefixHashConfig
 
-layout = requests.get(f"{url}/snapshot/layout").json()
+auth = {"Authorization": f"Bearer {api_key}"}
+layout = requests.get(f"{url}/inference/v1/snapshot/layout", headers=auth).json()
 config = PrefixHashConfig(
     hash_algo=layout["hash_algo"],
     hash_block_size=layout["hash_block_size"],
