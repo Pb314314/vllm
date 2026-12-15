@@ -158,7 +158,7 @@ Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemp
 | Full attention, including MLA, with one or several KV cache groups (e.g. EAGLE and MTP drafters) | yes |
 | Hybrid full attention + Mamba or Gated DeltaNet (e.g. Qwen3.5, Qwen3-Next) | yes |
 | Speculative decoding | yes |
-| Tensor, pipeline and data parallelism | yes (the index lives in the scheduler, one per engine core; run with tensor parallelism 2 and 4, decode context parallelism 2 and 4, and data parallelism 2; pipeline parallelism not yet run) |
+| Tensor, pipeline and data parallelism | yes (the index lives in the scheduler, one per engine core; run with tensor parallelism 2 and 4, pipeline parallelism 2, decode context parallelism 2 and 4, and data parallelism 2) |
 | No KV connector; `MooncakeStoreConnector` as `kv_both` or `kv_producer` | yes |
 | Disaggregated prefill, prefill instance: `NixlConnector` as `kv_producer`, or a `MultiConnector` of it and `MooncakeStoreConnector` | yes |
 | Disaggregated prefill, decode instance: `NixlConnector` as `kv_consumer` or `kv_both`, `MooncakeStoreConnector` as `kv_consumer` | no |
