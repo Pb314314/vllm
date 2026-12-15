@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
+
 import jinja2
 import pytest
 import torch
 
-from vllm.config import ModelConfig, VllmConfig
+from vllm.assets.image import ImageAsset
+from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs.engine import MultiModalInput
@@ -27,6 +30,7 @@ from vllm.renderers.hf import (
     resolve_chat_template_kwargs,
     safe_apply_chat_template,
 )
+from vllm.renderers.params import ChatParams
 from vllm.tokenizers import get_tokenizer
 
 from ..models.registry import HF_EXAMPLE_MODELS
@@ -1256,3 +1260,94 @@ class TestGranite20bFcSystemMessage:
             add_generation_prompt=True,
         )
         assert result.rstrip().endswith("ASSISTANT:")
+
+
+class TestSystemPromptBoundary:
+    """`render_chat` marks where leading system messages end, so hybrid models
+    save a prefix-cache state there from the first request on. The mark must be
+    where two chats sharing only the system prompt stop sharing tokens."""
+
+    SYSTEM = "You are a meticulous assistant. " * 40
+    # Qwen3.5's own template rejects images in system messages.
+    IMAGE_TEMPLATE = (
+        "{% for m in messages %}<|im_start|>{{ m.role }}\n"
+        "{% for c in m.content %}"
+        "{% if c.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>"
+        "{% else %}{{ c.text }}{% endif %}"
+        "{% endfor %}<|im_end|>\n{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+    )
+
+    @pytest.fixture(scope="class")
+    def renderer(self):
+        model_config = ModelConfig("Qwen/Qwen3.5-0.8B", max_model_len=8192)
+        cache_config = CacheConfig(enable_prefix_caching=True)
+        vllm_config = VllmConfig(model_config=model_config, cache_config=cache_config)
+        return HfRenderer(vllm_config, get_tokenizer("Qwen/Qwen3.5-0.8B"))
+
+    @staticmethod
+    def _render(renderer, *conversations, chat_params=None, is_async=False):
+        chat_params = chat_params or ChatParams()
+        if is_async:
+            _, inputs = asyncio.run(
+                renderer.render_chat_async(list(conversations), chat_params)
+            )
+        else:
+            _, inputs = renderer.render_chat(list(conversations), chat_params)
+        return inputs
+
+    @staticmethod
+    def _common_prefix_len(a: dict, b: dict) -> int:
+        a_ids, b_ids = a["prompt_token_ids"], b["prompt_token_ids"]
+        return next(i for i, (x, y) in enumerate(zip(a_ids, b_ids)) if x != y)
+
+    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+    @pytest.mark.parametrize("role", ["system", "developer"])
+    def test_marks_the_end_of_the_shared_system_prompt(self, renderer, role, is_async):
+        system: dict = {"role": role, "content": self.SYSTEM}
+        a, b = self._render(
+            renderer,
+            [system, {"role": "user", "content": "Name a prime."}],
+            [system, {"role": "user", "content": "Write a haiku."}],
+            is_async=is_async,
+        )
+        boundary = self._common_prefix_len(a, b)
+        assert boundary > 200
+        assert a["shared_prefix_boundary"] == b["shared_prefix_boundary"] == boundary
+
+    def test_no_mark_without_a_leading_system_message(self, renderer):
+        (inputs,) = self._render(
+            renderer,
+            [
+                {"role": "user", "content": self.SYSTEM},
+                {"role": "assistant", "content": "Understood."},
+                {"role": "user", "content": "Write a haiku."},
+            ],
+        )
+        assert "shared_prefix_boundary" not in inputs
+
+    @pytest.mark.parametrize("image_in", ["system", "user"])
+    def test_mark_is_in_expanded_coordinates(self, renderer, image_in):
+        """An image before the mark shifts it by its expansion; one after it
+        does not."""
+        image = {
+            "type": "image_pil",
+            "image_pil": ImageAsset("cherry_blossom").pil_image.resize((64, 64)),
+        }
+        text = {"type": "text", "text": self.SYSTEM}
+        system: dict = {
+            "role": "system",
+            "content": [image, text] if image_in == "system" else [text],
+        }
+        user = [{"type": "text", "text": "Name a prime."}]
+        a, b = self._render(
+            renderer,
+            [system, {"role": "user", "content": [image, *user]}],
+            [system, {"role": "user", "content": user}],
+            chat_params=ChatParams(chat_template=self.IMAGE_TEMPLATE),
+        )
+        placeholder = a["mm_placeholders"]["image"][0]
+        assert placeholder.length > 1
+        boundary = self._common_prefix_len(a, b)
+        assert (placeholder.offset < boundary) == (image_in == "system")
+        assert a["shared_prefix_boundary"] == boundary

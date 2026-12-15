@@ -385,3 +385,50 @@ def test_disabled_by_default():
     )
     request.shared_prefix_boundary = 2000
     assert Scheduler._mamba_block_aligned_split(stub, request, 8192) == 1536
+
+
+@pytest.mark.parametrize("shared_prefix_checkpoint", [True, False])
+def test_a_marked_system_prompt_end_is_resumable_from_the_second_request(
+    shared_prefix_checkpoint,
+):
+    """The renderer marks where a chat's system prompt ends. The first request
+    treats it as a junction, so the second one, sharing only the system prompt,
+    resumes at its last block boundary instead of recomputing it. Inside that
+    block full attention keeps no key once the first request fills it."""
+    block_size, hash_block_size = 512, 32
+    system = 2017
+
+    def second_hit(marked):
+        manager = _manager(
+            block_size,
+            hash_block_size,
+            shared_prefix_checkpoint=shared_prefix_checkpoint,
+        )
+        stub = _stub(manager, block_size, hash_block_size)
+        first = make_request(
+            "first",
+            PREFIX[:system] + [-1] * 583,
+            hash_block_size,
+            sha256,
+            num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
+        )
+        first.shared_prefix_boundary = system if marked else 0
+        _prefill(manager, stub, first)
+        return _sibling_hit(manager, system, [-2] * 583, hash_block_size)
+
+    assert second_hit(marked=False) == 0
+    assert second_hit(marked=True) == system // block_size * block_size
+
+
+def test_a_mark_is_ignored_without_a_mamba_group():
+    """Pure full attention resumes anywhere: the mark is dropped at lookup."""
+    init_none_hash(sha256)
+    manager = make_kv_cache_manager(
+        kv_cache_config=_make_hybrid_kv_cache_config(16, 1024, ["full"]),
+        max_model_len=1 << 20,
+        enable_caching=True,
+        hash_block_size=16,
+    )
+    request = make_request("r", PREFIX[:200], 16, sha256)
+    request.shared_prefix_boundary = 100
+    assert manager.get_computed_blocks(request)[2] == 0

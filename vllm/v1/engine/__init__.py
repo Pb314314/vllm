@@ -273,6 +273,9 @@ class EngineCoreRequest(
     # PrefixHashConfig, including any extra keys (LoRA, multimodal, cache salt).
     block_hashes: list[bytes] | None = None
 
+    # Where the renderer marked the end of a chat's system prompt; 0 if none.
+    shared_prefix_boundary: int = 0
+
     @property
     def params(self) -> SamplingParams | PoolingParams:
         """Return the processed params (sampling or pooling)."""

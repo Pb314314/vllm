@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import copy
+import json
 import time
 import weakref
 from abc import ABC, abstractmethod
@@ -52,6 +53,7 @@ from vllm.multimodal.registry import MultiModalTimingRegistry
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.hf import HfTokenizer, maybe_make_thread_pool
 from vllm.utils.async_utils import make_async
+from vllm.utils.cache import LRUCache
 from vllm.utils.counter import AtomicCounter
 from vllm.utils.mistral import is_mistral_tokenizer
 from vllm.utils.torch_utils import set_default_torch_num_threads
@@ -142,6 +144,7 @@ class BaseRenderer(ABC, Generic[_T]):
         self.chat_template_config = ChatTemplateConfig()
         self.mm_request_policy = MultiModalRequestPolicy()
         self.fingerprint_settings: RenderFingerprintSettings | None = None
+        self._system_prompt_tokens = LRUCache[tuple[str, ...], list[int]](256)
 
         # Background multimodal warmup task (a future returned by
         # _mm_executor) so it overlaps engine-core initialization while
@@ -1669,6 +1672,103 @@ class BaseRenderer(ABC, Generic[_T]):
             )
         )
 
+    def _system_prompt_messages(
+        self,
+        conversation: list["ChatCompletionMessageParam"],
+        chat_params: ChatParams,
+        tok_params: TokenizeParams,
+    ) -> tuple[tuple[str, ...], list["ChatCompletionMessageParam"]] | None:
+        """The cache key and messages that render `conversation` up to where its
+        leading system/developer messages end, or None if nothing to mark."""
+        if not (
+            self.config.cache_config.enable_prefix_caching
+            and self.model_config.is_hybrid
+        ):
+            return None
+        roles, n = ("system", "developer"), 0
+        while n < len(conversation) and conversation[n].get("role") in roles:
+            n += 1
+        if not 0 < n < len(conversation):
+            return None
+        # Some templates require a user turn; its header is shared as well.
+        messages: list[ChatCompletionMessageParam] = [
+            *conversation[:n],
+            {"role": "user", "content": ""},
+        ]
+        dumped = json.dumps(messages, sort_keys=True, default=str)
+        return (dumped, repr(chat_params), repr(tok_params)), messages
+
+    def _mark_system_prompt_end(
+        self, key: tuple[str, ...], eng_prompt: EngineInput
+    ) -> None:
+        """Set `shared_prefix_boundary` where `eng_prompt` stops matching the
+        cached system prompt tokens."""
+        if eng_prompt["type"] not in ("token", "multimodal"):
+            return
+        engine_input = cast(dict[str, Any], eng_prompt)
+        tokens = engine_input["prompt_token_ids"]
+        end = 0
+        for a, b in zip(self._system_prompt_tokens[key], tokens):
+            if a != b:
+                break
+            end += 1
+        if 0 < end < len(tokens):
+            engine_input["shared_prefix_boundary"] = end
+
+    def _mark_system_prompt_ends(
+        self,
+        conversations: Sequence[list["ChatCompletionMessageParam"]],
+        eng_prompts: Sequence[EngineInput],
+        chat_params: ChatParams,
+        tok_params: TokenizeParams,
+    ) -> None:
+        """Mark where each chat's leading system/developer messages end, so a
+        hybrid model saves a prefix-cache state there from its first request."""
+        for conversation, eng_prompt in zip(conversations, eng_prompts):
+            found = self._system_prompt_messages(conversation, chat_params, tok_params)
+            if found is None:
+                continue
+            key, messages = found
+            if key not in self._system_prompt_tokens:
+                system: Mapping[str, Any] = {}
+                try:
+                    _, prompt = self.render_messages(messages, chat_params)
+                    (tok_prompt,) = self.tokenize_prompts([prompt], tok_params)
+                    system = self.process_for_engine(
+                        tok_prompt, 0.0, skip_mm_cache=True, tok_params=tok_params
+                    )
+                except Exception:
+                    logger.debug("Cannot render the system prompt", exc_info=True)
+                self._system_prompt_tokens[key] = system.get("prompt_token_ids", [])
+            self._mark_system_prompt_end(key, eng_prompt)
+
+    async def _mark_system_prompt_ends_async(
+        self,
+        conversations: Sequence[list["ChatCompletionMessageParam"]],
+        eng_prompts: Sequence[EngineInput],
+        chat_params: ChatParams,
+        tok_params: TokenizeParams,
+    ) -> None:
+        for conversation, eng_prompt in zip(conversations, eng_prompts):
+            found = self._system_prompt_messages(conversation, chat_params, tok_params)
+            if found is None:
+                continue
+            key, messages = found
+            if key not in self._system_prompt_tokens:
+                system: Mapping[str, Any] = {}
+                try:
+                    _, prompt = await self.render_messages_async(messages, chat_params)
+                    (tok_prompt,) = await self.tokenize_prompts_async(
+                        [prompt], tok_params
+                    )
+                    system = await self.process_for_engine_async(
+                        tok_prompt, 0.0, skip_mm_cache=True, tok_params=tok_params
+                    )
+                except Exception:
+                    logger.debug("Cannot render the system prompt", exc_info=True)
+                self._system_prompt_tokens[key] = system.get("prompt_token_ids", [])
+            self._mark_system_prompt_end(key, eng_prompt)
+
     def render_chat(
         self,
         conversations: Sequence[list["ChatCompletionMessageParam"]],
@@ -1722,6 +1822,9 @@ class BaseRenderer(ABC, Generic[_T]):
             )
             for prompt in tok_prompts
         ]
+        self._mark_system_prompt_ends(
+            conversations, eng_prompts, chat_params, tok_params
+        )
 
         return out_conversations, eng_prompts
 
@@ -1780,6 +1883,9 @@ class BaseRenderer(ABC, Generic[_T]):
                 )
                 for p in tok_prompts
             )
+        )
+        await self._mark_system_prompt_ends_async(
+            conversations, eng_prompts, chat_params, tok_params
         )
 
         return out_conversations, eng_prompts

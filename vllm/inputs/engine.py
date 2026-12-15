@@ -29,6 +29,10 @@ class _InputOptions(TypedDict):
     cache_salt: NotRequired[str]
     """Optional cache salt to be used for prefix caching."""
 
+    shared_prefix_boundary: NotRequired[int]
+    """Where a chat's leading system/developer messages end, set by the
+    renderer so a hybrid model saves a prefix-cache state there."""
+
 
 class TokensInput(_InputOptions):
     """Represents token-based input to the engine."""

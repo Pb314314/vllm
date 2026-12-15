@@ -8,7 +8,7 @@ import sys
 import pytest
 
 from vllm.assets.video import VideoAsset
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
@@ -62,6 +62,7 @@ class _StubRenderer(BaseRenderer):
         self._chat_params_seen: list[ChatParams] = []
         self._eng_prompts: list = []
         self.tokenizer = None
+        self.config = VllmConfig(cache_config=CacheConfig(enable_prefix_caching=False))
         if model_config is not None:
             self.model_config = model_config
         # The dict `render_messages` hands back. The chat-path merge helper

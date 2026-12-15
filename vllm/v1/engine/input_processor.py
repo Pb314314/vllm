@@ -609,6 +609,7 @@ class InputProcessor:
             resumable=resumable,
             session_id=session_id,
             kv_hints=kv_hints,
+            shared_prefix_boundary=decoder_input.get("shared_prefix_boundary", 0),
         )
 
     def _validate_prompt_len(
