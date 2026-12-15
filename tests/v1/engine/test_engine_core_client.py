@@ -244,6 +244,26 @@ def test_dplb_weight_checksums_gather_every_engine():
     ]
 
 
+def test_dplb_snapshot_keys_ask_each_engine_since_its_own_version():
+    """GET /snapshot/keys keeps one change log per engine, so each DP rank is
+    asked from the version given for it, and a rank without one from scratch."""
+    client = _make_dplb_client(num_engines=3)
+
+    async def call_utility(method, *args, engine):
+        assert method == "get_snapshot_keys"
+        return {"rank": engine[0], "since": args[0]}
+
+    client._call_utility_async = call_utility  # type: ignore[method-assign]
+    assert asyncio.run(client.get_snapshot_keys_async({0: 7, 2: 3})) == {
+        0: {"rank": 0, "since": 7},
+        1: {"rank": 1, "since": -1},
+        2: {"rank": 2, "since": 3},
+    }
+    assert asyncio.run(client.get_snapshot_keys_async(5)) == {
+        rank: {"rank": rank, "since": 5} for rank in range(3)
+    }
+
+
 def test_dplb_late_interaction_sticky_routing():
     client = _make_dplb_client()
 
