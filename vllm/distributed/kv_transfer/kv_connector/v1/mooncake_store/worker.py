@@ -2959,10 +2959,7 @@ class MooncakeStoreWorker:
         positions = range(g, top + 1, g)
         if not positions:
             return positions, b""
-        if index.resume == "node":
-            positions = positions[: index.max_match_bytes // len(block_hashes[0])]
-        else:
-            positions = positions[-index.tail_window :]
+        positions = positions[-(index.max_match_bytes // len(block_hashes[0])) :]
         hbs = self._snapshot_layout.hash_block_size
         first, last = positions[0] // hbs - 1, positions[-1] // hbs
         return positions, b"".join(block_hashes[first : last : g // hbs])

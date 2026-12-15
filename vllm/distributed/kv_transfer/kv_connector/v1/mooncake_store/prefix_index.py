@@ -142,7 +142,6 @@ class MooncakePrefixIndex:
         self.sends_kind = hasattr(limits, "PREFIX_INDEX_NODE_KINDS")
         self.max_node_entries = getattr(limits, "PREFIX_INDEX_MAX_NODE_ENTRIES", 2048)
         self.max_match_bytes = getattr(limits, "PREFIX_INDEX_MAX_MATCH_BYTES", 8 << 20)
-        self.tail_window = getattr(limits, "PREFIX_INDEX_TAIL_WINDOW", 4096)
         self.max_commit_bytes = getattr(
             limits, "PREFIX_INDEX_MAX_COMMIT_BYTES", 16 << 20
         )
