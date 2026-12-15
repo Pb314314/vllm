@@ -3939,6 +3939,8 @@ class Scheduler(SchedulerInterface):
         return self.snapshot_layout.to_json(self.kv_cache_manager.prefix_cache_epoch)
 
     def get_snapshot_keys(self, since: int) -> dict[str, Any] | None:
+        if self.snapshot_layout is None:
+            return None
         return self.kv_cache_manager.get_snapshot_keys(since)
 
     def _connector_finished(

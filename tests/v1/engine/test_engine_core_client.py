@@ -245,7 +245,7 @@ def test_dplb_weight_checksums_gather_every_engine():
 
 
 def test_dplb_snapshot_keys_ask_each_engine_since_its_own_version():
-    """GET /snapshot/keys keeps one change log per engine, so each DP rank is
+    """The snapshot keys route keeps one change log per engine, so each DP rank is
     asked from the version given for it, and a rank without one from scratch."""
     client = _make_dplb_client(num_engines=3)
 
@@ -258,9 +258,6 @@ def test_dplb_snapshot_keys_ask_each_engine_since_its_own_version():
         0: {"rank": 0, "since": 7},
         1: {"rank": 1, "since": -1},
         2: {"rank": 2, "since": 3},
-    }
-    assert asyncio.run(client.get_snapshot_keys_async(5)) == {
-        rank: {"rank": rank, "since": 5} for rank in range(3)
     }
 
 

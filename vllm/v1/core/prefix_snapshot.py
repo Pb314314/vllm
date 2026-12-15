@@ -106,9 +106,13 @@ def get_snapshot_layout(
         if all(issubclass(g.manager_cls, FullAttentionManager) for g in groups)
         else "state"
     )
+    enable_tower_connector_lora = (
+        vllm_config.lora_config is not None
+        and vllm_config.lora_config.enable_tower_connector_lora
+    )
     model_config = vllm_config.model_config
     parallel_config = vllm_config.parallel_config
-    identity = {
+    identity: dict[str, Any] = {
         "model": model_config.model,
         "revision": model_config.revision,
         "quantization": model_config.quantization,
@@ -136,6 +140,8 @@ def get_snapshot_layout(
         ],
         "snapshot": [granularity, resume],
     }
+    if enable_tower_connector_lora:
+        identity["tower_connector_lora"] = True
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode())
     return SnapshotLayout(
         namespace="vllm-" + digest.hexdigest()[:24],
@@ -145,10 +151,7 @@ def get_snapshot_layout(
         none_hash=none_hash,
         lookahead=vllm_config.num_hash_lookahead_tokens,
         resume=resume,
-        enable_tower_connector_lora=(
-            vllm_config.lora_config is not None
-            and vllm_config.lora_config.enable_tower_connector_lora
-        ),
+        enable_tower_connector_lora=enable_tower_connector_lora,
     )
 
 
