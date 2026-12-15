@@ -370,14 +370,11 @@ class SnapshotIndex:
         position: int,
     ) -> None:
         """Pin the node a new request's local hit (`hit`, per group) ends at."""
-        node = self._hit_node(hit, position)
-        if node is None:
-            # A hybrid hit truncated below its windows: nothing to extend.
-            logger.debug("Snapshot hit of %s truncated; not committing", request_id)
-            self.reqs[request_id] = _ReqState(None, False, position)
-            return
         rs = self.reqs[request_id] = _ReqState(None, True, position)
-        self._move_pin(rs, node)
+        # None: a hybrid hit truncated below its windows (a connector load
+        # covers the rest); `commit` anchors the request's first snapshot.
+        if (node := self._hit_node(hit, position)) is not None:
+            self._move_pin(rs, node)
 
     def _hit_node(
         self, hit: Sequence[Sequence[KVCacheBlock]], position: int
@@ -552,10 +549,15 @@ class SnapshotIndex:
             key = self._key(request.block_hashes, p)
             node = self.nodes.get(key)
             if node is None:
-                if self.sub_block and not self._covered(tables, p, key):
-                    # No full-attention block is keyed at `p`, so no hit can
-                    # resume there now; block mode keeps the state for later.
+                if self.sub_block and not self._cover(request, tables, p):
                     continue
+                if rs.tip is None and rs.num_hit:
+                    # A truncated hit: extend the deepest snapshot on the
+                    # request's path, whose blocks other requests hold.
+                    anchor = self._deepest_on_path(request.block_hashes, p)
+                    if anchor is not None:
+                        self._move_pin(rs, anchor)
+                        pos0 = anchor.position
                 node = self._new_node(rs.tip, pos0, p, key, tables, windows.get(p))
                 if node is None:
                     rs.committing = False
@@ -577,23 +579,43 @@ class SnapshotIndex:
                 self._own(node, gid, block)
         self._log(node, True)
 
-    def _covered(
-        self, tables: Sequence[Sequence[KVCacheBlock]], position: int, key: BlockHash
+    def _cover(
+        self,
+        request: Request,
+        tables: Sequence[Sequence[KVCacheBlock]],
+        position: int,
     ) -> bool:
         """Whether, in every full-attention group where `position` ends inside
-        a block, the request's block there is keyed at `position` (main keys
-        the prompt's last hash boundary)."""
+        a block, the request's block there is keyed at `position`. Main keys
+        only the prompt's last hash boundary; a hybrid request's own block
+        gets the key of a state it saved inside it, so the state resumes
+        without waiting for another request to cache the whole block."""
+        key = self._key(request.block_hashes, position)
         for gid in self.kv_group_ids:
             bs = self.block_sizes[gid]
             if position % bs == 0:
                 continue
             table = tables[gid]
             idx = position // bs
-            if idx >= len(table) or make_block_hash_with_group_id(
-                key, gid
-            ) not in self._keys(table[idx]):
+            if idx >= len(table) or table[idx].is_null:
                 return False
+            if make_block_hash_with_group_id(key, gid) in self._keys(table[idx]):
+                continue
+            if not self.hybrid:
+                return False
+            self.pool.cache_partial_block(request, table[idx], position, gid, bs)
         return True
+
+    def _deepest_on_path(
+        self, block_hashes: Sequence[BlockHash], below: int
+    ) -> SnapshotNode | None:
+        """The deepest live node on the path of `block_hashes` before
+        `below`, resumable or not."""
+        for k in range((below - 1) // self.g, 0, -1):
+            node = self.nodes.get(self._key(block_hashes, k * self.g))
+            if node is not None:
+                return node
+        return None
 
     def _new_node(
         self,

@@ -771,11 +771,13 @@ def _hits(scheduler: Scheduler, prompts: list[list[int]]) -> list[int]:
 
 @pytest.mark.parametrize("dcp", [4, 8])
 @pytest.mark.parametrize("budget", ["block", "sub-block"])
-def test_kimi_hits_equal_block_mode(dcp: int, budget: str):
+def test_kimi_hits_at_least_block_mode(dcp: int, budget: str):
     """CPU simulation of Kimi-K3.1 at DCP, scaled down (16-token hash and KDA
     blocks, an MLA block of 16 x dcp tokens): multi-turn sessions without
-    memory pressure hit, request by request, as in block mode, which hits at
-    every hash block inside the MLA block."""
+    memory pressure hit, request by request, at least as deep as in block
+    mode, which hits at every hash block inside the MLA block. Deeper only at
+    a state saved inside an MLA block that block mode has not cached up to
+    it."""
     hits = {}
     for mode in ("block", "snapshot"):
         scheduler = _scheduler(_kimi_groups(), num_blocks=4096, mode=mode, dcp=dcp)
@@ -785,7 +787,7 @@ def test_kimi_hits_equal_block_mode(dcp: int, budget: str):
         )
         prompts = _sessions(random.Random(0), 60, 300, 200, 1500)
         hits[mode] = _hits(scheduler, prompts)
-    assert hits["snapshot"] == hits["block"]
+    assert all(s >= b for s, b in zip(hits["snapshot"], hits["block"]))
     # Most hits end inside an MLA block.
     assert sum(h % (BS * dcp) != 0 for h in hits["block"]) > len(hits["block"]) // 2
 
@@ -816,6 +818,25 @@ def test_tail_block_shared_with_a_deeper_snapshot():
     assert make_block_hash_with_group_id(n32.key, 3) in index._keys(block)
     assert _eviction_order(scheduler, {n32: "32", n64: "64"}) == ["32", "64"]
     assert not _hashed(scheduler)
+
+
+@pytest.mark.parametrize("dcp", [2, 4])
+def test_state_inside_a_full_attention_block_is_kept(dcp: int):
+    """Kimi's layout at DCP: a 48-token prompt saves a state at 48, inside an
+    MLA block that main keys only at the prompt's reusable boundary (32).
+    Snapshot mode keys the request's block at 48 too, so the state resumes
+    at once; block mode hits it only after a longer prompt caches the whole
+    block, and then both modes hit it."""
+    prompt = list(range(1000, 1200))
+    probes = [prompt[:48] + [5] * 20, prompt[:150] + [5] * 20]
+    hits = {}
+    for mode in ("block", "snapshot"):
+        scheduler = _scheduler(_kimi_groups(), num_blocks=4096, mode=mode, dcp=dcp)
+        _run(scheduler, _request(prompt[:48], max_tokens=2))
+        first = _hit(scheduler, probes[0])
+        _run(scheduler, _request(prompt, max_tokens=2))
+        hits[mode] = [first, _hit(scheduler, probes[1])]
+    assert hits == {"block": [32, 48], "snapshot": [48, 48]}
 
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
@@ -884,8 +905,9 @@ def test_external_load_after_a_truncated_hit(hybrid: bool):
     """A connector load supersedes the last 16 tokens of a 64-token local hit
     under memory pressure. Full attention pins the node at the cut before the
     load allocates, so making room evicts the untouched 64 and never the cut;
-    the request then extends the chain from the cut. A hybrid cut has no
-    state, so the request commits nothing."""
+    the request then extends the chain from the cut. A hybrid cut pins
+    nothing, so making room drops the 64 and uncaches the hit: the request
+    has no snapshot to extend and commits nothing."""
     groups = [_fa_group(), _mamba_group()] if hybrid else [_fa_group()]
     scheduler = _scheduler(groups, num_blocks=24)
     manager = scheduler.kv_cache_manager
@@ -914,7 +936,7 @@ def test_external_load_after_a_truncated_hit(hybrid: bool):
     assert not hit_node.alive
     state = index.reqs[request.request_id]
     if hybrid:
-        assert state.tip is None and not state.committing
+        assert state.tip is None
     else:
         # The request re-created 64 from its loaded block and added 80.
         assert cut_node is not None and cut_node.alive
@@ -1385,10 +1407,14 @@ class _HybridMockKVConnector(pd_utils.MockKVConnector, SupportsHMA):
         return False, None
 
 
-def _load_scheduler(hybrid: bool, mode: str, policy: str = "recompute") -> Scheduler:
+def _load_scheduler(
+    hybrid: bool, mode: str, policy: str = "recompute", **kwargs
+) -> Scheduler:
+    kwargs.setdefault(
+        "groups", [_fa_group(), _mamba_group()] if hybrid else [_fa_group()]
+    )
+    kwargs.setdefault("num_blocks", 32)
     scheduler = _scheduler(
-        [_fa_group(), _mamba_group()] if hybrid else [_fa_group()],
-        num_blocks=32,
         mode=mode,
         kv_transfer_config=KVTransferConfig(
             kv_connector=_HybridMockKVConnector.__name__,
@@ -1397,6 +1423,7 @@ def _load_scheduler(hybrid: bool, mode: str, policy: str = "recompute") -> Sched
             kv_load_failure_policy=policy,
             kv_connector_extra_config={"matched_tokens": 0, "is_async": False},
         ),
+        **kwargs,
     )
     return scheduler
 
@@ -1458,6 +1485,30 @@ def test_async_load_extends_the_local_hit(hybrid: bool, mode: str):
     forks = [_hit(scheduler, tokens[:p] + [9999] * 20) for p in (32, 48, 64, 80)]
     assert forks == ([32] * 4 if hybrid else [32, 48, 64, 80])
     assert _hit(scheduler, tokens + [7, 7, 1]) == 96
+
+
+@pytest.mark.parametrize(("layout", "dcp"), [("kimi", 2), ("mamba32", 1)])
+def test_load_past_a_cut_sub_block_hit_is_indexed(layout: str, dcp: int):
+    """A 48-token local hit ends inside a 32-token block (Kimi's MLA block at
+    DCP 2, or the Mamba block), so a longer connector load cuts it to 32,
+    where no snapshot sits. The request still indexes what it loads and
+    computes, from the snapshot at 48, so its next turn hits all of it, as in
+    block mode."""
+    prompt = list(range(50))
+    tokens = prompt[:48] + list(range(500, 620))
+    hits = {}
+    for mode in ("block", "snapshot"):
+        scheduler = _load_scheduler(
+            True, mode, groups=LAYOUTS[layout](), num_blocks=4000, dcp=dcp
+        )
+        hbs = _hash_block_size(scheduler)
+        _run(scheduler, _request(prompt, hash_block_size=hbs))
+        request = _request(tokens, max_tokens=3, hash_block_size=hbs)
+        _start_load(scheduler, request, 64)
+        _step(scheduler, finished_recving={request.request_id})
+        _drain(scheduler)
+        hits[mode] = _hit(scheduler, tokens + [7] * 3 + list(range(900, 920)))
+    assert hits == {"block": 160, "snapshot": 160}
 
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
