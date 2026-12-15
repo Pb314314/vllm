@@ -1,20 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Prompt block hashes of a token-in request, computed as the engine does.
+"""Prompt block hashes of a `/render` request, for routers.
 
-A router that wants to know which prefix of a request is cached needs the
-request's block hashes. This module computes them from the request that
-`/render` returns (`token_ids`, `features` and `cache_salt`), so the router
-never runs the tokenizer or the multimodal processor. It builds the
-`EngineCoreRequest` the frontend would send, passes it through the engine's
-msgpack transport, and runs the engine's own block hasher on the decoded
-`Request`, so the hashes are the multiprocess engine's by construction rather
-than by reimplementation.
-
-The hashes match those of `/inference/v1/generate` for the same request, and
-those of `/v1/chat/completions` when the render and API servers share the model
-id and multimodal flags. They are for matching only: never send them to the
-engine as `EngineCoreRequest.block_hashes`, which it trusts as given.
+They are computed by the engine's own transport and block hasher, so they are
+the engine's by construction. They are for matching only: never send them to
+the engine as `EngineCoreRequest.block_hashes`, which it trusts as given.
 """
 
 import numpy as np
@@ -22,13 +12,8 @@ import numpy as np
 from vllm.entrypoints.scale_out.token_in_token_out.mm_features import (
     rebuild_mm_placeholders,
 )
-from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
-    GenerateRequest,
-    MultiModalFeatures,
-)
+from vllm.entrypoints.scale_out.token_in_token_out.protocol import GenerateRequest
 from vllm.lora.request import LoRARequest
-from vllm.multimodal.inputs import MultiModalFeatureSpec
-from vllm.multimodal.utils import argsort_mm_positions
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.core.kv_cache_utils import (
@@ -37,34 +22,9 @@ from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
 )
 from vllm.v1.engine import EngineCoreRequest, PrefixHashConfig
-from vllm.v1.engine.input_processor import get_mm_identifier
+from vllm.v1.engine.input_processor import build_mm_features
 from vllm.v1.request import Request
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
-
-
-def _mm_features(
-    features: MultiModalFeatures,
-    lora_request: LoRARequest | None,
-    enable_tower_connector_lora: bool,
-) -> list[MultiModalFeatureSpec]:
-    """The engine's `mm_features` for `features`, sorted by offset as
-    `InputProcessor` sorts them."""
-    mm_placeholders = rebuild_mm_placeholders(features.mm_placeholders)
-    mm_features = []
-    for modality, idx in argsort_mm_positions(mm_placeholders):
-        mm_hash = features.mm_hashes[modality][idx]
-        mm_features.append(
-            MultiModalFeatureSpec(
-                data=None,
-                modality=modality,
-                identifier=get_mm_identifier(
-                    mm_hash, lora_request, enable_tower_connector_lora
-                ),
-                mm_position=mm_placeholders[modality][idx],
-                mm_hash=mm_hash,
-            )
-        )
-    return mm_features
 
 
 def prompt_block_hashes(
@@ -110,7 +70,13 @@ def prompt_block_hashes(
         request_id="",
         prompt_token_ids=np.asarray(request.token_ids, dtype=np.int32),
         mm_features=(
-            _mm_features(features, lora_request, enable_tower_connector_lora)
+            build_mm_features(
+                features.mm_hashes,
+                rebuild_mm_placeholders(features.mm_placeholders),
+                {m: [None] * len(h) for m, h in features.mm_hashes.items()},
+                lora_request,
+                enable_tower_connector_lora,
+            )
             if features is not None
             else None
         ),

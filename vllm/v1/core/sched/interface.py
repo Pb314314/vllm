@@ -295,12 +295,11 @@ class SchedulerInterface(ABC):
         return None
 
     def get_snapshot_layout(self) -> dict[str, Any] | None:
-        """The `GET /snapshot/layout` body, or None if the engine has no
+        """The `GET /inference/v1/snapshot/layout` body, or None if the engine has no
         snapshots (see `get_snapshot_layout` in `vllm.v1.core.prefix_snapshot`)."""
         return None
 
     def get_snapshot_keys(self, since: int) -> dict[str, Any] | None:
-        """This engine's part of `GET /inference/v1/snapshot/keys`: resumable
-        keys added and removed since version `since`, or None if the engine has
-        no snapshot keys."""
+        """This engine's part of `EngineClient.get_snapshot_keys`; a negative
+        `since` asks for the whole set."""
         return None

@@ -6,7 +6,7 @@ A snapshot at position `m` is the first `m` tokens of a request, at a position
 the engine can resume from. Its id is the namespace plus the chained block hash
 that ends at `m`, so the engine, a router and a remote KV store each compute
 the same id from the prompt alone. A router reads the parameters it needs
-from `GET /snapshot/layout`.
+from `GET /inference/v1/snapshot/layout`.
 
 With hash lookahead `L > 0` (MTP drafters), the block hash ending at `m` also
 covers tokens `[m, m + L)` (see `get_request_block_hasher`), so an id names
@@ -58,7 +58,7 @@ class SnapshotLayout:
     enable_tower_connector_lora: bool = False
 
     def to_json(self, epoch: int) -> dict[str, Any]:
-        """The `GET /snapshot/layout` body."""
+        """The `GET /inference/v1/snapshot/layout` body."""
         return {
             "namespace": self.namespace,
             "granularity": self.granularity,
@@ -141,7 +141,7 @@ def get_snapshot_layout(
         "snapshot": [granularity, resume],
     }
     if enable_tower_connector_lora:
-        identity["tower_connector_lora"] = True
+        identity["enable_tower_connector_lora"] = True
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode())
     return SnapshotLayout(
         namespace="vllm-" + digest.hexdigest()[:24],
