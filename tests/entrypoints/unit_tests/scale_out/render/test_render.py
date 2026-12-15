@@ -33,6 +33,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
 )
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import create_json_response
+from vllm.lora.request import LoRARequest
 from vllm.renderers import BaseRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import ChatTemplateConfig
@@ -98,6 +99,8 @@ def _build_serving_render(monkeypatch: pytest.MonkeyPatch) -> ServingRender:
         renderer
     )
     serving.online_renderer.parser = None
+    serving.models = MagicMock(lora_requests={})
+    serving.models.is_base_model.return_value = True
     monkeypatch.setattr(serving, "_check_model", AsyncMock(return_value=None))
     return serving
 
@@ -310,6 +313,32 @@ async def test_render_chat_hoists_transfer_params_out_of_extra_args(
     assert response.kv_transfer_params == {"do_remote_prefill": True}
     assert response.ec_transfer_params == {"remote": True}
     assert response.sampling_params.extra_args == {"foo": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.skip_global_cleanup
+async def test_render_chat_names_the_default_multimodal_lora(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Chat completions apply a `--default-mm-loras` adapter when the messages
+    hold that modality; generate sees no messages, so render must name it."""
+    serving = _build_serving_render(monkeypatch)
+    serving.models.lora_requests = {
+        "image": LoRARequest(lora_name="image", lora_int_id=1, lora_path="/l/image")
+    }
+    monkeypatch.setattr(
+        serving.online_renderer,
+        "render_chat",
+        AsyncMock(return_value=([], [{"prompt_token_ids": [7, 8, 9]}])),
+    )
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,"}}
+    text = {"type": "text", "text": "Describe it."}
+    for content, model in (([image, text], "image"), ([text], MODEL_NAME)):
+        request = ChatCompletionRequest(
+            model=MODEL_NAME, messages=[{"role": "user", "content": content}]
+        )
+        response = await serving.render_chat_request(request)
+        assert response.model == model
 
 
 @pytest.mark.asyncio
