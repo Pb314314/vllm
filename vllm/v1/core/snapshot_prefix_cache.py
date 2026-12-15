@@ -23,6 +23,7 @@ which repairs the node from another cached copy or drops it and its subtree.
 import itertools
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from typing import Any
 
 from vllm.logger import init_logger
 from vllm.utils.math_utils import round_down
@@ -1111,7 +1112,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             blocks.extend(manager.pop_blocks_for_free(request.request_id))
         return blocks
 
-    def get_snapshot_keys(self, since: int) -> dict:
+    def get_snapshot_keys(self, since: int) -> dict[str, Any]:
         return self.index.keys_since(since)
 
     def reset_prefix_cache(self) -> bool:
