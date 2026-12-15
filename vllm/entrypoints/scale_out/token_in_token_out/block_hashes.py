@@ -17,13 +17,8 @@ id and multimodal flags. They are for matching only: never send them to the
 engine as `EngineCoreRequest.block_hashes`, which it trusts as given.
 """
 
-from collections.abc import Callable
-from typing import Any
-
 import numpy as np
 
-import vllm.v1.core.kv_cache_utils as kv_cache_utils
-from vllm.config.utils import hash_factors
 from vllm.entrypoints.scale_out.token_in_token_out.mm_features import (
     rebuild_mm_placeholders,
 )
@@ -38,6 +33,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.core.kv_cache_utils import BlockHash, get_request_block_hasher
 from vllm.v1.engine import EngineCoreRequest, PrefixHashConfig
+from vllm.v1.engine.input_processor import get_mm_identifier
 from vllm.v1.request import Request
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
@@ -51,51 +47,24 @@ def _mm_features(
     lora_request: LoRARequest | None,
     enable_tower_connector_lora: bool,
 ) -> list[MultiModalFeatureSpec]:
-    """The engine's `mm_features` for `features`: sorted by offset as
-    `InputProcessor` sorts them, with `InputProcessor._get_mm_identifier`'s
-    identifier rule."""
+    """The engine's `mm_features` for `features`, sorted by offset as
+    `InputProcessor` sorts them."""
     mm_placeholders = rebuild_mm_placeholders(features.mm_placeholders)
     mm_features = []
     for modality, idx in argsort_mm_positions(mm_placeholders):
         mm_hash = features.mm_hashes[modality][idx]
-        identifier = mm_hash
-        if enable_tower_connector_lora and lora_request is not None:
-            adapter_hash = hash_factors(
-                {
-                    "lora_name": lora_request.lora_name,
-                    "lora_path": lora_request.lora_path,
-                }
-            )
-            identifier = f"{adapter_hash}:{mm_hash}"
         mm_features.append(
             MultiModalFeatureSpec(
                 data=None,
                 modality=modality,
-                identifier=identifier,
+                identifier=get_mm_identifier(
+                    mm_hash, lora_request, enable_tower_connector_lora
+                ),
                 mm_position=mm_placeholders[modality][idx],
                 mm_hash=mm_hash,
             )
         )
     return mm_features
-
-
-def _with_first_parent(
-    hash_fn: Callable[[Any], bytes], none_hash: bytes
-) -> Callable[[Any], bytes]:
-    """`hash_fn` with `none_hash` as the parent of the first block, which the
-    block hasher always hashes first. This process's `NONE_HASH` is left
-    alone, so engines with other seeds or algorithms can be hashed side by
-    side, and an engine running in this process is not disturbed."""
-    first = True
-
-    def hash_with_none_hash(key: tuple[Any, ...]) -> bytes:
-        nonlocal first
-        if first:
-            first = False
-            key = (BlockHash(none_hash), *key[1:])
-        return hash_fn(key)
-
-    return hash_with_none_hash
 
 
 def prompt_block_hashes(
@@ -135,11 +104,6 @@ def prompt_block_hashes(
         raise ValueError(
             "content_parts are expanded by the server; hash the rendered request."
         )
-    hash_fn = get_hash_fn_by_name(config.hash_algo)
-    if getattr(kv_cache_utils, "NONE_HASH", None) is None:
-        # The block hasher reads it; `_with_first_parent` replaces its value.
-        kv_cache_utils.init_none_hash(hash_fn)
-
     features = request.features
     engine_core_request = EngineCoreRequest(
         request_id="",
@@ -166,7 +130,8 @@ def prompt_block_hashes(
         engine_core_request,
         get_request_block_hasher(
             config.hash_block_size,
-            _with_first_parent(hash_fn, config.none_hash),
+            get_hash_fn_by_name(config.hash_algo),
             config.num_lookahead_tokens,
+            BlockHash(config.none_hash),
         ),
     ).block_hashes
