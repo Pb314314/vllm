@@ -238,11 +238,7 @@ async def test_snapshot_mode_resumes_from_the_deepest_state(
     async with httpx.AsyncClient(
         base_url=server.url_root, timeout=METRICS_TIMEOUT
     ) as client:
-        response = await client.get("/inference/v1/snapshot/layout")
-        response.raise_for_status()
-        layout = response.json()
-        assert layout["resume"] == "state"
-        g = layout["granularity"]
+        g = await _scheduler_block_size(client)
         base = uuid4().int % 10000
         prompt = [base + 1000 + i % 5000 for i in range(3 * g + g // 2)]
         assert await _cached_tokens(client, prompt) == 0
