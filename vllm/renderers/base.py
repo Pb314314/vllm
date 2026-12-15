@@ -1718,7 +1718,7 @@ class BaseRenderer(ABC, Generic[_T]):
         system_tokens: list[int] | None = None,
     ) -> bool:
         """Set `shared_prefix_boundary` where `eng_prompt` stops matching
-        `system_tokens`, and cache that end under `key`. Without
+        `system_tokens`, and cache that end under `key` if it is one. Without
         `system_tokens`, use the cached end; return False if there is none or
         `eng_prompt` does not start with the tokens it was cached for."""
         engine_input = cast(dict[str, Any], eng_prompt)
@@ -1737,9 +1737,13 @@ class BaseRenderer(ABC, Generic[_T]):
                 if a != b:
                     break
                 end += 1
+        if not 0 < end < len(tokens):
+            return True
+        if system_tokens is not None:
+            # A left-truncated prompt, or one that stops inside the system
+            # prompt, diverges early; later prompts would trust that end.
             self._system_prompt_ends[key] = (end, hash(tuple(tokens[:end])))
-        if 0 < end < len(tokens):
-            engine_input["shared_prefix_boundary"] = end
+        engine_input["shared_prefix_boundary"] = end
         return True
 
     def _mark_system_prompt_ends(

@@ -1401,3 +1401,24 @@ class TestSystemPromptBoundary:
                 chat_params=ChatParams(chat_template=template),
             )
             assert a["shared_prefix_boundary"] == self._common_prefix_len(a, b) > 100
+
+    def test_a_truncated_prompt_does_not_hide_the_mark_from_later_chats(self, renderer):
+        """A left-truncated prompt no longer starts with the system prompt, so
+        it shows no system prompt end to cache for the chats after it."""
+        system = {"role": "system", "content": "Stay on topic. " * 40}
+        tok_params = TokenizeParams(
+            8192, 16, truncate_prompt_tokens=200, truncation_side="left"
+        )
+        (truncated,) = self._render(
+            renderer,
+            [system, {"role": "user", "content": "word " * 400}],
+            tok_params=tok_params,
+        )
+        assert "shared_prefix_boundary" not in truncated
+        a, b = self._render(
+            renderer,
+            [system, {"role": "user", "content": "Name a prime."}],
+            [system, {"role": "user", "content": "Write a haiku."}],
+            tok_params=tok_params,
+        )
+        assert a["shared_prefix_boundary"] == self._common_prefix_len(a, b) > 100

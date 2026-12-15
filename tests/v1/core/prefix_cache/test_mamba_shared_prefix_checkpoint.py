@@ -13,15 +13,20 @@ drives the real `Scheduler._mamba_block_aligned_split` and the real
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from tests.v1.core.test_prefix_caching import (
     _make_hybrid_kv_cache_config,
     make_kv_cache_manager,
     make_request,
 )
+from tests.v1.core.utils import MockKVConfig, create_scheduler, mamba_layer
+from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.outputs import ModelRunnerOutput
 
 PREFIX = list(range(1, 20_001))
 
@@ -477,3 +482,109 @@ def test_a_mark_is_ignored_without_a_mamba_group():
     request = make_request("r", PREFIX[:200], 16, sha256)
     request.marked_prefix_boundary = 100
     assert manager.get_marked_prefix_boundary(request) == 0
+
+
+# --------------------------------------------------------------------------
+# The mark through the real `Scheduler.schedule()`
+
+SCHED_BLOCK = 64
+
+
+def _marked_scheduler(**kwargs):
+    init_none_hash(sha256)
+    spec = MambaSpec(block_size=SCHED_BLOCK, shapes=((1, 1),), dtypes=(torch.float32,))
+    return create_scheduler(
+        **kwargs,
+        max_num_batched_tokens=2048,
+        max_model_len=2048,
+        block_size=SCHED_BLOCK,
+        enable_prefix_caching=True,
+        mamba_layer_config=mamba_layer(
+            spec, enable_prefix_caching=True, num_speculative_blocks=0
+        ),
+    )
+
+
+def _scheduled_hits(scheduler, chats) -> list[int]:
+    """Run each `(tokens, mark)` chat to its first token, one after another;
+    return the prefix-cache hit each was scheduled with."""
+    hits = []
+    for i, (tokens, mark) in enumerate(chats):
+        request = make_request(
+            f"chat{i}",
+            tokens,
+            SCHED_BLOCK,
+            sha256,
+            sampling_params=SamplingParams(max_tokens=1),
+        )
+        request.marked_prefix_boundary = mark
+        scheduler.add_request(request)
+        while not request.is_finished():
+            out = scheduler.schedule()
+            hits += [new.num_computed_tokens for new in out.scheduled_new_reqs]
+            sampled = [7] if request.num_computed_tokens >= len(tokens) else []
+            scheduler.update_from_output(
+                out,
+                ModelRunnerOutput(
+                    req_ids=[request.request_id], sampled_token_ids=[sampled]
+                ),
+            )
+    return hits
+
+
+def test_scheduler_saves_a_state_at_the_marked_system_prompt_end():
+    """The second chat sharing only the marked system prompt resumes at its
+    last block boundary; unmarked, it has nothing to resume from."""
+    system = 4 * SCHED_BLOCK + 40
+
+    def hits(marked):
+        chats = [(PREFIX[:system] + [-i] * 100, system * marked) for i in (1, 2)]
+        return _scheduled_hits(_marked_scheduler(), chats)
+
+    assert hits(marked=False) == [0, 0]
+    assert hits(marked=True) == [0, 4 * SCHED_BLOCK]
+
+
+def test_scheduler_keeps_an_observed_junction_over_the_mark():
+    """Chats share a system prompt head and each has its own system tail. The
+    second finds the head as a junction and saves a state there; the mark at
+    its own system end must not replace it, or the third chat misses."""
+    head, system = 2 * SCHED_BLOCK, 4 * SCHED_BLOCK + 40
+
+    def hits(marked):
+        chats = [
+            (
+                PREFIX[:head]
+                + [i * 100_000 + t for t in range(system - head)]
+                + [-i] * 100,
+                system * marked,
+            )
+            for i in (1, 2, 3)
+        ]
+        return _scheduled_hits(_marked_scheduler(), chats)
+
+    assert hits(marked=False) == [0, 0, head]
+    assert hits(marked=True) == [0, 0, head]
+
+
+def test_scheduler_keeps_a_connector_junction_over_the_mark():
+    """A KV connector compares its junction with the local lookup's only, and
+    the mark does not replace the junction it registers."""
+    scheduler = _marked_scheduler(
+        use_kv_connector=MockKVConfig(matched_tokens=0, is_async=False)
+    )
+    seen = []
+
+    def get_num_new_matched_tokens(request, num_computed_tokens):
+        seen.append(request.shared_prefix_boundary)
+        request.shared_prefix_boundary = SCHED_BLOCK
+        return 0, False
+
+    scheduler.connector.get_num_new_matched_tokens = get_num_new_matched_tokens
+    request = make_request("r", PREFIX[:400], SCHED_BLOCK, sha256)
+    request.marked_prefix_boundary = 300
+    scheduler.add_request(request)
+    out = scheduler.schedule()
+    assert seen == [0]
+    assert request.shared_prefix_boundary == SCHED_BLOCK
+    assert out.num_scheduled_tokens["r"] == SCHED_BLOCK
