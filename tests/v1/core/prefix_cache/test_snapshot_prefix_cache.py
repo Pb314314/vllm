@@ -950,6 +950,19 @@ def test_keys_since_replays_to_the_resumable_set(layout: str):
     assert held
 
 
+def test_keys_since_a_previous_process_is_full():
+    """A version from an engine that ran before this one, even one past this
+    engine's first changes, gets the full set rather than a delta."""
+    old = _scheduler(LAYOUTS["fa"](), num_blocks=24)
+    _run(old, *(_request(list(range(i, i + 40))) for i in range(0, 200, 50)))
+    stale = _index(old).version
+    scheduler = _scheduler(LAYOUTS["fa"](), num_blocks=24)
+    _run(scheduler, _request(list(range(40))))
+    coordinator = scheduler.kv_cache_manager.coordinator
+    assert isinstance(coordinator, SnapshotKVCacheCoordinator)
+    assert coordinator.get_snapshot_keys(stale)["full"]
+
+
 def test_reset_clears_the_index_only_when_the_pool_resets():
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=64)
     index = _index(scheduler)

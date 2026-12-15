@@ -21,6 +21,7 @@ which repairs the node from another cached copy or drops it and its subtree.
 """
 
 import itertools
+import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any
@@ -178,12 +179,14 @@ class SnapshotIndex:
         ] = []
         # Changes to the set of resumable snapshot keys, for routers that pull
         # them (`keys_since`): (version, added, key), bounded.
-        self.version = 0
+        # Starts past any earlier process's versions (microseconds), so a
+        # router's version from before a restart gets the full set.
+        self.version = time.time_ns() // 1000
         self.changes: deque[tuple[int, bool, BlockHash]] = deque(
             maxlen=2 * block_pool.num_gpu_blocks + 1024
         )
         # Versions up to here are no longer in `changes`.
-        self.changes_floor = 0
+        self.changes_floor = self.version
 
     def _key(self, block_hashes: Sequence[BlockHash], position: int) -> BlockHash:
         return block_hashes[position // self.hash_block_size - 1]
