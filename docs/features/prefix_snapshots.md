@@ -84,7 +84,7 @@ It builds the request the frontend would send, passes it through the engine's ow
 - Pass `lora_request` with the adapter the serving path resolves for the request: the one named by `model`, whose path `/v1/models` lists as `root`. `/v1/chat/completions` also applies a `--default-mm-loras` adapter when the messages contain that modality; `/render` followed by generate does not.
 - Requests with `content_parts` (media the server expands itself) cannot be hashed outside the engine; the function raises.
 - The hashes are for matching only. Never send them to the engine as `EngineCoreRequest.block_hashes`.
-- The cost grows with the prompt: for 128k tokens, about 6 ms with `sha256` and 10 ms with `sha256_cbor` at a hash block size of 576, and about 17 ms and 30 ms at 16 (one GB200 CPU core). Most of it is encoding the tokens of each block, which the engine also does; a router written in another language hashes natively against the test vectors below.
+- Importing the module loads vLLM's engine code, about 8 s once at router startup. Per request, the cost grows with the prompt: for 128k tokens, about 6 ms with `sha256` and 10 ms with `sha256_cbor` at a hash block size of 576, and about 17 ms and 30 ms at 16 (one GB200 CPU core). Most of it is encoding the tokens of each block, which the engine also does; a router written in another language hashes natively against the test vectors below.
 
 Routers not written in Python reproduce the same hashes from the shared test vectors in `rust/src/engine-core-client/src/tests/prompt_block_hash_vectors.json`: `cases` for text with LoRA and `cache_salt`, and `mm_cases` for multimodal requests in the render format. Prefer `--prefix-caching-hash-algo sha256_cbor` for such routers: `sha256` hashes Python pickles, whose bytes depend on which equal strings in a block are the same object.
 
@@ -105,11 +105,13 @@ The keys are the block hashes (hex) at the positions the engine can resume from:
 | `full` | `true` when the response is the whole set: the rank was not in `since`, or its version is older than the change log, which also happens after a prefix-cache reset or an engine restart. Replace the set. Otherwise apply `removed`, then `added`. |
 | `added`, `removed` | Keys that became resumable or stopped being resumable after `since`. A key that changed back and forth appears once, with its last state. |
 
-The endpoint is served next to `/inference/v1/generate`: with `--enable-scale-out` (or `--tokens-only`), behind `--api-key`. It returns 404 when no engine keeps snapshot keys; the default block prefix-caching mode keeps none.
+The endpoint is served next to `/inference/v1/generate`: with `--enable-scale-out` (or `--tokens-only`), behind `--api-key`. It returns 404 when no engine keeps snapshot keys: only `--prefix-caching-mode snapshot` keeps them, with a hash algorithm other than `xxhash` and `xxhash_cbor`.
 
 The set is at most one pull interval old. A key that left the set after the pull can still look held, and one added since can be missed. Both cost a routing decision, never correctness: the engine matches every request against its own cache.
 
 ## 4. Per request: HBM and store hits
+
+`config` and `block_hashes` come from section 2, `num_prompt_tokens` is `len(rendered["token_ids"])`, `key_sets` maps each instance (or data-parallel rank) to the key set kept from section 3, and `master` is the Mooncake master's HTTP address (`http://<host>:<metrics_port>`).
 
 ```python
 block_size = config.hash_block_size
@@ -137,5 +139,5 @@ except (requests.RequestException, KeyError, ValueError):
 ```
 
 - **HBM**: a key covers its whole prefix (block hashes are chained), so the deepest prompt key in an instance's set is how many prompt tokens that instance holds. No architecture rule is needed, because the set holds only resumable positions. With data parallelism behind one API server, the sets are per rank; send `X-data-parallel-rank: <rank>` with the request to use a rank's hit.
-- **Store**: the Mooncake master's read-only match takes all the prompt's block hashes and returns the deepest resumable one it holds, in the index named by the layout's `namespace` (pass `tenant_id` if the engines use one). It never leases, so lookups do not keep anything alive. It needs a master started with `--enable_prefix_index` and engines whose Mooncake connector commits to that index. Its cost grows with the number of ids, so send one request's hashes per call. Treat an error or a timeout as a miss.
+- **Store**: the Mooncake master's read-only match takes all the prompt's block hashes and returns the deepest resumable one it holds, in the index named by the layout's `namespace` (pass `tenant_id` if the engines use one). It never leases, so lookups do not keep anything alive. It needs a master started with `--enable_prefix_index` and engines whose Mooncake connector commits to that index; neither is in a Mooncake release yet. Its cost grows with the number of ids, so send one request's hashes per call. Treat an error or a timeout as a miss.
 - **Using the numbers**: on instance `i`, about `max(hbm[i], store)` prompt tokens are cached: `hbm[i]` in HBM, and `store - hbm[i]` more, when positive, loaded from the store by the instance's connector. The other `n - max(hbm[i], store)` tokens are computed.

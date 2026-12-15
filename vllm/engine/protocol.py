@@ -343,9 +343,11 @@ class EngineClient(ABC):
     async def get_snapshot_keys(
         self, since: dict[int, int]
     ) -> dict[int, dict[str, Any] | None]:
-        """Each engine's resumable snapshot keys added and removed since the
-        version given for its DP rank (all of them for a rank not in `since`),
-        keyed by DP rank; None for an engine without snapshot keys."""
+        """Each engine's resumable snapshot keys (hex block hashes) added and
+        removed after the version `since` gives for its DP rank, keyed by DP
+        rank, as `{version, full, added, removed}`; None for an engine without
+        snapshot keys. With `full`, `added` is the whole set: for a rank not in
+        `since`, or a version outside the engine's change log."""
         return {}
 
     async def init_weight_transfer_engine(

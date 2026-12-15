@@ -101,6 +101,7 @@ def _parse_since(since: str | None) -> dict[int, int]:
         }
     except ValueError:
         versions = None
+    # msgpack carries int64.
     if versions is None or not all(-(2**63) <= v < 2**63 for v in versions.values()):
         raise VLLMValidationError(
             "since must be a list of `dp_rank:version`", parameter="since"

@@ -141,7 +141,7 @@ def get_snapshot_layout(
         "snapshot": [granularity, resume],
     }
     if enable_tower_connector_lora:
-        identity["tower_connector_lora"] = True
+        identity["enable_tower_connector_lora"] = True
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode())
     return SnapshotLayout(
         namespace="vllm-" + digest.hexdigest()[:24],

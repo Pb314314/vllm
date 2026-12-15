@@ -12,6 +12,7 @@ import pytest
 
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from tests.v1.core.test_prompt_block_hash_vectors import (
+    _PAD_TOKEN,
     HASH_FNS,
     VECTORS,
     engine_mm_block_hashes,
@@ -58,25 +59,21 @@ def test_mm_vectors_from_json_alone():
     """The router's contract: the JSON vector inputs and the engine's hash
     parameters are all it needs to reproduce the engine's hashes."""
     for case in _VECTORS["mm_cases"]:
-        _check_mm_vector(case)
-
-
-def _check_mm_vector(case: dict) -> None:
-    hashes = prompt_block_hashes(
-        # The API rejects an empty salt, which the engine hashes as no salt.
-        _rendered_request(
-            case["token_ids"], case["features"], case["cache_salt"] or None
-        ),
-        PrefixHashConfig(
-            hash_algo=case["hash_algo"],
-            hash_block_size=case["block_size"],
-            none_hash=bytes.fromhex(_VECTORS["none_hashes"][case["hash_algo"]]),
-            num_lookahead_tokens=case["num_lookahead_tokens"],
-        ),
-        lora_request=_lora_request(case["lora"]),
-        enable_tower_connector_lora=case["tower_connector_lora"],
-    )
-    assert [h.hex() for h in hashes] == case["block_hashes"], case["name"]
+        hashes = prompt_block_hashes(
+            # The API rejects an empty salt, which the engine hashes as no salt.
+            _rendered_request(
+                case["token_ids"], case["features"], case["cache_salt"] or None
+            ),
+            PrefixHashConfig(
+                hash_algo=case["hash_algo"],
+                hash_block_size=case["block_size"],
+                none_hash=bytes.fromhex(_VECTORS["none_hashes"][case["hash_algo"]]),
+                num_lookahead_tokens=case["num_lookahead_tokens"],
+            ),
+            lora_request=_lora_request(case["lora"]),
+            enable_tower_connector_lora=case["enable_tower_connector_lora"],
+        )
+        assert [h.hex() for h in hashes] == case["block_hashes"], case["name"]
 
 
 @pytest.mark.parametrize("hash_algo", ["xxhash", "xxhash_cbor"])
@@ -147,19 +144,20 @@ def _random_case(rng: random.Random) -> dict[str, Any]:
         "block_size": rng.choice([1, 2, 3, 5, 16]),
         "num_lookahead_tokens": rng.choice([0, 1, 3]),
         "lora": lora,
-        "tower_connector_lora": rng.random() < 0.5,
+        "enable_tower_connector_lora": rng.random() < 0.5,
         "cache_salt": rng.choice(_SALTS),
         "token_ids": [
-            rng.choice([0, 1, 151_655, 2**31 - 1]) for _ in range(num_tokens)
+            rng.choice([0, 1, _PAD_TOKEN, 2**31 - 1]) for _ in range(num_tokens)
         ],
         "features": features if modalities else None,
     }
 
 
-def test_matches_engine_on_random_requests():
+def test_matches_engine_on_random_requests(monkeypatch):
     """Ties at one offset, repeated identifiers, equal and identical LoRA and
     salt strings, the lookahead window and the unhashed tail, with this
     process's NONE_HASH set for the other algorithm."""
+    monkeypatch.setattr(kv_cache_utils, "NONE_HASH", None, raising=False)
     rng = random.Random(0)
     for _ in range(200):
         case = _random_case(rng)
@@ -184,6 +182,6 @@ def test_matches_engine_on_random_requests():
                 case["num_lookahead_tokens"],
             ),
             lora_request=_lora_request(case["lora"]),
-            enable_tower_connector_lora=case["tower_connector_lora"],
+            enable_tower_connector_lora=case["enable_tower_connector_lora"],
         )
         assert [h.hex() for h in hashes] == expected, case
