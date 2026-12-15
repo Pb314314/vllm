@@ -25,6 +25,7 @@ import pytest
 import torch
 
 from tests.v1.core.test_prefix_caching import _make_hybrid_kv_cache_config
+from tests.v1.core.utils import sliding_window_layer
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     mamba_layer,
@@ -73,6 +74,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_index im
     PrefixIndexStatus,
     PrefixNode,
     snapshot_prefix_index,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (
+    _SnapshotReq,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service import (
     MooncakeStoreService,
@@ -427,10 +431,13 @@ def _engine_config(**extra_config):
     )
 
 
-def _engine_scheduler(config, client=None, specs=("full", "mamba")):
+def _engine_scheduler(
+    config, client=None, specs=("full", "mamba"), retention_interval=None
+):
     """The real `Scheduler` (by default of a hybrid model), with a stub store
     lookup."""
     kv_cache_config = _make_hybrid_kv_cache_config(16, 60, list(specs))
+    kv_cache_config.prefix_cache_retention_interval = retention_interval
     # Resolved as the engine core does before it builds the scheduler.
     block_size, hash_block_size = resolve_kv_cache_block_sizes(kv_cache_config, config)
     kv_cache_config.hash_block_size = hash_block_size
@@ -456,6 +463,7 @@ def _engine_run(
     max_tokens=3,
     on_scheduler=None,
     on_meta=None,
+    retention_interval=None,
     **extra,
 ):
     """Serve `prompts` one after another through the real `Scheduler`, with
@@ -469,7 +477,7 @@ def _engine_run(
     config.cache_config.enable_prefix_caching = prefix_caching
     if lookahead:
         set_mtp_config(config, lookahead)
-    scheduler = _engine_scheduler(config, client, specs)
+    scheduler = _engine_scheduler(config, client, specs, retention_interval)
     if on_scheduler is not None:
         on_scheduler(scheduler)
     offered: dict[str, list[int]] = {}
@@ -602,6 +610,54 @@ def test_full_attention_commits_what_main_stores_and_no_more(
     assert commits == chains
 
 
+@pytest.mark.parametrize(
+    "prompt_len,positions",
+    [
+        # Main stores only the window at the replay boundary (144); no other
+        # position has its whole window stored.
+        (150, [144]),
+        # Every block is in the boundary window, so every position resumes.
+        (70, [16, 32, 48, 64]),
+    ],
+)
+def test_sliding_window_commits_where_main_stores_the_window(prompt_len, positions):
+    """A sliding-window model without Mamba layers saves exactly as main does
+    and commits the positions whose whole window main's store mask keeps."""
+    run = functools.partial(
+        _engine_run,
+        prompts=[list(range(prompt_len))],
+        lookahead=0,
+        specs=("full", "sliding_window_large"),
+        retention_interval=0,  # The engine's default.
+        max_tokens=8,
+    )
+    steps, _, commits, _ = run(True)
+    main_steps, _, main_commits, _ = run(False)
+    idle = ({}, [])
+    assert [s for s in steps if s != idle] == [s for s in main_steps if s != idle]
+    assert not main_commits
+    assert [p for _, _, chain in commits for p in chain] == positions
+
+
+def test_a_window_counts_only_the_saves_of_its_own_generation():
+    """A preempted request replays its outputs from 0 under a later replay
+    boundary: until that generation saves the new boundary's window, only the
+    windows the earlier generation stored are committed."""
+    config = _engine_config(enable_prefix_index=True, save_decode_cache=True)
+    scheduler = _engine_scheduler(
+        config, specs=("full", "sliding_window_large"), retention_interval=0
+    )
+    store_scheduler = scheduler.connector.connector_scheduler
+    hashes = [uuid.uuid4().bytes * 2 for _ in range(20)]
+    # Generation 1 (prompt 150) saved through 176; generation 2 (boundary 176)
+    # has saved its first 32 tokens.
+    rec = _SnapshotReq(hashes, 150, kv_end=176, saved={150: 176, 176: 32})
+    assert store_scheduler._snapshot_positions(rec) == [144]
+    rec.saved[176] = 176
+    # Its boundaries: 175 (a resend, floored to 160) and 176.
+    assert store_scheduler._snapshot_positions(rec) == [144, 160, 176]
+
+
 def test_store_commits_without_hbm_prefix_caching():
     """Without HBM prefix caching nothing stays cached locally, but the prompt
     is still committed to the store."""
@@ -628,15 +684,6 @@ def test_snapshot_mode_refuses_ids_it_cannot_name(cache_prefix, hash_algo, error
     config.cache_config.prefix_caching_hash_algo = hash_algo
     with pytest.raises(ValueError, match=error):
         _engine_scheduler(config)
-
-
-def test_snapshot_mode_refuses_attention_without_saved_states():
-    """Sliding-window models without Mamba layers have a `state` layout but no
-    state to commit snapshots at: refuse at startup rather than turn every
-    store lookup into a miss."""
-    config = _engine_config(enable_prefix_index=True)
-    with pytest.raises(ValueError, match="sliding-window"):
-        _engine_scheduler(config, specs=("full", "sliding_window"))
 
 
 def test_capacity_only_instance_ignores_snapshot_mode():
@@ -824,14 +871,15 @@ class FakePrefixStore(_DictStore):
             if index.resume == "tail" and not existing.has_tail:
                 if not set(node.tail_keys) <= self._data.keys():
                     return -704
-                existing.has_tail = bool(node.tail_keys)
+                existing.has_tail = True
             return 0
         parent = index.resolve(node.parent) if node.parent else b""
         if parent is None:
             return -1803
         if not {*node.keys, *node.tail_keys} <= self._data.keys():
             return -704
-        index.nodes[node.id] = _FakeNode(parent, bool(node.tail_keys), node.aliases)
+        # As the master: a resumable node has a tail, even an empty one.
+        index.nodes[node.id] = _FakeNode(parent, node.resumable, node.aliases)
         return 0
 
     def prefix_match(self, name, candidates, lease=True, id_len=0):
@@ -872,25 +920,31 @@ def _recording_store(put_rc=256):
     return store
 
 
-def _snapshot_worker(store=None, *, full_attention=False, attn_groups=()):
+def _snapshot_worker(store=None, *, full_attention=False, attn_groups=(), windows=None):
     """Rank 0 over the send thread's stores, before its prefix index is
     attached: attention blocks of 4 tokens, Mamba blocks of 16, hash blocks
     of 4. Its per-key lookup reads the store. `attn_groups` replaces the
     attention group with `(block size, Store token database)` pairs and turns
-    on partial hash hits."""
+    on partial hash hits; `windows` maps an attention group to its sliding
+    window."""
     store = store if store is not None else FakePrefixStore()
     thread = _make_partial_tail_send_thread(store)
     token_dbs = thread.token_databases
     if attn_groups:
         mamba_db = _worker_rank_local_db(_key_metadata(len(attn_groups)), 16, 4)
         token_dbs = [db for _, db in attn_groups] + [mamba_db]
-    groups = [
-        make_kv_cache_group(
-            [f"attention{i}"],
-            AttentionSpec(
-                block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
-            ),
+    windows = windows or {}
+
+    def attention(i, block_size):
+        spec = AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
         )
+        if i in windows:
+            spec = sliding_window_layer(spec, windows[i])
+        return make_kv_cache_group([f"attention{i}"], spec)
+
+    groups = [
+        attention(i, block_size)
         for i, block_size in enumerate([b for b, _ in attn_groups] or [4])
     ]
     if not full_attention:
@@ -1188,6 +1242,49 @@ def test_each_attention_group_moves_its_own_tail():
     assert _node_keys(worker, [28], hashes) == (
         [kv8(24) + kv4(20, 24, 28)],
         [states(28) + kv8(28)],
+    )
+
+
+def test_a_window_commits_whole_in_the_tail():
+    """A sliding window is read only by a resume at its node: the whole window
+    goes in the tail, including blocks before the parent, so a window block a
+    neighbour shares stays stored while either tail holds it and is released
+    with the last one."""
+    worker = _snapshot_worker(
+        attn_groups=[(4, _rank_local_db(4)), (4, _rank_local_db(4, group_id=1))],
+        windows={1: 24},
+    )
+    hashes = _hashes()
+    kv, window = _keys_of(worker, hashes), _keys_of(worker, hashes, 1)
+    states = _keys_of(worker, hashes, 2)
+    # 24 tokens attend 6 blocks: the window at 32 starts at 12, before 16.
+    assert _node_keys(worker, [32, 48], hashes) == (
+        [kv(20, 24, 28, 32), kv(36, 40, 44, 48)],
+        [
+            states(32) + window(12, 16, 20, 24, 28, 32),
+            states(48) + window(28, 32, 36, 40, 44, 48),
+        ],
+    )
+
+
+def test_a_window_over_the_entry_cap_stays_with_the_keys():
+    """A window that would take the tail past Mooncake's entries per node is
+    committed with the node's keys, which segments carry, so the node is not
+    rejected."""
+    worker = _snapshot_worker(
+        attn_groups=[(4, _rank_local_db(4)), (4, _rank_local_db(4, group_id=1))],
+        windows={1: 24},
+    )
+    index = _attach(worker)
+    index.max_node_entries = 5
+    hashes = _hashes()
+    kv, window = _keys_of(worker, hashes), _keys_of(worker, hashes, 1)
+    states = _keys_of(worker, hashes, 2)
+    nodes = worker._snapshot_nodes(index, SnapshotCommit("r", 16, [32], hashes), 16)
+    assert all(n.num_entries <= 5 for n in nodes)
+    assert nodes[-1].tail_keys == states(32)
+    assert [k for n in nodes for k in n.keys] == window(12, 16, 20, 24, 28, 32) + kv(
+        20, 24, 28, 32
     )
 
 
@@ -1828,8 +1925,8 @@ def real_store():
     store.close()
 
 
-def _real_worker(real_store, full_attention=False, prefixes=None):
-    worker = _snapshot_worker(real_store, full_attention=full_attention)
+def _real_worker(real_store, full_attention=False, prefixes=None, **kwargs):
+    worker = _snapshot_worker(real_store, full_attention=full_attention, **kwargs)
     if prefixes is not None:
         worker._lookup_key_prefixes = prefixes
     layout = _worker_layout(full_attention, ns=uuid.uuid4().hex[:8])
@@ -1935,6 +2032,53 @@ def test_real_master_evicts_a_superseded_tip_first(real_index_store, junction):
         assert worker.lookup(52, hashes).hit_length == 48
         diverged = hashes[:9] + _hashes(4)
         assert worker.lookup(52, diverged).hit_length == (16 if junction else 32)
+    finally:
+        for key in fillers:
+            store.remove(key)
+
+
+def test_real_master_frees_a_window_block_with_its_last_tail(real_index_store):
+    """Neighbouring windows share blocks across tails: dropping the tail of a
+    superseded tip frees the window blocks only it held and keeps the shared
+    ones, so the next snapshot still resumes."""
+    store = real_index_store
+    worker = _real_worker(
+        store,
+        attn_groups=[(4, _rank_local_db(4)), (4, _rank_local_db(4, group_id=1))],
+        windows={1: 24},
+    )
+    if not worker._prefix_index.sends_kind:
+        pytest.skip("the Mooncake binding has no node kinds")
+    pending = pytest.importorskip("mooncake.store").ReplicateConfig()
+    pending.prefix_index_pending = True
+    hashes = _hashes(16)
+    kv, window = _keys_of(worker, hashes), _keys_of(worker, hashes, 1)
+    states = {p: worker._snapshot_keys(2, p, hashes) for p in (32, 48)}
+    for key in itertools.chain(*states.values()):
+        assert store.put(key, b"s" * (8 << 20), pending) == 0
+    for key in window(*range(12, 49, 4)):
+        assert store.put(key, b"w" * 1024, pending) == 0
+    _put(store, kv(*range(4, 49, 4)))
+    # Windows of 6 blocks: [12, 32] at 32 and [28, 48] at 48 share 28 and 32.
+    for parent, position in ((0, 32), (32, 48)):
+        worker._commit_snapshots(SnapshotCommit("r", parent, [position], hashes))
+    assert _stat_statuses(worker, "prefix_commit") == ["ok"] * 2
+
+    def stored(keys):
+        # `is_exist` leases what it finds, which keeps an evicted tail alive.
+        return set(store.batch_probe_key(keys)) == {1}
+
+    fillers = [f"filler-{uuid.uuid4().hex}" for _ in range(5)]
+    try:
+        for key in fillers:
+            assert store.put(key, b"f" * (9 << 20), pending) == 0
+        deadline = time.monotonic() + 10
+        while stored(states[32]) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not stored(states[32]) and stored(states[48])
+        assert not any(store.batch_probe_key(window(12, 16, 20, 24)))
+        assert stored(window(28, 32, 36, 40, 44, 48))
+        assert worker.lookup(52, hashes).hit_length == 48
     finally:
         for key in fillers:
             store.remove(key)

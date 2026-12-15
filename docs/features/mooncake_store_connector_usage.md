@@ -481,7 +481,13 @@ keeps it from eviction until rank 0 commits it or `--prefix_index_pending_ttl_ms
   a prompt end under DCP, where a chunk spans many snapshot positions) commits
   that partial chunk with its state keys: only a resume at that position reads
   it (a deeper node stores the whole chunk again), so the master frees it when
-  it drops the state. Full-attention models: a node every
+  it drops the state. Sliding-window and chunked-local groups: a node only
+  where the store holds the whole window a resume there loads (with main's
+  default retention, the window at the prompt's replay boundary); the window
+  goes in the node's tail, so the master frees it with the tail, and a block
+  that neighbouring windows share stays stored while any of them holds it. A
+  window that would take the tail past Mooncake's entries per node stays with
+  the node's keys. Full-attention models: a node every
   `prefix_index_kv_unit_tokens`, at the prompt's last block and at the request's
   last stored block once it finished; the blocks in between are resumable inside
   a node. Commits run in the background; past 1024 pending chains the oldest are
@@ -520,8 +526,7 @@ keeps it from eviction until rank 0 commits it or `--prefix_index_pending_ttl_ms
 - **Unsupported, refused at startup:** `xxhash` and `xxhash_cbor`, a
   `cache_prefix`, `kv_role` `kv_producer` or `kv_consumer` (for disaggregated
   prefill, run the store as `kv_both` next to the transfer connector on the
-  prefill instance, e.g. in a `MultiConnector` with `NixlConnector`), and models
-  with sliding-window or chunked-local attention but no Mamba layers.
+  prefill instance, e.g. in a `MultiConnector` with `NixlConnector`).
 - **Metrics:** `vllm:mooncake_store_operation_total` with
   `operation="prefix_match"` (lookups; `status` `ok` or `error`, an error is a
   miss), `operation="prefix_probe"` (the commit path's lease-free probe for a

@@ -2968,11 +2968,15 @@ class MooncakeStoreWorker:
             node_id = self._snapshot_id(hashes, end)
             parent_id = self._snapshot_id(hashes, parent)
             kv: list[str] = []
+            window: list[str] = []
             tail = keys((group_id, end) for group_id in self.coord.mamba_group_ids)
             for group_id, num_tokens in self.coord.snapshot_kv_blocks(
                 hashes, parent, end
             ):
                 block_keys = self._snapshot_keys(group_id, num_tokens, hashes)
+                if group_id in self.coord.window_group_ids:
+                    window += block_keys
+                    continue
                 # A partial last chunk keyed at `end` is read only by a resume
                 # at `end` (a child stores the whole chunk again), so it is
                 # released with this node's tail.
@@ -2981,6 +2985,14 @@ class MooncakeStoreWorker:
                     tail += block_keys[-n:]
                     block_keys = block_keys[:-n]
                 kv += block_keys
+            # A window is read only by resumes at `end`: it is released with
+            # this node's tail, and a block a neighbour's window shares stays
+            # stored while either holds it. A window too large for the tail
+            # stays with the node's keys, which segments can carry.
+            if len(tail) + len(window) <= cap:
+                tail += window
+            else:
+                kv = window + kv
             # A step over Mooncake's entries per node commits its first keys as
             # segments, each the parent of the next, then the node.
             num_segments = 0

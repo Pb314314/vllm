@@ -24,7 +24,6 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashListWithBlockSize,
-    is_mamba_group,
 )
 from vllm.v1.core.prefix_snapshot import SnapshotLayout, get_snapshot_layout
 
@@ -463,25 +462,15 @@ def get_store_snapshot_layout(
     snapshot names must follow from that namespace alone. `cache_prefix`
     changes the keys but not the namespace: deployments with different
     prefixes on one master would match each other's snapshots and then fail
-    to load them. A `state` layout without Mamba groups (e.g. sliding-window
-    attention) has no saved state to commit snapshots at. The store as the
-    P/D transport (`kv_producer` / `kv_consumer`) is not supported: a decode
-    instance's lookups would wait for the prefill instance's commits instead
-    of finding its stored keys.
+    to load them. The store as the P/D transport (`kv_producer` /
+    `kv_consumer`) is not supported: a decode instance's lookups would wait
+    for the prefill instance's commits instead of finding its stored keys.
     """
     layout = get_snapshot_layout(vllm_config, kv_cache_config)
     if layout is None:
         raise ValueError(
             "enable_prefix_index needs a prefix-cacheable KV cache group and a "
             "cryptographic prefix_caching_hash_algo (sha256 or sha256_cbor)"
-        )
-    if layout.resume == "state" and not any(
-        map(is_mamba_group, kv_cache_config.prefix_cacheable_groups)
-    ):
-        raise ValueError(
-            "enable_prefix_index supports full-attention models and models with "
-            "Mamba layers, not sliding-window or chunked-local attention "
-            "without Mamba layers"
         )
     assert vllm_config.kv_transfer_config is not None
     kv_role = vllm_config.kv_transfer_config.kv_role

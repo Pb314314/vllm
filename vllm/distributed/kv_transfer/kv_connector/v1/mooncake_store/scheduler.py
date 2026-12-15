@@ -5,7 +5,7 @@
 # (vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/).
 """Scheduler-side logic for MooncakeStoreConnector."""
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
@@ -127,6 +127,8 @@ class _SnapshotJob(NamedTuple):
     # Sub-block KV (the prompt's partial tail) stored up to here; 0: none.
     tail_end: int
     states: list[tuple[int, int]]
+    # The replay boundary the worker's `store_mask` kept windows at.
+    prefill_end: int | None = None
 
 
 @dataclass
@@ -138,6 +140,9 @@ class _SnapshotReq:
     # Deepest committed or matched position: the next chain's parent.
     parent: int = 0
     kv_end: int = 0
+    # Replay boundary -> KV saved under it: a generation (preemption replays
+    # the outputs) saves from 0 with its own boundary.
+    saved: dict[int | None, int] = field(default_factory=dict)
     tails: set[int] = field(default_factory=set)
     # Position -> state groups stored there.
     states: dict[int, set[int]] = field(default_factory=dict)
@@ -963,6 +968,7 @@ class MooncakeStoreScheduler:
                 default=0,
             ),
             [(p.group_id, p.num_tokens) for p in puts if p.group_id in state_groups],
+            req_meta.prefill_end_tokens,
         )
 
     def _snapshot_record_job(self, req_meta: ReqMeta) -> None:
@@ -982,6 +988,10 @@ class MooncakeStoreScheduler:
     @staticmethod
     def _snapshot_add_job(rec: _SnapshotReq, job: _SnapshotJob) -> None:
         rec.kv_end = max(rec.kv_end, job.kv_end)
+        if job.kv_end:
+            rec.saved[job.prefill_end] = max(
+                rec.saved.get(job.prefill_end, 0), job.kv_end
+            )
         if job.tail_end:
             rec.tails.add(job.tail_end)
         for group_id, position in job.states:
@@ -1005,7 +1015,9 @@ class MooncakeStoreScheduler:
         its own tokens hash) and, once the request finished and its saves are
         done, at its last stored block (decode KV with `save_decode_cache`).
         Hybrid: every stored state on the block grid (or at the prompt's
-        partial tail), which includes the decode states the core keeps.
+        partial tail), which includes the decode states the core keeps, where
+        each window group's window is stored too. Without Mamba groups, every
+        such position where the windows are stored.
         """
         coord = self._store_coord
         assert coord is not None
@@ -1031,17 +1043,77 @@ class MooncakeStoreScheduler:
             return ends
         lcm = coord.lcm_block_size
         num_groups = len(self._boundary_state_group_ids)
-        return sorted(
+        if num_groups:
+            candidates: Iterable[int] = (
+                p for p, groups in rec.states.items() if len(groups) == num_groups
+            )
+        else:
+            first = (rec.parent // granularity + 1) * granularity
+            candidates = {*range(first, rec.kv_end + 1, granularity), *rec.tails}
+        positions = sorted(
             p
-            for p, groups in rec.states.items()
-            if len(groups) == num_groups
-            and p > rec.parent
+            for p in candidates
+            if p > rec.parent
             and p % granularity == 0
             and (
                 (p <= rec.kv_end and p % lcm == 0)
                 or (p in rec.tails and p // lcm * lcm <= rec.kv_end)
             )
         )
+        if coord.window_group_ids and positions:
+            positions = self._snapshot_stored_windows(rec, positions)
+        return positions
+
+    def _snapshot_stored_windows(
+        self, rec: _SnapshotReq, positions: list[int]
+    ) -> list[int]:
+        """The `positions` where every window block a resume loads is stored:
+        a block `store_mask` keeps in a generation's saves (main's retention:
+        by default only the windows at the replay boundary), the prompt's
+        partial tail at a tail position, or a block of the parent's window.
+        A position whose last window block is not stored is skipped without
+        computing its window."""
+        coord = self._store_coord
+        assert coord is not None
+        lcm = coord.lcm_block_size
+        alignment = coord.hit_alignment_tokens
+        stored: dict[int, set[int]] = {g: set() for g in coord.window_group_ids}
+        dense_end = 0
+        for prefill_end, kv_end in rec.saved.items():
+            end = kv_end // alignment * alignment
+            masks = coord.store_mask(end, num_prompt_tokens=prefill_end)
+            if all(masks[g] is None for g in stored):
+                dense_end = max(dense_end, end)
+                continue
+            for g, blocks in stored.items():
+                mask = masks[g]
+                n = end // coord.kv_cache_groups[g].block_size
+                blocks.update(i for i in range(n) if mask is None or mask[i])
+        if rec.parent:
+            for g, i in coord.window_blocks(rec.block_hashes, rec.parent):
+                stored[g].add(i)
+
+        def has(p: int, g: int, i: int) -> bool:
+            block_size = coord.kv_cache_groups[g].block_size
+            return (
+                (i + 1) * block_size <= dense_end
+                or i in stored[g]
+                or (p in rec.tails and i * block_size >= p // lcm * lcm)
+            )
+
+        out = []
+        for p in positions:
+            if p <= dense_end:
+                out.append(p)
+                continue
+            if not all(
+                has(p, g, p // coord.kv_cache_groups[g].block_size - 1) for g in stored
+            ):
+                continue
+            window = coord.window_blocks(rec.block_hashes, p)
+            if all(has(p, g, i) for g, i in window):
+                out.append(p)
+        return out
 
     def _snapshot_note_junction(self, rec: _SnapshotReq, request: Request) -> None:
         """Record the request's shared-prefix junction (where a sibling
