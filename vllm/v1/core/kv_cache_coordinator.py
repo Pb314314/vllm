@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from typing import Any
 
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
@@ -370,6 +371,11 @@ class KVCacheCoordinator(ABC):
                     manager.block_size,
                     group_idx,
                 )
+
+    def get_snapshot_keys(self, since: int) -> dict[str, Any] | None:
+        """Resumable snapshot ids added and removed since version `since`;
+        block mode has none."""
+        return None
 
     def reset_prefix_cache(self) -> bool:
         """Reset each manager's pool once."""
