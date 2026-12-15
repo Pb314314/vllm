@@ -136,6 +136,8 @@ Snapshots sit where block mode already keeps resumable state: at every scheduler
 
 Idle snapshot blocks count as free, as in block mode, so the free-block count, admission and `vllm:kv_cache_usage_perc` keep their meaning. With `--kv-cache-metrics`, a block counts as evicted when snapshot mode uncaches it, which for the unresumable KV above is when its request finishes, not when the block is reused.
 
+KV cache events report a block hash removed only when its last cached copy goes, so a consumer that indexes events by hash (as KV-aware routers do) keeps a prefix while a duplicate copy freed early has another cached copy. The `BlockRemoved` events of those earlier copies are sent with the last one, so `BlockStored` and `BlockRemoved` still pair up for a consumer that counts copies.
+
 ### Hits compared with block mode
 
 - Without memory pressure, a request hits the same number of tokens in both modes, except in the cases below.

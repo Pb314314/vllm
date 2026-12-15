@@ -28,7 +28,7 @@ which repairs the node from another cached copy or drops it and its subtree.
 
 import itertools
 import time
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
@@ -971,6 +971,12 @@ class SnapshotBlockPool(BlockPool):
     # Set while `cache_full_blocks` or `cache_partial_block` re-keys blocks.
     _rekeying = False
 
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # Per key, the `BlockRemoved` events of copies uncached while another
+        # copy stays cached, emitted with the last copy's.
+        self._deferred_removals: Counter[BlockHashWithGroupId] = Counter()
+
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         self.index.make_room(num_blocks)
         return super().get_new_blocks(num_blocks)
@@ -992,6 +998,29 @@ class SnapshotBlockPool(BlockPool):
             ):
                 self._maybe_evict_cached_block(block)
         super().free_blocks(blocks, evict_first)
+
+    def _emit_block_removed_events(
+        self, block_hashes: list[BlockHashWithGroupId]
+    ) -> None:
+        # Snapshot mode uncaches duplicate copies early (block mode keeps them
+        # until LRU eviction). Consumers that index events by key, as KV-aware
+        # routers do, must not see a key go while a copy still serves it;
+        # consumers that count copies still get one removal per store.
+        if not self.enable_kv_cache_events:
+            return
+        removed = []
+        for key in block_hashes:
+            if self.cached_block_hash_to_block.get_one_block(key) is not None:
+                self._deferred_removals[key] += 1
+            else:
+                removed += [key] * (1 + self._deferred_removals.pop(key, 0))
+        super()._emit_block_removed_events(removed)
+
+    def reset_prefix_cache(self) -> bool:
+        if not super().reset_prefix_cache():
+            return False
+        self._deferred_removals.clear()
+        return True
 
     def _insert_block_hash(
         self,

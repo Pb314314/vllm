@@ -939,7 +939,8 @@ def test_duplicate_copies_and_repair():
     """Identical prompts in chunks: R2 hits R1's first chunk in the step that
     cached it and computes ahead; R1 adopts R2's snapshots and keeps its own
     copies hashed while it runs. When the pool pops R2's copy, the node takes
-    R1's copy instead and R1's tip survives. Events stay balanced per copy."""
+    R1's copy instead and R1's tip survives. A key's events stay stored while
+    a copy is cached, and pair up per copy once every copy is gone."""
     scheduler = _scheduler(
         [_fa_group()],
         num_blocks=24,
@@ -977,19 +978,47 @@ def test_duplicate_copies_and_repair():
     pool.free_blocks(held)
     _drain(scheduler)
 
+    stored = _replay(events)
+    cached = Counter(
+        maybe_convert_block_hash(get_block_hash(b.block_hash))
+        for b in pool.blocks
+        if b.block_hash is not None
+    )
+    assert (+stored).keys() == cached.keys()
+    assert set(cached.values()) == {1}
+    pool.get_new_blocks(pool.get_num_free_blocks())
+    assert not _hashed(scheduler)
+    events += pool.take_events()
+    assert not any(_replay(events).values())
+
+
+def _replay(events: list) -> Counter:
+    """Per key, `BlockStored` minus `BlockRemoved` events."""
     stored: Counter = Counter()
     for event in events:
         if isinstance(event, BlockStored):
             stored.update(event.block_hashes)
         elif isinstance(event, BlockRemoved):
             stored.subtract(event.block_hashes)
-    cached = Counter(
-        maybe_convert_block_hash(get_block_hash(b.block_hash))
-        for b in pool.blocks
-        if b.block_hash is not None
-    )
-    assert +stored == cached
-    assert set(cached.values()) == {1}
+    return stored
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+def test_duplicate_copy_uncached_while_another_is_cached_is_not_removed(mode: str):
+    """R2 recomputes R1's prompt (prompt logprobs skip the cache); snapshot
+    mode uncaches R2's duplicate copies when it ends, block mode keeps them.
+    In both, no key is reported removed: a consumer that indexes events by
+    key (a KV-aware router) still sees every cached prefix."""
+    scheduler = _scheduler(LAYOUTS["fa"](), num_blocks=64, mode=mode)
+    events: list = []
+    pool = scheduler.kv_cache_manager.block_pool
+    pool.enable_kv_cache_events = True
+    scheduler.kv_event_publisher.publish = lambda batch: events.extend(batch.events)
+    prompt = list(range(100))
+    _run(scheduler, _request(prompt, max_tokens=2))
+    _run(scheduler, _request(prompt, max_tokens=2, prompt_logprobs=1))
+    assert not any(isinstance(e, BlockRemoved) for e in events)
+    assert _hit(scheduler, prompt + [1]) == 96
 
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
