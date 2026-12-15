@@ -142,7 +142,7 @@ Idle snapshot blocks count as free, as in block mode, so the free-block count, a
 - Under memory pressure, the two modes evict different blocks, so a hit can be shorter or longer than in block mode, by up to the whole prompt.
 - Hybrid models, a request that stopped at least one block past its last saved state (aborted or preempted during prefill): snapshot mode frees the KV after that state when the request stops. Block mode keeps it, so the next request that shares that part of the prompt saves a state at the end of the shared part, and the request after it hits there. In snapshot mode that state is saved one request later, from the KV of the request in between, so one request on that branch hits shallower, by at most the distance from the stopped request's last state to the end of the shared part. A request that finishes normally leaves less than one block after its last state, so this does not happen.
 - A request preempted in the same scheduling step that cached its new blocks: snapshot mode drops those blocks, whose KV was never computed; block mode keeps them cached.
-- Hybrid models with decode context parallelism: block mode also hits at hash-block boundaries inside a scheduler block (its full-attention block is DCP times larger than the Mamba block); snapshot mode hits only at scheduler-block boundaries.
+- Hybrid models with hits finer than a block: a Mamba state saved inside a full-attention block that block mode has not cached up to that state is not kept as a snapshot. Block mode keeps it, and can hit it once a later request caches the whole block and no deeper state is cached.
 
 Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemptions` and `vllm:kv_cache_usage_perc` against block mode on your workload before switching.
 
@@ -160,8 +160,8 @@ Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemp
 | Other KV connectors (LMCache, offloading, P2P NCCL, ...) | no |
 | Sliding-window and chunked local attention, alone or with Mamba (e.g. gpt-oss, Llama 4, MiMo) | yes (a snapshot holds each such group's window at its position) |
 | Models without a full-attention group (e.g. Mamba-only) | no |
-| Hits finer than a block: `--prefix-match-unit`, or a hash block smaller than the Mamba block (so also `--enable-mamba-shared-prefix-checkpoint`) | no |
-| Decode context parallelism | yes (hits on the scheduler block only, see below) |
+| Hits finer than a block: `--prefix-match-unit`, or a hash block smaller than the Mamba block (so also `--enable-mamba-shared-prefix-checkpoint`) | yes |
+| Decode context parallelism | yes, except with sliding-window or chunked local attention |
 | Prefill context parallelism | no |
 
 Unsupported setups fail at startup with a `ValueError` that names the setting. Models without a KV cache (attention-free) run without prefix caching in either mode.

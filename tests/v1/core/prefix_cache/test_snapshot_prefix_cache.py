@@ -118,6 +118,8 @@ LAYOUTS = {
     ],
     "swa+mamba": lambda: [_fa_group(), _swa_group(), _mamba_group()],
     "kimi": _kimi_groups,
+    # The hash block (16) is below the Mamba block: hits inside it.
+    "mamba32": lambda: [_fa_group(), _mamba_group(block_size=32)],
 }
 
 
@@ -628,21 +630,32 @@ def _trace_prompts(rng: random.Random, num: int) -> list[list[int]]:
     return prompts
 
 
-# Layouts and DCP sizes of the cross-mode scenarios: every layout, plus full
-# attention and full attention + Mamba under decode context parallelism.
+# (layout, DCP size, --prefix-match-unit) of the cross-mode scenarios: every
+# layout; full attention, Mamba and Kimi's layout under DCP (where main hits
+# every hash block inside the full-attention block); and a prefix match unit
+# below every block.
 CASES = [
-    *((layout, 1) for layout in LAYOUTS),
-    *((layout, dcp) for layout in ("fa", "mamba", "kimi") for dcp in (2, 4)),
+    *((layout, 1, None) for layout in LAYOUTS),
+    *((layout, dcp, None) for layout in ("fa", "mamba", "kimi") for dcp in (2, 4)),
+    ("mamba", 1, 8),
+    ("kimi", 1, 8),
+    ("kimi", 2, 8),
 ]
 
 
-@pytest.mark.parametrize(("layout", "dcp"), CASES)
+@pytest.mark.parametrize(("layout", "dcp", "pmu"), CASES)
 @pytest.mark.parametrize("seed", [0, 1])
-def test_match_equals_main_finder(layout: str, dcp: int, seed: int):
+def test_match_equals_main_finder(layout: str, dcp: int, pmu: int | None, seed: int):
+    """On the snapshot pool, the hit and the shared-prefix junction equal those
+    of main's finder with the same partial hits."""
     rng = random.Random(seed)
     groups = LAYOUTS[layout]()
     scheduler = _scheduler(
-        groups, num_blocks=48 * len(groups) * dcp, max_num_batched_tokens=64, dcp=dcp
+        groups,
+        num_blocks=48 * len(groups) * dcp,
+        max_num_batched_tokens=64,
+        dcp=dcp,
+        prefix_match_unit=pmu,
     )
     hbs = _hash_block_size(scheduler)
     coordinator = scheduler.kv_cache_manager.coordinator
@@ -668,44 +681,58 @@ def test_match_equals_main_finder(layout: str, dcp: int, seed: int):
             assert (hit, junction) == (expected, expected_junction)
 
 
-def _sessions(rng: random.Random, num: int) -> list[list[int]]:
+def _sessions(
+    rng: random.Random,
+    num: int,
+    system_len: int = 70,
+    max_message: int = 60,
+    max_len: int = 300,
+) -> list[list[int]]:
     """Prompts of multi-turn sessions over one shared system prompt: each turn
     is the previous one, its output and a new user message."""
-    system = list(range(70))
+    system = list(range(system_len))
     sessions: list[list[int]] = []
     prompts = []
     for _ in range(num):
         if sessions and rng.random() < 0.7:
             i = rng.randrange(len(sessions))
             base = sessions[i] + [7] * 3
-            if len(base) > 300:
+            if len(base) > max_len:
                 base = list(system)
         else:
             i, base = len(sessions), list(system)
             sessions.append([])
-        prompt = base + [rng.randrange(2000, 3000) for _ in range(rng.randrange(1, 60))]
-        sessions[i] = prompt
+        message = [
+            rng.randrange(2000, 30000) for _ in range(rng.randrange(1, max_message))
+        ]
+        sessions[i] = prompt = base + message
         prompts.append(prompt)
     return prompts
 
 
-@pytest.mark.parametrize("dcp", [2, 4])
+@pytest.mark.parametrize(
+    ("layout", "dcp", "pmu"),
+    [("kimi", 2, None), ("kimi", 4, None), ("kimi", 2, 8), ("mamba32", 1, None)],
+)
 @pytest.mark.parametrize("budget", ["block", "sub-block"])
 @pytest.mark.parametrize("num_blocks", [512, 80])
-def test_dcp_multi_turn_trace(dcp: int, budget: str, num_blocks: int):
-    """Kimi's layout under DCP: multi-turn sessions, with a step budget of one
-    scheduler block or below it (Kimi: 8192 tokens, 10240-token block), with
-    and without memory pressure. The index invariants hold after every step,
-    and once drained every cached block is resumable."""
-    scheduler_block = BS * dcp
+def test_sub_block_multi_turn_trace(
+    layout: str, dcp: int, pmu: int | None, budget: str, num_blocks: int
+):
+    """Snapshots inside a block (Kimi's layout under DCP, a prefix match unit,
+    a Mamba block above the hash block): multi-turn sessions, with a step
+    budget of one scheduler block or below it (Kimi: 8192 tokens, a
+    10240-token block), with and without memory pressure. The index
+    invariants hold after every step, and once drained every cached block
+    and key is resumable."""
     scheduler = _scheduler(
-        _kimi_groups(),
-        num_blocks=num_blocks,
-        dcp=dcp,
-        max_num_batched_tokens=(
-            scheduler_block if budget == "block" else scheduler_block * 3 // 4
-        ),
+        LAYOUTS[layout](), num_blocks=num_blocks, dcp=dcp, prefix_match_unit=pmu
     )
+    scheduler_block = scheduler.block_size
+    scheduler.max_num_scheduled_tokens = (
+        scheduler_block if budget == "block" else scheduler_block * 3 // 4
+    )
+    assert _index(scheduler).sub_block
     hbs = _hash_block_size(scheduler)
     prompts = _sessions(random.Random(dcp), 30)
     for i in range(0, len(prompts), 3):
@@ -717,6 +744,78 @@ def test_dcp_multi_turn_trace(dcp: int, budget: str, num_blocks: int):
             ),
         )
         assert _hit(scheduler, prompts[i] + [7] * 4 + [1]) > 0
+
+
+def _hits(scheduler: Scheduler, prompts: list[list[int]]) -> list[int]:
+    """Run `prompts`, two at a time; the local hit of each at admission."""
+    hits: list[int] = []
+    manager = scheduler.kv_cache_manager
+    record = manager.record_prefix_cache_stats
+
+    def record_hit(request: Request, num_hits: int) -> None:
+        hits.append(num_hits)
+        record(request, num_hits)
+
+    manager.record_prefix_cache_stats = record_hit  # type: ignore[method-assign]
+    hbs = _hash_block_size(scheduler)
+    for i in range(0, len(prompts), 2):
+        _run(
+            scheduler,
+            *(
+                _request(p, max_tokens=4, hash_block_size=hbs)
+                for p in prompts[i : i + 2]
+            ),
+        )
+    return hits
+
+
+@pytest.mark.parametrize("dcp", [4, 8])
+@pytest.mark.parametrize("budget", ["block", "sub-block"])
+def test_kimi_hits_equal_block_mode(dcp: int, budget: str):
+    """CPU simulation of Kimi-K3.1 at DCP, scaled down (16-token hash and KDA
+    blocks, an MLA block of 16 x dcp tokens): multi-turn sessions without
+    memory pressure hit, request by request, as in block mode, which hits at
+    every hash block inside the MLA block."""
+    hits = {}
+    for mode in ("block", "snapshot"):
+        scheduler = _scheduler(_kimi_groups(), num_blocks=4096, mode=mode, dcp=dcp)
+        scheduler_block = scheduler.block_size
+        scheduler.max_num_scheduled_tokens = (
+            scheduler_block if budget == "block" else scheduler_block * 4 // 5
+        )
+        prompts = _sessions(random.Random(0), 60, 300, 200, 1500)
+        hits[mode] = _hits(scheduler, prompts)
+    assert hits["snapshot"] == hits["block"]
+    # Most hits end inside an MLA block.
+    assert sum(h % (BS * dcp) != 0 for h in hits["block"]) > len(hits["block"]) // 2
+
+
+def test_tail_block_shared_with_a_deeper_snapshot():
+    """Kimi's layout at DCP 4: a 64-token MLA block over 16-token hash and
+    KDA blocks. A 41-token prompt saves states at 32 (its last hash boundary,
+    inside MLA block 0) and, decoding, at 64. The snapshot at 32 ends in block
+    0 under the key at 32; the one at 64 holds the same block under its full
+    key. Both resume, as in block mode; under pressure the state at 32 goes
+    first, then 64 and the KV-only 32 with it."""
+    prompt = list(range(41))
+    probes = [prompt[:33] + [9999] * 8, prompt + [7] * 29 + [1]]
+    hits = {}
+    for mode in ("block", "snapshot"):
+        scheduler = _scheduler(_kimi_groups(), num_blocks=64, mode=mode, dcp=4)
+        _run(scheduler, _request(prompt, max_tokens=30))
+        hits[mode] = [_hit(scheduler, p) for p in probes]
+    assert hits["block"] == hits["snapshot"] == [32, 64]
+
+    index = _index(scheduler)
+    n32, n64 = sorted(index.nodes.values(), key=lambda n: n.position)
+    assert (n32.position, n64.position, n64.parent) == (32, 64, n32)
+    (block,) = n32.blocks[3]
+    assert n64.blocks[3] == [block]
+    assert index.owner[block.block_id] == [(n32, 3), (n64, 3)]
+    assert block.block_hash_num_tokens == 64
+    assert make_block_hash_with_group_id(n32.key, 3) in index._keys(block)
+    assert _eviction_order(scheduler, {n32: "32", n64: "64"}) == ["32", "64"]
+    assert not _hashed(scheduler)
 
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
@@ -974,20 +1073,28 @@ def test_foreign_state_is_not_attached():
     assert node.state is not None and node.state != [foreign]
 
 
-@pytest.mark.parametrize("layout", list(LAYOUTS))
-def test_free_count_is_main_s(layout: str):
+@pytest.mark.parametrize(("layout", "dcp", "pmu"), CASES)
+def test_free_count_is_main_s(layout: str, dcp: int, pmu: int | None):
     """The index never changes the free count: not when making room, not on
     an external eviction, and not at release (same counts as block mode on a
     trace without pressure)."""
     groups = LAYOUTS[layout]()
     schedulers = {
-        mode: _scheduler(groups, num_blocks=256, mode=mode, max_num_batched_tokens=64)
+        mode: _scheduler(
+            groups,
+            num_blocks=256,
+            mode=mode,
+            max_num_batched_tokens=64,
+            dcp=dcp,
+            prefix_match_unit=pmu,
+        )
         for mode in ("block", "snapshot")
     }
     prompts = _trace_prompts(random.Random(2), 12)
     for scheduler in schedulers.values():
+        hbs = _hash_block_size(scheduler)
         for prompt in prompts[:6]:
-            scheduler.add_request(_request(prompt, max_tokens=5))
+            scheduler.add_request(_request(prompt, max_tokens=5, hash_block_size=hbs))
     while any(s.requests for s in schedulers.values()):
         counts = {}
         for mode, scheduler in schedulers.items():
@@ -999,11 +1106,11 @@ def test_free_count_is_main_s(layout: str):
     pool = scheduler.kv_cache_manager.block_pool
     index = _index(scheduler)
     num_free = pool.get_num_free_blocks()
-    index.make_room(pool.get_num_uncached_free_blocks(num_free) + 2)
+    index.make_room(pool.get_num_uncached_free_blocks(num_free) + 1)
     index.check()
     assert pool.get_num_free_blocks() == num_free
-    (block_id, _), *_ = index.owner.items()
-    scheduler.kv_cache_manager.evict_blocks({block_id})
+    for block_id in list(index.owner)[:1]:
+        scheduler.kv_cache_manager.evict_blocks({block_id})
     index.check(quiescent=True)
     assert pool.get_num_free_blocks() == num_free
 
@@ -1073,16 +1180,16 @@ def test_reset_clears_the_index_only_when_the_pool_resets():
 
 
 @pytest.mark.parametrize(
-    ("groups", "match"),
+    ("groups", "dcp", "match"),
     [
-        (lambda: [_mamba_group()], "without full-attention"),
-        # The default hash block (16) is below the Mamba block: fine hits.
-        (lambda: [_fa_group(), _mamba_group(block_size=32)], "finer than"),
+        (lambda: [_mamba_group()], 1, "without full-attention"),
+        # Main refuses DCP beside a sliding window too.
+        (lambda: [_fa_group(), _swa_group()], 2, "decode context parallelism"),
     ],
 )
-def test_unsupported_layouts_are_rejected(groups, match: str):
+def test_unsupported_layouts_are_rejected(groups, dcp: int, match: str):
     with pytest.raises(ValueError, match=f"does not support.*{match}"):
-        _scheduler(groups(), num_blocks=32)
+        _scheduler(groups(), num_blocks=32, dcp=dcp)
 
 
 def test_full_attention_groups_of_different_block_sizes():
