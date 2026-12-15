@@ -298,3 +298,9 @@ class SchedulerInterface(ABC):
         """The `GET /snapshot/layout` body, or None if the engine has no
         snapshots (see `get_snapshot_layout` in `vllm.v1.core.prefix_snapshot`)."""
         return None
+
+    def get_snapshot_keys(self, since: int) -> dict[str, Any] | None:
+        """The `GET /snapshot/keys` body: resumable snapshot ids added and
+        removed since version `since`, or None if the engine has no snapshot
+        keys."""
+        return None
