@@ -228,7 +228,8 @@ When `--api-key` is configured, the following endpoints require Bearer token aut
 - `/v1/load_lora_adapter` - Load a LoRA adapter (can alter model behavior; only available when `--enable-lora` is set and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`)
 - `/v1/unload_lora_adapter` - Unload a LoRA adapter (can alter model behavior; only available when `--enable-lora` is set and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`)
 - `/inference/v1/generate` - Generate completions (available when `--enable-scale-out` is set, or with `--tokens-only`; otherwise returns HTTP 403 with instructions to enable it)
-- `/inference/v1/snapshot/keys` - Block hashes of the prompt prefixes each engine holds (same availability as `/inference/v1/generate`). With the hash parameters from `/snapshot/layout`, a caller can test whether a known prompt is cached; give tenants different `cache_salt` values to keep their prefixes apart
+- `/inference/v1/snapshot/layout` - Prefix-cache block hash parameters, including `none_hash`, and the snapshot namespace (same availability as `/inference/v1/generate`; only with a cryptographic hash algorithm; see [Prefix Snapshots for Routers](../features/prefix_snapshots.md))
+- `/inference/v1/snapshot/keys` - Block hashes of the prompt prefixes each engine holds (same availability as `/inference/v1/generate`). With the hash parameters from `/inference/v1/snapshot/layout`, a caller can test whether a known prompt is cached; give tenants different `cache_salt` values to keep their prefixes apart
 - `/cohere/v2/chat/render` - Render Cohere Chat v2 requests (requires `VLLM_ENABLE_COHERE_API=1` and either `--enable-scale-out` or `--tokens-only`)
 - `/v2/embed` - Cohere Embed API
 - `/v2/rerank` - Cohere Rerank API
@@ -261,7 +262,6 @@ The following endpoints **do not require authentication** even when `--api-key` 
 
 - `/metrics` - Prometheus metrics, including model, throughput, queue, and KV-cache statistics
 - `/kv_event_sources` - KV-event publisher configuration for each data-parallel rank, which may reveal internal transport endpoints (when KV events are configured)
-- `/snapshot/layout` - Prefix-cache block hash parameters and snapshot namespace (only with a cryptographic hash algorithm; see [Prefix Snapshots for Routers](../features/prefix_snapshots.md))
 - `/tokenize` - Tokenize text (not gated by `--enable-scale-out`)
 - `/detokenize` - Detokenize tokens
 - `/health` - Health check

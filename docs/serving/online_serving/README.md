@@ -161,7 +161,7 @@ Scale-out APIs are disabled by default on `vllm serve`. Set `--enable-scale-out`
     - Generate completions from token IDs, optionally with detokenized text (`output_mode`)
 - `/inference/v1/abort_requests` - Abort in-flight requests (registered wherever `/inference/v1/generate` is)
 - `/abort_requests` - Unauthenticated alias of `/inference/v1/abort_requests` (`--tokens-only` only)
-- `/inference/v1/snapshot/keys` - Each engine's resumable prefix keys, for routers (see [Prefix Snapshots for Routers](../../features/prefix_snapshots.md))
+- `/inference/v1/snapshot/layout`, `/inference/v1/snapshot/keys` - Hash parameters and each engine's resumable prefix keys, for routers (see [Prefix Snapshots for Routers](../../features/prefix_snapshots.md))
 
 ### Renderer APIs
 

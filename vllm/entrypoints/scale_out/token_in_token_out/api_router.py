@@ -109,6 +109,18 @@ def _parse_since(since: str | None) -> dict[int, int]:
     return versions
 
 
+@router.get("/inference/v1/snapshot/layout")
+async def snapshot_layout(raw_request: Request):
+    """What a router needs to compute this engine's snapshot ids."""
+    layout = await engine_client(raw_request).get_snapshot_layout()
+    if layout is None:
+        raise VLLMNotFoundError(
+            "This server has no snapshots: they need prefix caching or a KV "
+            "connector, and a cryptographic --prefix-caching-hash-algo."
+        )
+    return layout
+
+
 @router.get("/inference/v1/snapshot/keys")
 async def snapshot_keys(raw_request: Request, since: str | None = None):
     """Each engine's resumable snapshot keys added and removed since the version
