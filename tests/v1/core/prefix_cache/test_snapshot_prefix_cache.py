@@ -212,6 +212,7 @@ def _request(
     max_tokens: int = 1,
     priority: int = 0,
     hash_block_size: int = BS,
+    cache_salt: str | None = None,
     **params,
 ) -> Request:
     return Request(
@@ -223,6 +224,7 @@ def _request(
         pooling_params=None,
         priority=priority,
         block_hasher=get_request_block_hasher(hash_block_size, sha256),
+        cache_salt=cache_salt,
     )
 
 
@@ -283,6 +285,25 @@ def _hit(scheduler: Scheduler, tokens: list[int]) -> int:
     request = _request(tokens, hash_block_size=_hash_block_size(scheduler))
     _, num_hit, _ = scheduler.kv_cache_manager.get_computed_blocks(request)
     return num_hit
+
+
+@pytest.mark.parametrize("hybrid", [True, False])
+def test_cache_salt_separates_snapshots(hybrid: bool):
+    """A snapshot keys the block hashes, so a `cache_salt` hits only its own
+    salt's snapshots, as in block mode."""
+    groups = [_fa_group(), _mamba_group()] if hybrid else [_fa_group()]
+    tokens = list(range(53))
+    hits = {}
+    for mode in ("block", "snapshot"):
+        scheduler = _scheduler(groups, num_blocks=48, mode=mode)
+        _run(scheduler, _request(tokens, cache_salt="a"))
+        hits[mode] = []
+        for salt in ("a", "b", None):
+            request = _request(tokens, cache_salt=salt)
+            _, num_hit, _ = scheduler.kv_cache_manager.get_computed_blocks(request)
+            hits[mode].append(num_hit)
+    assert hits["snapshot"] == hits["block"]
+    assert hits["snapshot"][0] > 0 and hits["snapshot"][1:] == [0, 0]
 
 
 def _queue(scheduler: Scheduler) -> list[int]:
