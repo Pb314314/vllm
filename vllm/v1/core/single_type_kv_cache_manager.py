@@ -576,9 +576,9 @@ class SingleTypeKVCacheManager(ABC):
         self._pending_cow_copies = []
         return pending_copies
 
-    def estimate_cached_tokens(self, request: Request) -> int:
-        """Estimate the longest hashed token prefix for `request`."""
-        for block in reversed(self.req_to_blocks.get(request.request_id, ())):
+    def estimate_cached_tokens(self, request_id: str) -> int:
+        """Estimate the longest hashed token prefix for `request_id`."""
+        for block in reversed(self.req_to_blocks.get(request_id, ())):
             if block.block_hash_num_tokens:
                 return block.block_hash_num_tokens
         return 0
@@ -1961,6 +1961,7 @@ class MambaManager(SingleTypeKVCacheManager):
         num_speculative_blocks: int = 0
         num_prefill_checkpoint_blocks: int = 0
         prefill_checkpoint_alignment: int | None = None
+        prefill_chunk_alignment: int = 1
 
     block_table_token_alignment: ClassVar[int | None] = None
 
@@ -2626,14 +2627,11 @@ class MambaManager(SingleTypeKVCacheManager):
         self._pending_prefill_checkpoints = {}
         return pending
 
-    def estimate_cached_tokens(self, request: Request) -> int:
-        cached = super().estimate_cached_tokens(request)
-        if (idx := self._decode_resume_block_to_cache(request)) is not None:
-            # Cached by `cache_blocks_on_free`.
-            cached = max(cached, (idx + 1) * self.block_size)
+    def estimate_cached_tokens(self, request_id: str) -> int:
+        cached = super().estimate_cached_tokens(request_id)
         if (
             self.prefix_caching
-            and (tip := self._req_tip.get(request.request_id)) is not None
+            and (tip := self._req_tip.get(request_id)) is not None
             and self.block_pool.get_cached_block(tip[1], [self.kv_cache_group_id])
             is not None
         ):
@@ -2756,43 +2754,36 @@ class MambaManager(SingleTypeKVCacheManager):
             return None
         return idx
 
-    def _decode_resume_block_to_cache(self, request: Request) -> int | None:
-        """Index of the held decode-crossed boundary state that
-        `cache_blocks_on_free` caches, or `None`."""
-        if not self.keep_decode_resume_state:
-            return None
-        blocks = self.req_to_blocks.get(request.request_id, [])
-        idx = self._decode_resume_block_idx(
-            request.request_id,
-            max(0, request.num_computed_tokens - request.num_in_flight_tokens),
-            request.num_prompt_tokens,
-        )
-        num_hashed_tokens = len(request.block_hashes) * self.block_pool.hash_block_size
-        if (
-            idx is not None
-            and idx < len(blocks)
-            and not blocks[idx].is_null
-            and blocks[idx].block_hash is None
-            and num_hashed_tokens >= (idx + 1) * self.block_size
-        ):
-            return idx
-        return None
-
     def cache_blocks_on_free(self, request: Request) -> None:
         """Cache the held latest decode-crossed boundary state and deprioritize
         superseded states."""
-        if (idx := self._decode_resume_block_to_cache(request)) is not None:
-            blocks = self.req_to_blocks[request.request_id]
-            self.block_pool.cache_full_blocks(
-                request=request,
-                blocks=blocks,
-                num_cached_blocks=idx,
-                num_full_blocks=idx + 1,
-                block_size=self.block_size,
-                kv_cache_group_id=self.kv_cache_group_id,
-                materialized=True,
+        if self.keep_decode_resume_state:
+            blocks = self.req_to_blocks.get(request.request_id, [])
+            idx = self._decode_resume_block_idx(
+                request.request_id,
+                max(0, request.num_computed_tokens - request.num_in_flight_tokens),
+                request.num_prompt_tokens,
             )
-            self._record_tip(request.request_id, blocks[idx])
+            num_hashed_tokens = (
+                len(request.block_hashes) * self.block_pool.hash_block_size
+            )
+            if (
+                idx is not None
+                and idx < len(blocks)
+                and not blocks[idx].is_null
+                and blocks[idx].block_hash is None
+                and num_hashed_tokens >= (idx + 1) * self.block_size
+            ):
+                self.block_pool.cache_full_blocks(
+                    request=request,
+                    blocks=blocks,
+                    num_cached_blocks=idx,
+                    num_full_blocks=idx + 1,
+                    block_size=self.block_size,
+                    kv_cache_group_id=self.kv_cache_group_id,
+                    materialized=True,
+                )
+                self._record_tip(request.request_id, blocks[idx])
         if self.enable_caching:
             self._deprioritize_superseded_state(request)
 

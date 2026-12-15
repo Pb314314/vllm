@@ -299,11 +299,9 @@ connector logs the number of objects it writes per block at startup.
 `store_pp_size` does not support Falcon-H1: an instance that stores more than
 one object per block fails to start.
 
-The connector logs a warning and ignores `store_pp_size` when:
-
-- HiSparse is enabled.
-- Store TP sharing is used with several KV cache groups, Mamba layers, or
-  attention layers with different KV cache specs.
+The connector logs a warning and ignores `store_pp_size` when Store TP sharing
+is used with several KV cache groups, Mamba layers, or attention layers with
+different KV cache specs.
 
 An instance that ignores `store_pp_size` uses the default keys.
 
@@ -533,10 +531,6 @@ keeps it from eviction until rank 0 commits it or `--prefix_index_pending_ttl_ms
   frees room); `error`; `dropped` for commits past the queue). For these
   operations `keys` counts candidates or nodes, not store keys. Failures are
   logged at most once a minute.
-- A request's `kv_transfer_params["snapshot"]` report (see
-  [Prefix Snapshots for Routers](prefix_snapshots.md)) also covers the store:
-  `deepest` is at least the last position the request commits, which may not be
-  committed yet.
 
 #### Automatic cache prefix
 

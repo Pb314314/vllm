@@ -40,6 +40,9 @@ from tests.v1.kv_connector.unit.test_mooncake_store_worker import (
     _make_store_sending_thread,
     _run_store_req,
 )
+from tests.v1.kv_connector.unit.test_mooncake_store_worker import (
+    _rank_local_db as _worker_rank_local_db,
+)
 from tests.v1.kv_connector.unit.utils import (
     EOS_TOKEN_ID,
     create_model_runner_output,
@@ -137,7 +140,7 @@ def _scheduler(*, snapshot=True, hit=0, full_attention=False, kv_unit=2048):
         num_preemptions=0,
         block_hashes=[bytes([i + 1]) * 32 for i in range(4)],
         all_token_ids=list(range(70)),
-        snapshot=None,
+        skip_reading_external_kv=False,
         shared_prefix_boundary=0,
     )
     scheduler._unfinished_requests["req-0"] = (request, ())
@@ -327,16 +330,15 @@ def test_default_unit_fits_the_granularity():
     assert scheduler._snapshot_unit == 2064
 
 
-def test_tip_counts_the_saves_still_in_flight():
-    """The report is built before the request's last save jobs are done (here
-    a finish-time state handoff), and already names where they commit."""
+def test_a_finish_time_handoff_commits_once_its_save_is_done():
+    """A state handed off when the request finishes, with an earlier save
+    still in flight, is committed only after both are done."""
     scheduler = _scheduler()
     request, _ = scheduler._unfinished_requests["req-0"]
     _done(scheduler, _step(scheduler, 0, 32, offers=[(1, 7, 32)]))
     in_flight = _step(scheduler, 32, 38)
     request.num_computed_tokens = 70
     scheduler.register_finished_partial_tail(request, TABLES, [(1, 9, 64)])
-    assert scheduler._snapshot_tip(request) == 64
     _done(scheduler, in_flight)
     handoff = _step(scheduler, done=True)
     _done(scheduler, handoff)
@@ -396,13 +398,12 @@ def test_snapshot_mode_keeps_the_save_path():
         store = _recording_store()
         dbs = []
         for group_id in (0, 1):
-            db = ChunkedTokenDatabase(
+            db = _worker_rank_local_db(
                 KeyMetadata("test-model", 0, 0, 0, (0, 1), group_id=group_id),
-                chunk_size=16,
-                hash_block_size=16,
+                16,
+                16,
+                buffers=(group_id,),
             )
-            db.set_kv_caches_base_addr([0x1000 * (group_id + 1)])
-            db.set_block_len([256])
             dbs.append(db)
         coord = _scheduler(snapshot=False)._store_coord
         thread = _make_store_sending_thread(store, coord=coord, token_databases=dbs)
@@ -448,7 +449,6 @@ def _engine_run(
     snapshot,
     prompts,
     lookahead,
-    hints=None,
     client=None,
     reset=False,
     specs=("full", "mamba"),
@@ -459,8 +459,8 @@ def _engine_run(
     **extra,
 ):
     """Serve `prompts` one after another through the real `Scheduler`, with
-    every save job reported done in its step. `hints[i]`, if given, is request
-    i's `snapshot_hint`; `reset` drops the HBM prefix cache between requests.
+    every save job reported done in its step; `reset` drops the HBM prefix
+    cache between requests.
     `on_scheduler(scheduler)` runs once it is built; `on_meta(meta)` runs on
     each step's connector metadata and returns extra worker metadata fields.
     Returns each step's scheduled tokens and save jobs, the states the core
@@ -494,8 +494,6 @@ def _engine_run(
             pooling_params=None,
             block_hasher=get_request_block_hasher(16, sha256, lookahead),
         )
-        if hints is not None:
-            request.kv_transfer_params = {"snapshot_hint": hints[i]}
         queue.append(request)
     steps, commits, reports = [], [], {}
     for _ in range(100):
@@ -604,53 +602,18 @@ def test_full_attention_commits_what_main_stores_and_no_more(
     assert commits == chains
 
 
-class _ResultLookupClient(_StubLookupClient):
-    """Answers request `r` with `results[r]`, else a miss."""
-
-    def __init__(self, results):
-        super().__init__(hit_tokens=0)
-        self.results = results
-
-    def lookup(self, req_id, num_tokens, block_hashes, non_block=False):
-        super().lookup(req_id, num_tokens, block_hashes, non_block)
-        return self.results.get(req_id, MooncakeLookupResult(0))
-
-
-def test_report_deepest_is_the_chain_tip():
-    """`deepest` is the last position the request commits; a request resumed
-    from the store counts its hit as `remote`."""
-    prompt = list(range(70))
-    client = _ResultLookupClient({"r1": MooncakeLookupResult(32)})
-    _, _, commits, reports = _engine_run(
-        True,
-        [prompt, prompt],
-        0,
-        hints=[{"position": 0}, {"position": 0}],
-        client=client,
-        reset=True,
-        load_async=False,
-    )
-    first, second = reports["r0"]["snapshot"], reports["r1"]["snapshot"]
-    assert first["deepest"]["position"] == max(p for c in commits for p in c[2])
-    assert first["hit"] == {"hbm": 0, "remote": 0, "hint_used": ""}
-    assert second["deepest"] == first["deepest"]
-    assert second["hit"] == {"hbm": 0, "remote": 32, "hint_used": ""}
-
-
-def test_report_deepest_covers_what_the_store_commits():
+def test_store_commits_without_hbm_prefix_caching():
     """Without HBM prefix caching nothing stays cached locally, but the prompt
-    is still committed to the store: `deepest` names it."""
-    _, _, commits, reports = _engine_run(
+    is still committed to the store."""
+    _, _, commits, _ = _engine_run(
         True,
         [list(range(70))],
         0,
-        hints=[{"position": 0}],
         specs=("full",),
         prefix_caching=False,
         prefix_index_kv_unit_tokens=32,
     )
     assert commits == [("r0", 0, [32]), ("r0", 32, [64])]
-    assert reports["r0"]["snapshot"]["deepest"]["position"] == 64
 
 
 @pytest.mark.parametrize(
@@ -919,9 +882,7 @@ def _snapshot_worker(store=None, *, full_attention=False, attn_groups=()):
     thread = _make_partial_tail_send_thread(store)
     token_dbs = thread.token_databases
     if attn_groups:
-        mamba_db = ChunkedTokenDatabase(
-            _key_metadata(len(attn_groups)), chunk_size=16, hash_block_size=4
-        )
+        mamba_db = _worker_rank_local_db(_key_metadata(len(attn_groups)), 16, 4)
         token_dbs = [db for _, db in attn_groups] + [mamba_db]
     groups = [
         make_kv_cache_group(
@@ -1155,9 +1116,7 @@ def _key_metadata(group_id):
 
 def _rank_local_db(chunk_size, group_id=0):
     """A rank-local Store chunk is the block (DCP: the DCP-sharded block)."""
-    return ChunkedTokenDatabase(
-        _key_metadata(group_id), chunk_size=chunk_size, hash_block_size=4
-    )
+    return _worker_rank_local_db(_key_metadata(group_id), chunk_size, 4)
 
 
 def _node_keys(worker, positions, hashes, full_attention=False):
@@ -1196,7 +1155,7 @@ def test_only_the_partial_last_chunk_moves():
     ends on the chunk grid: those stay in keys. Every Store shard's key of the
     partial chunk moves."""
     layout = TPShardedStoreLayout(_key_metadata(0), 16, 4, 1, 2, 0, store_chunk_size=8)
-    db = ChunkedTokenDatabase(_key_metadata(0), 8, 4, store_layout=layout)
+    db = ChunkedTokenDatabase(_key_metadata(0), 8, store_layout=layout)
     worker = _snapshot_worker(attn_groups=[(16, db)])
     hashes = _hashes()
     kv, states = _keys_of(worker, hashes), _keys_of(worker, hashes, 1)
@@ -1793,13 +1752,12 @@ def test_a_prompt_the_engine_saved_and_committed_resumes_from_the_store():
         coord = connector._store_coord
         dbs = []
         for group_id in range(len(coord.kv_cache_groups)):
-            db = ChunkedTokenDatabase(
+            db = _worker_rank_local_db(
                 KeyMetadata("test-model", 0, 0, 0, (0, 1), group_id=group_id),
-                chunk_size=16,
-                hash_block_size=16,
+                16,
+                16,
+                buffers=(group_id,),
             )
-            db.set_kv_caches_base_addr([0x1000 * (group_id + 1)])
-            db.set_block_len([256])
             dbs.append(db)
         workers["thread"] = _make_store_sending_thread(
             store, coord=coord, token_databases=dbs

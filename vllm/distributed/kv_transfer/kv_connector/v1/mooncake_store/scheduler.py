@@ -6,8 +6,8 @@
 """Scheduler-side logic for MooncakeStoreConnector."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
-from typing import Any, NamedTuple
+from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
@@ -38,7 +38,7 @@ from vllm.v1.core.kv_cache_utils import (
     is_mamba_prefix_caching_group,
     resolve_kv_cache_block_sizes,
 )
-from vllm.v1.core.prefix_snapshot import SnapshotLayout, snapshot_report
+from vllm.v1.core.prefix_snapshot import SnapshotLayout
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -303,7 +303,11 @@ class MooncakeStoreScheduler:
         Returns `(None, False)` when an async lookup is still in flight,
         signaling the scheduler to retry this request on a later step.
         """
-        if not self.enable_lookup or request.request_id in self._load_failed_req_ids:
+        if (
+            not self.enable_lookup
+            or request.skip_reading_external_kv
+            or request.request_id in self._load_failed_req_ids
+        ):
             return 0, False
 
         if request.num_tokens < self._lookup_align():
@@ -991,45 +995,6 @@ class MooncakeStoreScheduler:
         self._snapshot_add_job(rec, job)
         self._snapshot_commit(job.req_id, rec)
         self._snapshot_maybe_retire(job.req_id, rec)
-
-    def _snapshot_tip(self, request: Request) -> int:
-        """The deepest position the request's chain reaches once its queued
-        save jobs, finish-time ones included, are done."""
-        rid = request.request_id
-        rec = self._snapshot_reqs.get(rid) or _SnapshotReq(
-            request.block_hashes, request.num_prompt_tokens
-        )
-        tip = replace(
-            rec,
-            tails=set(rec.tails),
-            states={p: set(groups) for p, groups in rec.states.items()},
-            jobs=set(),
-            finished=True,
-        )
-        for job_id in rec.jobs:
-            self._snapshot_add_job(tip, self._snapshot_jobs[job_id])
-        for req_meta in (
-            self._finished_partial_tail_metas.get(rid),
-            self._finished_lookahead_metas.get(rid),
-        ):
-            if req_meta is not None:
-                self._snapshot_add_job(tip, self._snapshot_job(req_meta))
-        return max(self._snapshot_positions(tip), default=rec.parent)
-
-    def snapshot_report(
-        self, request: Request, num_cached_tokens: int, epoch: int
-    ) -> dict[str, Any]:
-        """The request's `kv_transfer_params["snapshot"]` (see
-        `vllm.v1.core.prefix_snapshot.snapshot_report`): `deepest` also
-        covers the snapshots the request commits to the store."""
-        assert request.snapshot is not None
-        return snapshot_report(
-            request.snapshot,
-            request.block_hashes,
-            max(num_cached_tokens, self._snapshot_tip(request)),
-            self._snapshot_layout,
-            epoch,
-        )
 
     def _snapshot_positions(self, rec: _SnapshotReq) -> list[int]:
         """Resumable positions past the chain's parent whose KV and states are

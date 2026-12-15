@@ -16,7 +16,7 @@ the first `m + L` tokens, not only the first `m`.
 import hashlib
 import json
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -31,10 +31,6 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 
 SnapshotResume = Literal["state", "kv_prefix"]
-
-# The request and response key in `kv_transfer_params`.
-SNAPSHOT_HINT_KEY = "snapshot_hint"
-SNAPSHOT_KEY = "snapshot"
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,7 +121,7 @@ def get_snapshot_layout(
                 g.manager_cls.__name__,
                 g.block_size,
                 g.dcp_sharded,
-                [repr(spec) for spec in g.distinct_specs],
+                sorted({repr(spec) for spec in g.kv_cache_specs.values()}),
             ]
             for g in kv_cache_config.kv_cache_groups
         ],
@@ -197,103 +193,3 @@ def next_snapshot_epoch(epoch: int = 0) -> int:
     """A new engine epoch: the wall clock in milliseconds, and always above
     `epoch`, so that it also differs from the epochs of earlier engines."""
     return max(epoch + 1, time.time_ns() // 1_000_000)
-
-
-@dataclass(slots=True)
-class SnapshotRequest:
-    """A request that asked for its snapshot report."""
-
-    # The hint position, 0 if none or ignored.
-    hint: int
-    hint_ignored: bool
-    # Tokens found in this engine's prefix cache and loaded by the KV
-    # connector when the request was first scheduled.
-    num_hbm_tokens: int = 0
-    num_remote_tokens: int = 0
-
-
-def parse_snapshot_hint(
-    kv_transfer_params: Mapping[str, Any] | None,
-    block_hashes: Sequence[BlockHash],
-    num_tokens: int,
-    layout: SnapshotLayout,
-    epoch: int,
-) -> SnapshotRequest | None:
-    """Read `kv_transfer_params["snapshot_hint"]`.
-
-    A request opts in by sending the key; `{"position": 0}` asks for the
-    report without a hint. A hint is used only if its position is a multiple
-    of the granularity in `(0, snapshot_top]` and its optional epoch equals
-    the engine's; anything else is ignored rather than rejected.
-
-    Returns:
-        The request's snapshot state, or None if it did not send the key.
-
-    """
-    if not kv_transfer_params or SNAPSHOT_HINT_KEY not in kv_transfer_params:
-        return None
-    hint = kv_transfer_params[SNAPSHOT_HINT_KEY]
-    if not isinstance(hint, Mapping):
-        hint = {}
-    position = hint.get("position")
-    if type(position) is int and position == 0:
-        return SnapshotRequest(hint=0, hint_ignored=False)
-    hint_epoch = hint.get("epoch")
-    valid = (
-        type(position) is int
-        and position % layout.granularity == 0
-        and 0 < position <= snapshot_top(num_tokens, len(block_hashes), layout)
-        and (hint_epoch is None or hint_epoch == epoch)
-    )
-    return SnapshotRequest(hint=position if valid else 0, hint_ignored=not valid)
-
-
-def snapshot_report(
-    request: SnapshotRequest,
-    block_hashes: Sequence[BlockHash],
-    num_cached_tokens: int,
-    layout: SnapshotLayout,
-    epoch: int,
-) -> dict[str, Any]:
-    """The response's `kv_transfer_params["snapshot"]`.
-
-    Args:
-        request: The request's snapshot state.
-        block_hashes: The request's block hashes.
-        num_cached_tokens: The request's longest prefix this engine keeps
-            cached, from `KVCacheManager.estimate_cached_tokens`. For a
-            hybrid request it can stop short of the prefix the request
-            resumed from (0 for a request that saved no new state), which
-            was cached when the request was scheduled.
-        layout: The engine's snapshot layout.
-        epoch: The engine's epoch.
-
-    """
-    g = layout.granularity
-    hit = request.num_hbm_tokens + request.num_remote_tokens
-    hashed = len(block_hashes) * layout.hash_block_size
-    deepest = min(max(num_cached_tokens, hit), hashed) // g * g
-    if request.hint_ignored:
-        hint_used = "ignored"
-    elif request.hint == 0:
-        hint_used = ""
-    elif hit == request.hint:
-        hint_used = "resolved"
-    elif hit > request.hint:
-        hint_used = "deeper"
-    else:
-        hint_used = "fallback"
-    return {
-        "deepest": {
-            "position": deepest,
-            "snapshot_id": snapshot_id(
-                layout.namespace, block_hashes, deepest, layout.hash_block_size
-            ),
-        },
-        "hit": {
-            "hbm": request.num_hbm_tokens,
-            "remote": request.num_remote_tokens,
-            "hint_used": hint_used,
-        },
-        "epoch": epoch,
-    }
