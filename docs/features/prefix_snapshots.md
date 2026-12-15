@@ -84,6 +84,7 @@ It builds the request the frontend would send, passes it through the engine's ow
 - Pass `lora_request` with the adapter the serving path resolves for the request: the one named by `model`, whose path `/v1/models` lists as `root`. `/v1/chat/completions` also applies a `--default-mm-loras` adapter when the messages contain that modality; `/render` followed by generate does not.
 - Requests with `content_parts` (media the server expands itself) cannot be hashed outside the engine; the function raises.
 - The hashes are for matching only. Never send them to the engine as `EngineCoreRequest.block_hashes`.
+- The cost grows with the prompt: for 128k tokens, about 6 ms with `sha256` and 10 ms with `sha256_cbor` at a hash block size of 576, and about 17 ms and 30 ms at 16 (one GB200 CPU core). Most of it is encoding the tokens of each block, which the engine also does; a router written in another language hashes natively against the test vectors below.
 
 Routers not written in Python reproduce the same hashes from the shared test vectors in `rust/src/engine-core-client/src/tests/prompt_block_hash_vectors.json`: `cases` for text with LoRA and `cache_salt`, and `mm_cases` for multimodal requests in the render format. Prefer `--prefix-caching-hash-algo sha256_cbor` for such routers: `sha256` hashes Python pickles, whose bytes depend on which equal strings in a block are the same object.
 
