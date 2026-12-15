@@ -8,7 +8,7 @@ group, the blocks of `[skipped(p), p)`, where `skipped` is the group manager's
 needs all of `[0, p)`; a window group (sliding window, chunked local, Mamba
 state) needs only its window ending at `p`. The index keeps one node per
 snapshot, holding the prefix blocks it adds to its parent and its windows.
-It matches a request against its own snapshot ids (hint first, then deeper)
+It matches a request against its own snapshot ids (the deepest it holds)
 and evicts by snapshot: LRU over nodes, leaves first. Nodes hold no
 block references; idle snapshot blocks stay free at `ref_cnt == 0`, and a
 victim's blocks are uncached and moved to the head of the free queue right
@@ -872,7 +872,7 @@ class SnapshotIndex:
         rs = self.reqs.pop(request.request_id, None)
         if rs is None:
             return
-        if self.hybrid:
+        if self.pending_group_ids:
             self._deprioritize_superseded_state(request, rs)
         if rs.tip is None:
             return
@@ -1165,7 +1165,7 @@ class SnapshotIndex:
             for node, _ in entries:
                 assert node.alive and self.nodes[node.key] is node
                 assert any(b.block_id == block_id for b in node.all_blocks())
-        assert self.hybrid or not (self.deprioritized or self.tips)
+        assert self.pending_group_ids or not (self.deprioritized or self.tips)
         assert all(node.alive for node in (*self.lru, *self.deprioritized))
         uses = [node.last_use for node in self.lru]
         assert uses == sorted(uses), "LRU out of recency order"

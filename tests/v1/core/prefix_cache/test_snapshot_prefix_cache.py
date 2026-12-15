@@ -597,13 +597,15 @@ def _turn(scheduler: Scheduler, tokens: list[int]) -> SnapshotNode:
     return _index(scheduler).nodes[request.block_hashes[pos // BS - 1]]
 
 
-@pytest.mark.parametrize("hybrid", [True, False])
-def test_superseded_turn_goes_first(hybrid: bool):
+@pytest.mark.parametrize("layout", ["mamba", "full", "swa"])
+def test_superseded_turn_goes_first(layout: str):
     """Main's hybrid rule (`MambaManager._deprioritize_superseded_state`): a
     finished turn keeps its state and the one it resumed from (a fallback);
     the state before goes ahead of every other victim, here an older session
-    `b`, first superseded first. Full attention keeps plain LRU order."""
-    groups = [_fa_group(), _mamba_group()] if hybrid else [_fa_group()]
+    `b`, first superseded first. Without a Mamba group, as in main, no
+    snapshot goes ahead of LRU order."""
+    extra = {"mamba": [_mamba_group()], "full": [], "swa": [_swa_group()]}[layout]
+    groups = [_fa_group(), *extra]
     scheduler = _scheduler(groups, num_blocks=48)
     index = _index(scheduler)
     labels = {_turn(scheduler, list(range(5000, 5037))): "b"}
@@ -611,12 +613,17 @@ def test_superseded_turn_goes_first(hybrid: bool):
         for turn, end in enumerate((37, 53, 69)):
             node = _turn(scheduler, list(range(base, base + end)))
             labels[node] = f"{name}{turn + 1}"
-    order = _eviction_order(scheduler, labels)
-    if hybrid:
-        assert order == ["a1", "c1", "b", "a2", "a3", "c2", "c3"]
-    else:
+    if layout != "mamba":
         assert not index.deprioritized and not index.tips
-        assert order == ["b", "a3", "a2", "a1", "c3", "c2", "c1"]
+    order = _eviction_order(scheduler, labels)
+    assert (
+        order
+        == {
+            "mamba": ["a1", "c1", "b", "a2", "a3", "c2", "c3"],
+            "full": ["b", "a3", "a2", "a1", "c3", "c2", "c1"],
+            "swa": ["b", "a3", "a2", "a1", "c3", "c2", "c1"],
+        }[layout]
+    )
 
 
 def test_fork_point_is_not_deprioritized():
