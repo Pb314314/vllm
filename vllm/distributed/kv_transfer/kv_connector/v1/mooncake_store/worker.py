@@ -10,6 +10,7 @@ Includes the store worker, transfer threads, lookup server,
 and MooncakeDistributedStore integration.
 """
 
+import collections
 import dataclasses
 import functools
 import itertools
@@ -19,7 +20,7 @@ import queue
 import socket
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -62,7 +63,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
     ReqMeta,
+    SnapshotCommit,
     TailKeyBoundary,
+    get_store_snapshot_layout,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (  # noqa: E501
     ATTENTION_STORE_LAYOUTS,
@@ -75,6 +78,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     StoreLayout,
     StoreShardId,
     TokenMajorStoreLayout,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_index import (  # noqa: E501
+    MooncakePrefixIndex,
+    PrefixIndexReply,
+    PrefixIndexStatus,
+    PrefixNode,
+    PrefixNodeKind,
+    set_pending_protection,
+    snapshot_prefix_index,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
     LOOKUP_MSG,
@@ -102,6 +114,7 @@ from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
     resolve_kv_cache_block_sizes,
 )
+from vllm.v1.core.prefix_snapshot import SnapshotLayout, snapshot_top
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -116,6 +129,37 @@ from .metrics import MooncakeStoreConnectorStats
 logger = init_logger(__name__)
 
 MOONCAKE_NO_AVAILABLE_HANDLE = -200
+# Snapshot chains waiting on worker rank 0 for the master; past it the oldest
+# are dropped (a later chain of the request is retried from the master's parent).
+SNAPSHOT_COMMIT_QUEUE_LIMIT = 1024
+PREFIX_INDEX_WARNING_INTERVAL_S = 60.0
+# Bound the external reset's wait for a commit in flight (the reset client
+# gives up after 60 s) and the one at shutdown.
+PREFIX_INDEX_RESET_TIMEOUT_S = 30.0
+PREFIX_INDEX_CLOSE_TIMEOUT_S = 5.0
+# A lost index whose re-create fails (e.g. during a master failover) is
+# created again on later calls for this long, then turned off.
+PREFIX_INDEX_RECREATE_TIMEOUT_S = 30.0
+# Why the prefix index is off for good; anything else is transient.
+_PREFIX_INDEX_OFF_REASONS = {
+    PrefixIndexStatus.NOT_SUPPORTED: (
+        "the Mooncake client or master predates the prefix index"
+    ),
+    PrefixIndexStatus.DISABLED: (
+        "the Mooncake master runs without --enable_prefix_index"
+    ),
+    PrefixIndexStatus.CONFLICT: (
+        "an engine with other store keys (e.g. other Store layout settings) created it"
+    ),
+    PrefixIndexStatus.LIMIT: "the tenant holds as many prefix indexes as allowed",
+}
+# A commit the master refused for missing objects, or because the tenant
+# holds as many nodes as allowed (until eviction frees room), not an error.
+_PREFIX_COMMIT_REJECTED = (
+    PrefixIndexStatus.OBJECT_NOT_FOUND,
+    PrefixIndexStatus.PARENT_NOT_FOUND,
+    PrefixIndexStatus.LIMIT,
+)
 _T = TypeVar("_T")
 
 
@@ -662,6 +706,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
         # store_job_id -> times this rank finished with it, drained every step
         # so the scheduler can release the blocks it referenced for those jobs.
         self._completed_saves: dict[int, int] = {}
+        # Finished jobs that did not store everything they were given.
+        self._failed_saves: set[int] = set()
         self.enable_kv_event = enable_kv_event
         # Caller always passes a non-None ReplicateConfig — see
         # MooncakeStoreWorker.__init__ where store_replicate_config is built.
@@ -702,12 +748,13 @@ class KVCacheStoreSendingThread(KVTransferThread):
             self._saved_offset.pop(req_id, None)
             self._retry_token_ids.pop(req_id, None)
 
-    def finish_store_job(self, req_meta: ReqMeta) -> None:
+    def finish_store_job(self, req_meta: ReqMeta, stored: bool = True) -> None:
         """Retire a job from the ledger and report its blocks as no longer read.
 
         Every path out of a job must reach this, skips and failures included: a
         job that never reports leaves its blocks referenced for the rest of the
         run. The discard is a no-op for a job whose generation already retired.
+        `stored` is False unless the job's keys are all in the store.
         """
         store_job_id = req_meta.store_job_id
         assert store_job_id is not None, (
@@ -720,12 +767,20 @@ class KVCacheStoreSendingThread(KVTransferThread):
             self._completed_saves[store_job_id] = (
                 self._completed_saves.get(store_job_id, 0) + 1
             )
+            if not stored:
+                self._failed_saves.add(store_job_id)
 
     def take_completed_saves(self) -> dict[int, int]:
         with self.done_task_lock:
             completed = self._completed_saves
             self._completed_saves = {}
         return completed
+
+    def take_failed_saves(self) -> set[int]:
+        with self.done_task_lock:
+            failed = self._failed_saves
+            self._failed_saves = set()
+        return failed
 
     def _record_saved_offset(self, req_meta: ReqMeta, offset: int) -> None:
         # Guard on job liveness so neither a concurrent finish/preempt pop nor a
@@ -976,6 +1031,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         # The single `finally` is the only way out, so the scheduler releases
         # this job's GPU block references however the job ends.
         save_completed = False
+        nothing_to_save = False
         available_token_len = 0
         checkpoint_len = 0
         req_id = req_meta.req_id
@@ -1016,6 +1072,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
 
             save_start = self._saved_offset.get(req_id, 0)
             if checkpoint_len <= save_start:
+                nothing_to_save = True
                 return
 
             # Within each lcm region only per-spec relevant chunks are loaded
@@ -1310,7 +1367,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     token_ids_start,
                     event_token_ids,
                 )
-            self.finish_store_job(req_meta)
+            self.finish_store_job(req_meta, stored=save_completed or nothing_to_save)
             self.request_queue.task_done()
 
 
@@ -1621,8 +1678,18 @@ def _reused_transfer_engine() -> SharedMooncakeTransferEngine:
 class MooncakeStoreWorker:
     """Worker-side component for MooncakeStoreConnector."""
 
-    # Bare workers built with __new__ in tests read this default.
+    # Bare workers built with __new__ in tests read these defaults.
     _reuse_pd_transfer_engine: bool = False
+    # `enable_prefix_index`, until worker rank 0 falls back to the per-key path.
+    _prefix_index_enabled = False
+    # Worker rank 0: the index its lookups match and its committer commits
+    # snapshots to; None before, or once it is off.
+    _prefix_index: MooncakePrefixIndex | None = None
+    # Rank 0 turned the index off; its next worker metadata says so once.
+    _prefix_index_off_unreported = False
+    # When a re-create of the lost index first failed.
+    _prefix_index_lost_at: float | None = None
+    _snapshot_committer: ThreadPoolExecutor | None = None
 
     @staticmethod
     def _create_mem_pool(
@@ -1770,6 +1837,13 @@ class MooncakeStoreWorker:
             )
         if preferred_segment is not None:
             self.store_replicate_config.preferred_segment = preferred_segment
+        # A capacity-only instance transfers no KV; its scheduler ignores it too.
+        self._prefix_index_enabled = (
+            extra_config.get("enable_prefix_index", False) and not self._capacity_only
+        )
+        # Every rank's puts wait for worker rank 0 to commit them.
+        if self._prefix_index_enabled:
+            set_pending_protection(self.store_replicate_config, True)
 
         logger.info(
             "Mooncake mode=%s (global_segment_size=%d, local_buffer_size=%d, "
@@ -1894,6 +1968,8 @@ class MooncakeStoreWorker:
                 extra_config.get("store_pp_size"),
             )
         self._init_lookup_key_prefixes()
+        if self._prefix_index_enabled and parallel_config.rank == 0:
+            self._init_prefix_index(vllm_config)
         if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE:
             self._selective_lease = SelectiveLookupLease(
                 self.store,
@@ -2462,6 +2538,12 @@ class MooncakeStoreWorker:
         """
         if self._capacity_only or not self.can_put:
             return
+        if self._prefix_index is not None and metadata.snapshot_commits:
+            self._queue_snapshot_commits(metadata.snapshot_commits)
+        if metadata.prefix_index_off and self._prefix_index_enabled:
+            # Worker rank 0 fell back to the per-key lookup: put as main does.
+            self._prefix_index_enabled = False
+            set_pending_protection(self.store_replicate_config, False)
 
         # A request may be re-admitted in the step reporting its preemption.
         assert self.kv_send_thread is not None
@@ -2596,9 +2678,455 @@ class MooncakeStoreWorker:
         if self.kv_send_thread is None:
             return None
         completed_saves = self.kv_send_thread.take_completed_saves()
-        if not completed_saves:
+        # Taken second, so a failure never reaches the scheduler after its job's
+        # completion (before it is harmless).
+        failed_saves = self.kv_send_thread.take_failed_saves()
+        prefix_index_off = self._prefix_index_off_unreported
+        self._prefix_index_off_unreported = False
+        if not completed_saves and not failed_saves and not prefix_index_off:
             return None
-        return MooncakeStoreWorkerMetadata(completed_saves=completed_saves)
+        return MooncakeStoreWorkerMetadata(
+            completed_saves=completed_saves,
+            failed_saves=failed_saves,
+            prefix_index_off=prefix_index_off,
+        )
+
+    def _init_prefix_index(self, vllm_config: VllmConfig) -> None:
+        """Worker rank 0 with `enable_prefix_index`: answer lookups from, and
+        commit the engine's snapshots to, a Mooncake prefix index."""
+        layout = get_store_snapshot_layout(vllm_config, self._kv_cache_config)
+        key_prefixes = [
+            PoolKey.build_key_string(prefix, "")
+            for prefixes in self._lookup_key_prefixes
+            for prefix in prefixes
+        ]
+        self._attach_prefix_index(
+            snapshot_prefix_index(self.store, layout, key_prefixes), layout
+        )
+
+    def _attach_prefix_index(
+        self, index: MooncakePrefixIndex, layout: SnapshotLayout
+    ) -> None:
+        self._snapshot_layout = layout
+        self._prefix_index_warned_at: dict[str, float] = {}
+        self._start_snapshot_committer()
+        reply = index.create()
+        if not reply.ok:
+            self._prefix_index_off(index, reply)
+            return
+        self._prefix_index = index
+        logger.info(
+            "Mooncake prefix index %s ready (resume %s, granularity %d)",
+            index.name,
+            index.resume,
+            layout.granularity,
+        )
+
+    def _prefix_index_off(
+        self, index: MooncakePrefixIndex, reply: PrefixIndexReply
+    ) -> None:
+        """Switch to the per-key lookup and stop committing, with one warning.
+        The scheduler learns it from this rank's next worker metadata and
+        tells every rank to stop marking puts pending, which is main's path."""
+        with self._snapshot_commit_lock:
+            if not self._prefix_index_enabled:
+                return
+            self._prefix_index_enabled = False
+            self._prefix_index_off_unreported = True
+            self._prefix_index = None
+            self._snapshot_commit_queue.clear()
+        set_pending_protection(self.store_replicate_config, False)
+        logger.warning(
+            "Mooncake prefix index %s unavailable (%s; %s); using the per-key "
+            "lookup until the engine restarts",
+            index.name,
+            _PREFIX_INDEX_OFF_REASONS.get(reply.status, "it could not be created"),
+            reply.describe(),
+        )
+
+    def _prefix_index_retry(
+        self, index: MooncakePrefixIndex, reply: PrefixIndexReply
+    ) -> bool:
+        """Whether to repeat a call that got `reply`. An index lost (a master
+        restart, a store reset) is created again. A refusal turns the index
+        off; a failed re-create is tried again by later calls (which miss
+        meanwhile) for `PREFIX_INDEX_RECREATE_TIMEOUT_S`, then turns it off
+        too."""
+        if reply.status is PrefixIndexStatus.NOT_FOUND:
+            reply = index.create()
+            if reply.ok:
+                self._prefix_index_lost_at = None
+                logger.info("Mooncake prefix index %s created again", index.name)
+                return True
+            now = time.monotonic()
+            lost_at = self._prefix_index_lost_at = self._prefix_index_lost_at or now
+            if (
+                reply.status in _PREFIX_INDEX_OFF_REASONS
+                or now - lost_at >= PREFIX_INDEX_RECREATE_TIMEOUT_S
+            ):
+                self._prefix_index_off(index, reply)
+            else:
+                self._warn_prefix_index(
+                    "recreate",
+                    "Mooncake prefix index %s could not be created again (%s); "
+                    "retrying",
+                    index.name,
+                    reply.describe(),
+                )
+        elif (
+            reply.status in _PREFIX_INDEX_OFF_REASONS
+            and reply.status is not PrefixIndexStatus.LIMIT  # a commit's node cap
+        ):
+            self._prefix_index_off(index, reply)
+        return False
+
+    def _warn_prefix_index(self, kind: str, msg: str, *args: Any) -> None:
+        """Log at most once a minute per `kind`. The lookup server and the
+        committer both call this; a lost race only repeats a warning."""
+        now = time.monotonic()
+        if now - self._prefix_index_warned_at.get(kind, -math.inf) >= (
+            PREFIX_INDEX_WARNING_INTERVAL_S
+        ):
+            self._prefix_index_warned_at[kind] = now
+            logger.warning("%s (logged at most once a minute)", msg % args)
+
+    def _prefix_candidates(
+        self,
+        index: MooncakePrefixIndex,
+        block_hashes: Sequence[BlockHash],
+        top: int,
+    ) -> tuple[range, bytes]:
+        """The snapshot positions `g, 2g, ...` up to `top` that a match looks
+        at, and their ids back to back (the block hashes ending at them;
+        the granularity is a multiple of the hash block size)."""
+        g = self._snapshot_layout.granularity
+        positions = range(g, top + 1, g)
+        if positions:
+            fit = index.max_match_bytes // len(block_hashes[0])
+            positions = positions[max(len(positions) - fit, 0) :]
+        if not positions:
+            return positions, b""
+        hbs = self._snapshot_layout.hash_block_size
+        first, last = positions[0] // hbs - 1, positions[-1] // hbs
+        return positions, b"".join(block_hashes[first : last : g // hbs])
+
+    def _prefix_match(
+        self,
+        index: MooncakePrefixIndex,
+        candidates: bytes,
+        id_len: int,
+        lease: bool,
+    ) -> PrefixIndexReply | None:
+        """`index.match`, None once the index is off. Lookups lease the
+        match (`prefix_match`); commit probes do not (`prefix_probe`)."""
+        start = time.perf_counter()
+        reply = index.match(candidates, id_len, lease)
+        if not reply.ok and self._prefix_index_retry(index, reply):
+            reply = index.match(candidates, id_len, lease)
+        num_candidates = len(candidates) // id_len
+        self._record_kv_connector_operation(
+            "prefix_match" if lease else "prefix_probe",
+            time.perf_counter() - start,
+            num_candidates,
+            status="ok" if reply.ok else "error",
+            num_failed_keys=0 if reply.ok else num_candidates,
+        )
+        if self._prefix_index is not index:
+            return None
+        if not reply.ok:
+            self._warn_prefix_index(
+                "match",
+                "Mooncake prefix_match on %s failed: %s; a failed lookup is a miss",
+                index.name,
+                reply.describe(),
+            )
+        return reply
+
+    def _snapshot_lookup(
+        self, num_tokens: int, block_hashes: Sequence[BlockHash]
+    ) -> MooncakeLookupResult | None:
+        """The deepest snapshot this engine can resume the request at; None
+        once the prefix index is off."""
+        index = self._prefix_index
+        if index is None:
+            return None
+        top = snapshot_top(num_tokens, len(block_hashes), self._snapshot_layout)
+        positions, candidates = self._prefix_candidates(index, block_hashes, top)
+        if not positions:
+            return MooncakeLookupResult(0)
+        reply = self._prefix_match(index, candidates, len(block_hashes[0]), lease=True)
+        if reply is None:
+            return None
+        if not reply.ok or reply.deepest_index < 0:
+            return MooncakeLookupResult(0)
+        return MooncakeLookupResult(positions[reply.deepest_index])
+
+    def _start_snapshot_committer(self) -> None:
+        self._snapshot_commit_queue: collections.deque[SnapshotCommit] = (
+            collections.deque(maxlen=SNAPSHOT_COMMIT_QUEUE_LIMIT)
+        )
+        self._snapshot_commit_lock = threading.Lock()
+        self._snapshot_committing = False
+        self._snapshot_committer = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="MooncakePrefixCommit"
+        )
+
+    def _queue_snapshot_commits(self, commits: list[SnapshotCommit]) -> None:
+        """Hand `commits` to the committer without blocking the step."""
+        assert self._snapshot_committer is not None
+        with self._snapshot_commit_lock:
+            queue = self._snapshot_commit_queue
+            assert queue.maxlen is not None
+            dropped = max(0, len(queue) + len(commits) - queue.maxlen)
+            queue.extend(commits)
+            start = not self._snapshot_committing
+            self._snapshot_committing = True
+        if start:
+            self._snapshot_committer.submit(self._drain_snapshot_commits)
+        if not dropped:
+            return
+        self._record_kv_connector_operation(
+            "prefix_commit", 0.0, dropped, status="dropped"
+        )
+        self._warn_prefix_index(
+            "drop",
+            "Mooncake prefix index commits are %d behind; dropped the oldest %d",
+            len(queue),
+            dropped,
+        )
+
+    def discard_snapshot_commits(self, timeout: float) -> bool:
+        """Drop the queued commits and wait up to `timeout` for the one in
+        flight (before the external reset, so that none lands after
+        `remove_all`, and at close). False if it is still running."""
+        if self._snapshot_committer is None:
+            return True
+        with self._snapshot_commit_lock:
+            self._snapshot_commit_queue.clear()
+        try:
+            self._snapshot_committer.submit(lambda: None).result(timeout)
+        except TimeoutError:
+            return False
+        return True
+
+    def _drain_snapshot_commits(self) -> None:
+        while True:
+            with self._snapshot_commit_lock:
+                if not self._snapshot_commit_queue:
+                    self._snapshot_committing = False
+                    return
+                job = self._snapshot_commit_queue.popleft()
+            self._commit_snapshots(job)
+
+    def _snapshot_id(self, block_hashes: Sequence[BlockHash], m: int) -> bytes:
+        """The id of the snapshot at `m` (`snapshot_id` without the
+        namespace, which names the index); empty at 0."""
+        if m == 0:
+            return b""
+        return bytes(block_hashes[m // self._snapshot_layout.hash_block_size - 1])
+
+    def _snapshot_keys(
+        self, group_id: int, num_tokens: int, block_hashes: Sequence[BlockHash]
+    ) -> list[str]:
+        """Every rank's store keys of the block keyed at `num_tokens`."""
+        db = self.token_dbs[group_id]
+        block_size = db.store_layout.block_size
+        block_start = (cdiv(num_tokens, block_size) - 1) * block_size
+        keys: list[str] = []
+        for start in range(block_start, num_tokens, db.chunk_size):
+            end = min(start + db.chunk_size, num_tokens)
+            hash_hex = bytes(block_hashes[end // self.hash_block_size - 1]).hex()
+            keys.extend(
+                PoolKey.build_key_string(prefix, hash_hex)
+                for prefix in self._lookup_key_prefixes[group_id]
+            )
+        return keys
+
+    def _snapshot_nodes(
+        self, index: MooncakePrefixIndex, job: SnapshotCommit, parent: int
+    ) -> list[PrefixNode]:
+        """`job`'s positions past `parent`, as one chain of nodes."""
+        hashes = job.block_hashes
+        ends = [p for p in job.positions if p > parent]
+        if not ends:  # A snapshot at or past the chain's end already exists.
+            return []
+
+        def keys(blocks: Iterable[tuple[int, int]]) -> list[str]:
+            return [
+                key
+                for group_id, num_tokens in blocks
+                for key in self._snapshot_keys(group_id, num_tokens, hashes)
+            ]
+
+        if index.resume == "node":
+            return self._kv_prefix_nodes(
+                job, parent, ends, keys, index.max_node_entries
+            )
+        nodes: list[PrefixNode] = []
+        cap = index.max_node_entries
+        for end in ends:
+            node_id = self._snapshot_id(hashes, end)
+            parent_id = self._snapshot_id(hashes, parent)
+            kv: list[str] = []
+            window: list[str] = []
+            tail = keys((group_id, end) for group_id in self.coord.mamba_group_ids)
+            for group_id, num_tokens in self.coord.snapshot_kv_blocks(
+                hashes, parent, end
+            ):
+                block_keys = self._snapshot_keys(group_id, num_tokens, hashes)
+                if group_id in self.coord.window_group_ids:
+                    window += block_keys
+                    continue
+                # A partial last chunk keyed at `end` is read only by a resume
+                # at `end` (a child stores the whole chunk again), so it is
+                # released with this node's tail.
+                if num_tokens == end and end % self.token_dbs[group_id].chunk_size:
+                    n = len(self._lookup_key_prefixes[group_id])
+                    tail += block_keys[-n:]
+                    block_keys = block_keys[:-n]
+                kv += block_keys
+            # A window is read only by resumes at `end`: it is released with
+            # this node's tail, and a block a neighbour's window shares stays
+            # stored while either holds it. A window too large for the tail
+            # stays with the node's keys, which segments can carry.
+            if len(tail) + len(window) <= cap:
+                tail += window
+            else:
+                kv = window + kv
+            # A step over Mooncake's entries per node commits its first keys as
+            # segments, each the parent of the next, then the node.
+            num_segments = 0
+            while kv and len(kv) + len(tail) > cap:
+                segment = node_id + b"#%d" % num_segments
+                nodes.append(PrefixNode(segment, parent_id, kv[:cap], resumable=False))
+                kv, parent_id = kv[cap:], segment
+                num_segments += 1
+            nodes.append(
+                PrefixNode(node_id, parent_id, kv, tail, kind=self._node_kind(job, end))
+            )
+            parent = end
+        return nodes
+
+    @staticmethod
+    def _node_kind(job: SnapshotCommit, position: int) -> PrefixNodeKind:
+        return "checkpoint" if position in job.checkpoints else "tip"
+
+    def _kv_prefix_nodes(
+        self,
+        job: SnapshotCommit,
+        parent: int,
+        ends: list[int],
+        keys: Callable[[Iterable[tuple[int, int]]], list[str]],
+        max_entries: int,
+    ) -> list[PrefixNode]:
+        """Full attention with block-aligned ends: one mask serves every node,
+        and a node aliases the granularity positions inside it. A node that
+        would exceed `max_entries` (keys and aliases) ends early, at a
+        position inside it (any position is resumable here)."""
+        hashes = job.block_hashes
+        g = self._snapshot_layout.granularity
+        steps = range(parent + g, ends[-1] + 1, g)
+        step_blocks: list[list[tuple[int, int]]] = [[] for _ in steps]
+        for block in self.coord.snapshot_kv_blocks(hashes, parent, ends[-1]):
+            step_blocks[(block[1] - parent - 1) // g].append(block)
+        # The steps and keys of each node; a node ends at each of `ends`.
+        cuts = set(ends[:-1])
+        groups: list[tuple[list[int], list[str]]] = [([], [])]
+        for step, blocks in zip(steps, step_blocks):
+            node_steps, node_keys = groups[-1]
+            step_keys = keys(blocks)
+            if node_steps and (
+                len(node_keys) + len(step_keys) + len(node_steps) > max_entries
+            ):
+                node_steps, node_keys = [], []
+                groups.append((node_steps, node_keys))
+            node_steps.append(step)
+            node_keys += step_keys
+            if step in cuts:
+                groups.append(([], []))
+        nodes: list[PrefixNode] = []
+        for node_steps, node_keys in groups:
+            nodes.append(
+                PrefixNode(
+                    id=self._snapshot_id(hashes, node_steps[-1]),
+                    parent=self._snapshot_id(hashes, parent),
+                    keys=node_keys,
+                    aliases=[self._snapshot_id(hashes, p) for p in node_steps[:-1]],
+                    kind=self._node_kind(job, node_steps[-1]),
+                )
+            )
+            parent = node_steps[-1]
+        return nodes
+
+    def _prefix_commit(
+        self, index: MooncakePrefixIndex, nodes: list[PrefixNode]
+    ) -> list[PrefixIndexReply]:
+        if not nodes:
+            return []
+        replies = index.commit_batch(nodes)
+        failed = next((r for r in replies if not r.ok), None)
+        if failed is not None and self._prefix_index_retry(index, failed):
+            replies = index.commit_batch(nodes)
+        return replies
+
+    def _live_snapshot_parent(
+        self, index: MooncakePrefixIndex, job: SnapshotCommit
+    ) -> int:
+        """The deepest live snapshot up to `job`'s last position, probed
+        without a lease: the commit references it, nobody loads it."""
+        hashes = job.block_hashes
+        positions, ids = self._prefix_candidates(index, hashes, job.positions[-1])
+        reply = self._prefix_match(index, ids, len(hashes[0]), lease=False)
+        if reply is None or not reply.ok or reply.deepest_index < 0:
+            return 0
+        return positions[reply.deepest_index]
+
+    def _commit_snapshots(self, job: SnapshotCommit) -> None:
+        """Commit `job`'s chain. If its parent is gone (evicted since), it is
+        committed again on the deepest snapshot still there. A rejected node
+        (a key evicted or never stored) and the nodes below it are not
+        retried; the master expires their unreferenced puts."""
+        index = self._prefix_index
+        if index is None:
+            return
+        start = time.perf_counter()
+        nodes = self._snapshot_nodes(index, job, job.parent)
+        replies = self._prefix_commit(index, nodes)
+        if replies and replies[0].status is PrefixIndexStatus.PARENT_NOT_FOUND:
+            parent = self._live_snapshot_parent(index, job)
+            nodes = self._snapshot_nodes(index, job, parent)
+            replies = self._prefix_commit(index, nodes)
+        if self._prefix_index is not index or not nodes:
+            return
+        failed = [r for r in replies if not r.ok]
+        rejected = all(r.status in _PREFIX_COMMIT_REJECTED for r in failed)
+        self._record_kv_connector_operation(
+            "prefix_commit",
+            time.perf_counter() - start,
+            len(nodes),
+            status="ok" if not failed else "rejected" if rejected else "error",
+            num_failed_keys=len(failed),
+        )
+        if failed:
+            self._warn_prefix_index(
+                "rejected" if rejected else "commit_error",
+                "Mooncake prefix index %s did not commit %d of %d snapshots "
+                "(first: %s)",
+                index.name,
+                len(failed),
+                len(nodes),
+                failed[0].describe(),
+            )
+
+    def _close_snapshot_committer(self) -> None:
+        """Stop the committer, waiting a bounded time for a commit in flight
+        (a hung master must not hang shutdown)."""
+        assert self._snapshot_committer is not None
+        if not self.discard_snapshot_commits(PREFIX_INDEX_CLOSE_TIMEOUT_S):
+            logger.warning(
+                "Mooncake prefix index commit still in flight at close; closing anyway"
+            )
+        self._snapshot_committer.shutdown(wait=False, cancel_futures=True)
 
     def lookup(
         self, num_tokens: int, block_hashes: Sequence[BlockHash]
@@ -2615,6 +3143,8 @@ class MooncakeStoreWorker:
         token_len = self.coord.align_lookup_length(num_tokens)
         if not block_hashes or token_len <= 0:
             return MooncakeLookupResult(0)
+        if (result := self._snapshot_lookup(num_tokens, block_hashes)) is not None:
+            return result
 
         # Build per-(group, hash) candidate keys expanded across rank namespaces.
         # candidate_meta stores (group, hash_bytes, end_token) for each key slice.
@@ -2827,6 +3357,8 @@ class MooncakeStoreWorker:
         store = getattr(self, "store", None)
         if store is None:
             return
+        if self._snapshot_committer is not None:
+            self._close_snapshot_committer()
         self.store = None
         deadline = time.monotonic() + 5.0
         for thread in (self.kv_send_thread, *self.kv_recv_threads):
@@ -2911,6 +3443,14 @@ class LookupKeyServer:
                         # flat key space, clearing every (group_id, hash) entry.
                         if self.store_worker.kv_send_thread is not None:
                             self.store_worker.kv_send_thread.request_queue.join()
+                        # A forced remove_all also drops every prefix index of
+                        # the tenant (this engine creates its own again).
+                        if not self.store_worker.discard_snapshot_commits(
+                            PREFIX_INDEX_RESET_TIMEOUT_S
+                        ):
+                            raise RuntimeError(
+                                "Mooncake prefix index commit still in flight"
+                            )
                         self.store_worker.store.remove_all(force=True)
                         logger.info("Mooncake store reset via remove_all succeeded.")
                         self.socket.send(RESP_OK)

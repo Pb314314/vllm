@@ -101,6 +101,14 @@ class MooncakeStoreCoordinator:
             for group_id, group in enumerate(kv_cache_groups)
             if is_mamba_group(group)
         }
+        # Groups that hold only a window before a resume position (e.g. a
+        # sliding window), not the whole prefix and not a Mamba state.
+        self.window_group_ids = {
+            group_id
+            for group_id, group in enumerate(kv_cache_groups)
+            if group_id not in self.mamba_group_ids
+            and not issubclass(group.manager_cls, FullAttentionManager)
+        }
         self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
         self.hash_block_size = hash_block_size
         self.lcm_block_size = scheduler_block_size
@@ -144,12 +152,70 @@ class MooncakeStoreCoordinator:
             ),
         )
 
-    def align_lookup_length(self, length: int) -> int:
-        alignment = (
+    def snapshot_kv_blocks(
+        self, block_hashes: Sequence[BlockHash], parent: int, m: int
+    ) -> list[tuple[int, int]]:
+        """`(group_id, num_tokens)` of the non-Mamba blocks a resume at `m`
+        needs, keyed at `num_tokens`: the prefix blocks that end past `parent`
+        and the whole window of each window group."""
+        blocks = []
+        for group_id, mask in enumerate(self.load_mask(block_hashes, m)):
+            if group_id in self.mamba_group_ids:
+                continue
+            start = 0 if group_id in self.window_group_ids else parent
+            block_size = self.kv_cache_groups[group_id].block_size
+            for block_idx, needed in enumerate(mask):
+                num_tokens = min((block_idx + 1) * block_size, m)
+                if needed and num_tokens > start:
+                    blocks.append((group_id, num_tokens))
+        return blocks
+
+    def window_blocks(
+        self, block_hashes: Sequence[BlockHash], m: int
+    ) -> list[tuple[int, int]]:
+        """`(group_id, block_idx)` of the whole blocks of each window group a
+        resume at `m` loads."""
+        pool = ExternalCachedBlockPool(self.hash_block_size)
+        blocks = []
+        for manager_config, block_size, group_ids in self.attention_groups:
+            if group_ids[0] not in self.window_group_ids:
+                continue
+            hit_blocks, _ = manager_config.manager_cls.find_longest_cache_hit(
+                block_hashes=block_hashes,  # type: ignore[arg-type]
+                max_length=m,
+                kv_cache_group_ids=group_ids,
+                block_pool=cast(BlockPool, pool),
+                block_size=block_size,
+                manager_config=manager_config,
+                alignment_tokens=self.hit_alignment_tokens,
+            )
+            null = pool.null_block
+            for group_id, group_blocks in zip(group_ids, hit_blocks, strict=True):
+                # Usually a suffix after the skipped blocks: found in C loops.
+                start = group_blocks.count(null)
+                if null in group_blocks[start:]:
+                    blocks.extend(
+                        (group_id, i)
+                        for i, block in enumerate(group_blocks)
+                        if block is not null
+                    )
+                else:
+                    blocks.extend(
+                        (group_id, i) for i in range(start, len(group_blocks))
+                    )
+        return blocks
+
+    @property
+    def hit_alignment_tokens(self) -> int:
+        """The alignment of hits and of `store_mask` lengths."""
+        return (
             self.hash_block_size
             if self.enable_partial_hash_hits
             else self.lcm_block_size
         )
+
+    def align_lookup_length(self, length: int) -> int:
+        alignment = self.hit_alignment_tokens
         return length // alignment * alignment
 
     def _verify_and_split_kv_cache_groups(self) -> None:
@@ -251,11 +317,7 @@ class MooncakeStoreCoordinator:
         num_prompt_tokens: int | None,
         exclude_mamba: bool = False,
     ) -> tuple[list[bool] | None, ...]:
-        mask_alignment = (
-            self.hash_block_size
-            if self.enable_partial_hash_hits
-            else self.lcm_block_size
-        )
+        mask_alignment = self.hit_alignment_tokens
         assert aligned_token_len % mask_alignment == 0, (
             f"aligned_token_len ({aligned_token_len}) must be a multiple of "
             f"{mask_alignment}"
@@ -298,11 +360,7 @@ class MooncakeStoreCoordinator:
         cached_block_pool: ExternalCachedBlockPool,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         """Converge registered managers' hits as in HybridKVCacheCoordinator."""
-        alignment_tokens = (
-            self.hash_block_size
-            if self.enable_partial_hash_hits
-            else self.lcm_block_size
-        )
+        alignment_tokens = self.hit_alignment_tokens
         if len(self.attention_groups) == 1:
             manager_config, block_size, group_ids = self.attention_groups[0]
             manager_cls = manager_config.manager_cls
