@@ -108,9 +108,15 @@ def test_snapshot_layout(server: RemoteOpenAIServer):
     response = requests.get(server.url_for("inference/v1/snapshot/layout"))
     response.raise_for_status()
     layout = response.json()
+    assert set(layout) == {
+        "namespace",
+        "hash_block_size",
+        "hash_algo",
+        "none_hash",
+        "lookahead",
+        "enable_tower_connector_lora",
+    }
     assert layout["namespace"].startswith("vllm-")
-    assert layout["granularity"] % layout["hash_block_size"] == 0
-    assert layout["resume"] == "kv_prefix"
     assert layout["lookahead"] == 0
 
 

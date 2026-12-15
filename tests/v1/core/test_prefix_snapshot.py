@@ -38,7 +38,7 @@ def _resolve(scheduler: Scheduler) -> SnapshotLayout | None:
 
 
 @pytest.mark.parametrize("hybrid", [False, True])
-def test_snapshots_sit_where_prefix_cache_hits_land(hybrid: bool):
+def test_layout_publishes_the_engine_hash_parameters(hybrid: bool):
     scheduler = create_scheduler(
         enable_prefix_caching=True,
         block_size=BLOCK_SIZE,
@@ -52,8 +52,6 @@ def test_snapshots_sit_where_prefix_cache_hits_land(hybrid: bool):
     )
     layout = _resolve(scheduler)
     assert layout is not None
-    assert layout.granularity == scheduler.kv_cache_config.cache_hit_alignment_tokens
-    assert layout.resume == ("state" if hybrid else "kv_prefix")
     assert layout.hash_block_size == BLOCK_SIZE
     init_none_hash(sha256)
     assert layout.none_hash == kv_cache_utils.NONE_HASH

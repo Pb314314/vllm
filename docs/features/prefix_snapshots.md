@@ -30,12 +30,10 @@ $ curl -H "Authorization: Bearer $VLLM_API_KEY" \
     http://localhost:8000/inference/v1/snapshot/layout
 {
   "namespace": "vllm-5f1c0d2a9e8b7c6d5e4f3a2b",
-  "granularity": 16,
   "hash_block_size": 16,
   "hash_algo": "sha256",
   "none_hash": "066b1e8987e027138e98701c46128929378935f9b6cd1549105ae6b4f0d71198",
   "lookahead": 0,
-  "resume": "kv_prefix",
   "enable_tower_connector_lora": false
 }
 ```
@@ -45,7 +43,6 @@ $ curl -H "Authorization: Bearer $VLLM_API_KEY" \
 | `hash_block_size`, `hash_algo`, `none_hash`, `lookahead` | What a router needs to reproduce the engine's prompt block hashes: tokens per hash, the `--prefix-caching-hash-algo`, the parent hash of the first block (hex), and the tokens after each block that its hash also covers (MTP drafters). |
 | `enable_tower_connector_lora` | With `--enable-tower-connector-lora`, multimodal items hash with a LoRA prefix, so the router must know it. |
 | `namespace` | Changes with the model, its revision, quantization and dtype, the parallel sizes, the KV cache groups and the hash parameters. Engines with equal namespaces name the same prefix with the same key. It takes `--model` as given and does not cover every setting that changes the KV (e.g. `--hf-overrides`), so run the engines a router groups by namespace with the same settings. |
-| `granularity`, `resume` | Informational. Snapshots sit at multiples of `granularity` tokens. `resume` is `kv_prefix` when every cached prefix is resumable and `state` when a recurrent or window state must also be saved (hybrid and sliding-window models). A router needs neither: the key set holds only resumable positions. |
 
 It is served next to `/inference/v1/generate`: with `--enable-scale-out` (or `--tokens-only`), behind `--api-key`, because the keys endpoint (section 3) reveals which prompts are cached. With `sha256` and `sha256_cbor`, `none_hash` is a public constant unless the operator sets a private `PYTHONHASHSEED`; then the layout also publishes the `none_hash` derived from it. The server returns 404 when the engine has no snapshots: prefix caching is off and no KV connector is configured, no KV cache group is prefix cacheable, or the hash algorithm is `xxhash` or `xxhash_cbor`, whose `none_hash` must stay secret. The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) does not serve these endpoints yet.
 

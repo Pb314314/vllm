@@ -54,16 +54,11 @@ class SnapshotLayout:
 
     # Differs when the model, the KV layout or the hash parameters differ.
     namespace: str
-    # Tokens between candidate snapshot positions (g).
-    granularity: int
     hash_block_size: int
     hash_algo: str
     none_hash: bytes
     # Tokens after each hashed block that its hash also covers.
     lookahead: int
-    # `kv_prefix`: resumable at every multiple of g that the cached KV
-    # covers. `state`: resumable only where a state (e.g. Mamba) is saved.
-    resume: SnapshotResume
     # Multimodal identifiers carry a LoRA prefix (see `get_mm_identifier`).
     enable_tower_connector_lora: bool = False
 
@@ -71,12 +66,10 @@ class SnapshotLayout:
         """The `GET /inference/v1/snapshot/layout` body."""
         return {
             "namespace": self.namespace,
-            "granularity": self.granularity,
             "hash_block_size": self.hash_block_size,
             "hash_algo": self.hash_algo,
             "none_hash": self.none_hash.hex(),
             "lookahead": self.lookahead,
-            "resume": self.resume,
             "enable_tower_connector_lora": self.enable_tower_connector_lora,
         }
 
@@ -154,11 +147,9 @@ def get_snapshot_layout(
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode())
     return SnapshotLayout(
         namespace="vllm-" + digest.hexdigest()[:24],
-        granularity=granularity,
         hash_block_size=hash_block_size,
         hash_algo=cache_config.prefix_caching_hash_algo,
         none_hash=none_hash,
         lookahead=vllm_config.num_hash_lookahead_tokens,
-        resume=resume,
         enable_tower_connector_lora=enable_tower_connector_lora,
     )
