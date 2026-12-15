@@ -73,6 +73,8 @@ steps:
   - tests/entrypoints/unit_tests/anthropic
   - tests/entrypoints/unit_tests/cohere
   - tests/entrypoints/unit_tests/tool_use
+  - tests/v1/core/test_prompt_block_hash_vectors.py
+  - rust/src/engine-core-client/src/tests/prompt_block_hash_vectors.json
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-

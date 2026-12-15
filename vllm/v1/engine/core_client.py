@@ -1413,11 +1413,9 @@ class AsyncMPClient(MPClient):
         results = await asyncio.gather(
             *[
                 self._call_utility_async(
-                    "get_snapshot_keys",
-                    since.get(rank, -1),
-                    engine=rank.to_bytes(2, "little"),
+                    "get_snapshot_keys", since.get(rank, -1), engine=engine
                 )
-                for rank in ranks
+                for rank, engine in zip(ranks, self.core_engines)
             ]
         )
         return dict(zip(ranks, results))

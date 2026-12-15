@@ -5,6 +5,7 @@
 import pytest
 
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
+from vllm.config import LoRAConfig
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
@@ -103,3 +104,15 @@ def test_snapshot_id_is_the_block_hash_ending_at_the_position():
     assert snapshot_id("ns", block_hashes, 0, 16) == ""
     assert snapshot_id("ns", block_hashes, 32, 16) == "ns/0101"
     assert snapshot_id("ns", block_hashes, 64, 16) == "ns/0303"
+
+
+def test_tower_connector_lora_is_published_and_separates_namespaces():
+    """Multimodal identifiers then carry the adapter, so a router must know."""
+    scheduler = create_scheduler(enable_prefix_caching=True, block_size=BLOCK_SIZE)
+    plain = _resolve(scheduler)
+    scheduler.vllm_config.lora_config = LoRAConfig(enable_tower_connector_lora=True)
+    tower = _resolve(scheduler)
+    assert plain is not None and tower is not None
+    assert not plain.to_json(0)["enable_tower_connector_lora"]
+    assert tower.to_json(0)["enable_tower_connector_lora"]
+    assert tower.namespace != plain.namespace

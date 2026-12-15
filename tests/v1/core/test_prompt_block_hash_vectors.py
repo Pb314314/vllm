@@ -31,15 +31,14 @@ import torch
 
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from vllm.lora.request import LoRARequest
-from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
-from vllm.multimodal.utils import argsort_mm_positions
+from vllm.multimodal.inputs import PlaceholderRange
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.prefix_snapshot import SnapshotLayout, snapshot_candidates
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.engine.core_client import _with_packed_prompt
-from vllm.v1.engine.input_processor import get_mm_identifier
+from vllm.v1.engine.input_processor import build_mm_features
 from vllm.v1.request import Request
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
@@ -176,7 +175,7 @@ def _mm_case(
     num_lookahead_tokens: int = 0,
     cache_salt: str | None = None,
     lora: tuple[str, str] | None = None,
-    tower_connector_lora: bool = False,
+    enable_tower_connector_lora: bool = False,
 ) -> dict[str, Any]:
     """A request as `/render` returns it. `items` are (modality, mm_hash,
     offset, length, is_embed), in the key order of `features`."""
@@ -194,7 +193,7 @@ def _mm_case(
         "block_size": block_size,
         "num_lookahead_tokens": num_lookahead_tokens,
         "lora": None if lora is None else {"name": lora[0], "path": lora[1]},
-        "tower_connector_lora": tower_connector_lora,
+        "enable_tower_connector_lora": enable_tower_connector_lora,
         "cache_salt": cache_salt,
         "token_ids": token_ids,
         "features": {"mm_hashes": mm_hashes, "mm_placeholders": mm_placeholders},
@@ -283,7 +282,7 @@ def _mm_case_inputs() -> list[dict[str, Any]]:
             40,
             [("image", a, 2, 6, None), ("image", a, 20, 6, None)],
             lora=adapter,
-            tower_connector_lora=True,
+            enable_tower_connector_lora=True,
         ),
         _mm_case(
             "non_ascii_identifier_over_255_bytes",
@@ -315,7 +314,7 @@ def _mm_case_inputs() -> list[dict[str, Any]]:
                 num_lookahead_tokens=num_lookahead_tokens,
                 cache_salt="tenant-1",
                 lora=("adapter-é", "/m/é"),
-                tower_connector_lora=True,
+                enable_tower_connector_lora=True,
             )
         )
     # Routers outside Python hash with CBOR; `sha256` pickles Python objects.
@@ -349,18 +348,13 @@ def engine_mm_block_hashes(case: dict[str, Any]) -> list[str]:
         ]
         for modality, ranges in features["mm_placeholders"].items()
     }
-    mm_features = [
-        MultiModalFeatureSpec(
-            data=None,
-            modality=modality,
-            identifier=get_mm_identifier(
-                mm_hashes[modality][idx], lora_request, case["tower_connector_lora"]
-            ),
-            mm_position=mm_positions[modality][idx],
-            mm_hash=mm_hashes[modality][idx],
-        )
-        for modality, idx in argsort_mm_positions(mm_positions)
-    ]
+    mm_features = build_mm_features(
+        mm_hashes,
+        mm_positions,
+        {m: [None] * len(h) for m, h in mm_hashes.items()},
+        lora_request,
+        case["enable_tower_connector_lora"],
+    )
     request = EngineCoreRequest(
         request_id="0",
         prompt_token_ids=case["token_ids"],
