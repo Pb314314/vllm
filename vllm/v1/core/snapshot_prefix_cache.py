@@ -21,7 +21,7 @@ which repairs the node from another cached copy or drops it and its subtree.
 """
 
 import itertools
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
 from vllm.logger import init_logger
@@ -175,6 +175,14 @@ class SnapshotIndex:
         self.pending_states: list[
             tuple[int, KVCacheBlock, int, BlockHashWithGroupId]
         ] = []
+        # Changes to the set of resumable snapshot keys, for routers that pull
+        # them (`keys_since`): (version, added, key), bounded.
+        self.version = 0
+        self.changes: deque[tuple[int, bool, BlockHash]] = deque(
+            maxlen=2 * block_pool.num_gpu_blocks + 1024
+        )
+        # Versions up to here are no longer in `changes`.
+        self.changes_floor = 0
 
     def _key(self, block_hashes: Sequence[BlockHash], position: int) -> BlockHash:
         return block_hashes[position // self.hash_block_size - 1]
@@ -216,6 +224,38 @@ class SnapshotIndex:
 
     def _resumable(self, node: SnapshotNode | None) -> bool:
         return node is not None and (not self.hybrid or node.state is not None)
+
+    def _log(self, node: SnapshotNode, added: bool) -> None:
+        if len(self.changes) == self.changes.maxlen:
+            self.changes_floor = self.changes[0][0]
+        self.version += 1
+        self.changes.append((self.version, added, node.key))
+
+    def keys_since(self, since: int) -> dict:
+        """The resumable snapshot keys (hex block hashes) added and removed
+        after version `since`; all of them (`full`) if `since` is negative or
+        older than the change log."""
+        if since < 0 or since < self.changes_floor or since > self.version:
+            added = [
+                bytes(n.key).hex() for n in self.nodes.values() if self._resumable(n)
+            ]
+            return {
+                "version": self.version,
+                "full": True,
+                "added": added,
+                "removed": [],
+            }
+        last: dict[BlockHash, bool] = {}
+        for version, was_added, key in reversed(self.changes):
+            if version <= since:
+                break
+            last.setdefault(key, was_added)
+        return {
+            "version": self.version,
+            "full": False,
+            "added": [bytes(k).hex() for k, a in last.items() if a],
+            "removed": [bytes(k).hex() for k, a in last.items() if not a],
+        }
 
     # Match.
 
@@ -469,6 +509,7 @@ class SnapshotIndex:
         for gid, blocks in self.windows(node).items():
             for block in blocks:
                 self._own(node, gid, block)
+        self._log(node, True)
 
     def _new_node(
         self,
@@ -497,6 +538,8 @@ class SnapshotIndex:
         if window is not None:
             self._set_state(node, window)
         self.nodes[key] = node
+        if not self.hybrid:
+            self._log(node, True)
         if parent is not None:
             # The parent is the committing request's pinned tip.
             parent.children.append(node)
@@ -628,6 +671,7 @@ class SnapshotIndex:
     def _drop_state(self, node: SnapshotNode) -> int:
         assert node.state is not None
         state, node.state = node.state, None
+        self._log(node, False)
         self._pop_candidate(node)
         moved = self._reclaim(node, state)
         if not node.children and not node.pins:
@@ -658,6 +702,8 @@ class SnapshotIndex:
         return moved
 
     def _delete(self, node: SnapshotNode) -> int:
+        if self._resumable(node):
+            self._log(node, False)
         node.alive = False
         del self.nodes[node.key]
         self._pop_candidate(node)
@@ -699,6 +745,10 @@ class SnapshotIndex:
         self.tips.clear()
         self.reqs.clear()
         self.pending_states.clear()
+        # Routers resync from scratch.
+        self.version += 1
+        self.changes.clear()
+        self.changes_floor = self.version
 
     def check(self, quiescent: bool = False) -> None:
         """Assert the index invariants. With `quiescent`, also that no request
@@ -1084,6 +1134,9 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         for manager in self.single_type_managers:
             blocks.extend(manager.pop_blocks_for_free(request.request_id))
         return blocks
+
+    def get_snapshot_keys(self, since: int) -> dict:
+        return self.index.keys_since(since)
 
     def reset_prefix_cache(self) -> bool:
         if not super().reset_prefix_cache():

@@ -1022,6 +1022,47 @@ def test_free_count_is_main_s(layout: str):
     assert pool.get_num_free_blocks() == num_free
 
 
+@pytest.mark.parametrize("layout", list(LAYOUTS))
+def test_keys_since_replays_to_the_resumable_set(layout: str):
+    """A router that pulls `keys_since` after every step, under eviction and
+    a reset, holds exactly the index's resumable keys."""
+    scheduler = _scheduler(
+        LAYOUTS[layout](),
+        num_blocks=24 * len(LAYOUTS[layout]()),
+        max_num_batched_tokens=64,
+    )
+    index = _index(scheduler)
+    coordinator = scheduler.kv_cache_manager.coordinator
+    assert isinstance(coordinator, SnapshotKVCacheCoordinator)
+    held: set[str] = set()
+    version = -1
+
+    def pull() -> None:
+        nonlocal version
+        keys = coordinator.get_snapshot_keys(version)
+        if keys["full"]:
+            held.clear()
+        held.difference_update(keys["removed"])
+        held.update(keys["added"])
+        version = keys["version"]
+        expected = {
+            bytes(n.key).hex() for n in index.nodes.values() if index._resumable(n)
+        }
+        assert held == expected
+
+    prompts = _trace_prompts(random.Random(3), 24)
+    for i in range(0, len(prompts), 4):
+        for p in prompts[i : i + 4]:
+            scheduler.add_request(_request(p, max_tokens=3))
+        while scheduler.requests:
+            _step(scheduler)
+            pull()
+        if i == 12:
+            assert scheduler.reset_prefix_cache()
+            pull()
+    assert held
+
+
 def test_reset_clears_the_index_only_when_the_pool_resets():
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=64)
     index = _index(scheduler)
