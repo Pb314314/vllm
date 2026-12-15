@@ -335,6 +335,22 @@ class EngineClient(ABC):
         """Get the engine's KV cache group layout."""
         raise NotImplementedError
 
+    async def get_snapshot_layout(self) -> dict[str, Any] | None:
+        """The engine's snapshot layout (`GET /inference/v1/snapshot/layout`),
+        or None if it has no snapshots. With data parallelism, the first
+        engine's."""
+        return None
+
+    async def get_snapshot_keys(
+        self, since: dict[int, int]
+    ) -> dict[int, dict[str, Any] | None]:
+        """Each engine's resumable snapshot keys (hex block hashes) added and
+        removed after the version `since` gives for its DP rank, keyed by DP
+        rank, as `{version, full, added, removed}`; None for an engine without
+        snapshot keys. With `full`, `added` is the whole set: for a rank not in
+        `since`, or a version outside the engine's change log."""
+        return {}
+
     async def init_weight_transfer_engine(
         self, init_request: WeightTransferInitRequest
     ) -> None:

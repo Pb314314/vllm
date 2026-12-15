@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Container, Mapping, Sequence
 from typing import Any, Literal
 
 import vllm.envs as envs
@@ -12,6 +12,7 @@ from vllm.distributed.aux_output_connector.params import check_object_request_n
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import (
     EngineInput,
+    MultiModalPlaceholders,
     PromptType,
     SingletonInput,
     split_enc_dec_input,
@@ -20,7 +21,7 @@ from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
-from vllm.multimodal.inputs import MultiModalFeatureSpec
+from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
 from vllm.multimodal.utils import argsort_mm_positions
 from vllm.platforms import current_platform
 from vllm.pooling_params import PoolingParams
@@ -50,6 +51,64 @@ def _has_multimodal_data(prompt: object) -> bool:
         _has_multimodal_data(prompt.get(key))
         for key in ("encoder_prompt", "decoder_prompt")
     )
+
+
+def get_mm_identifier(
+    mm_hash: str,
+    lora_request: LoRARequest | None,
+    enable_tower_connector_lora: bool,
+) -> str:
+    """The identifier a multimodal item is cached and hashed by.
+
+    With `enable_tower_connector_lora`, multi-modal embeddings vary depending
+    on the LoRA request. Therefore, the mm_hash must be generated based on the
+    adapter name and path to prevent incorrect cache hits when the same name is
+    loaded from a different path. Paths must identify immutable adapter
+    versions for persistent cache reuse.
+    """
+    if lora_request is None or not enable_tower_connector_lora:
+        return mm_hash
+    adapter_hash = hash_factors(
+        {"lora_name": lora_request.lora_name, "lora_path": lora_request.lora_path}
+    )
+    return f"{adapter_hash}:{mm_hash}"
+
+
+def build_mm_features(
+    mm_hashes: Mapping[str, Sequence[str]],
+    mm_placeholders: MultiModalPlaceholders,
+    mm_inputs: Mapping[str, Sequence[MultiModalKwargsItem | None]],
+    lora_request: LoRARequest | None,
+    enable_tower_connector_lora: bool,
+    *,
+    skip_mm_cache: bool = False,
+    metadata_only: Mapping[str, Container[int]] | None = None,
+) -> list[MultiModalFeatureSpec]:
+    """The request's multimodal items, sorted by their position in the
+    prompt, as the engine caches and hashes them."""
+    metadata_only = metadata_only or {}
+    mm_features = []
+    for modality, idx in argsort_mm_positions(mm_placeholders):
+        mm_hash = mm_hashes[modality][idx]
+        mm_item = mm_inputs[modality][idx]
+        is_metadata_only = idx in metadata_only.get(modality, ())
+        item_skip_mm_cache = skip_mm_cache or (
+            mm_item is not None and any(e.skip_mm_cache for e in mm_item.values())
+        )
+        mm_features.append(
+            MultiModalFeatureSpec(
+                data=mm_item,
+                modality=modality,
+                identifier=get_mm_identifier(
+                    mm_hash, lora_request, enable_tower_connector_lora
+                ),
+                mm_position=mm_placeholders[modality][idx],
+                mm_hash=mm_hash,
+                skip_mm_cache=item_skip_mm_cache or is_metadata_only,
+                is_metadata_only=is_metadata_only,
+            )
+        )
+    return mm_features
 
 
 class InputProcessor:
@@ -311,28 +370,6 @@ class InputProcessor:
                 "[lora_path]` to use the LoRA tokenizer."
             )
 
-    def _get_mm_identifier(
-        self,
-        mm_hash: str,
-        lora_request: LoRARequest | None,
-    ) -> str:
-        """When enable_tower_connector_lora is True, multi-modal embeddings
-        vary depending on the LoRA request. Therefore, the mm_hash must be
-        generated based on the adapter name and path to prevent incorrect
-        cache hits when the same name is loaded from a different path.
-        Paths must identify immutable adapter versions for persistent cache reuse.
-        """
-        if (
-            lora_request is None
-            or self.lora_config is None
-            or not self.lora_config.enable_tower_connector_lora
-        ):
-            return mm_hash
-        adapter_hash = hash_factors(
-            {"lora_name": lora_request.lora_name, "lora_path": lora_request.lora_path}
-        )
-        return f"{adapter_hash}:{mm_hash}"
-
     def inject_into_mm_cache(
         self,
         mm_hashes: dict[str, list[str]],
@@ -563,34 +600,16 @@ class InputProcessor:
                     "MultiModalProcessor.apply method."
                 )
 
-            # Merge and flatten multimodal placeholders, hashes and inputs
-            # from dictionaries to lists, and sort them by each item's position
-            # in the input sequence.
-            sorted_mm_idxs = argsort_mm_positions(decoder_mm_positions)
-
-            mm_features = []
-            for modality, idx in sorted_mm_idxs:
-                base_mm_hash = decoder_mm_hashes[modality][idx]
-                mm_item = decoder_mm_inputs[modality][idx]
-                is_metadata_only = idx in metadata_only.get(modality, ())
-                item_skip_mm_cache = skip_mm_cache or (
-                    mm_item is not None
-                    and any(elem.skip_mm_cache for elem in mm_item.values())
-                )
-                mm_features.append(
-                    MultiModalFeatureSpec(
-                        data=mm_item,
-                        modality=modality,
-                        identifier=self._get_mm_identifier(
-                            base_mm_hash,
-                            lora_request,
-                        ),
-                        mm_position=decoder_mm_positions[modality][idx],
-                        mm_hash=base_mm_hash,
-                        skip_mm_cache=item_skip_mm_cache or is_metadata_only,
-                        is_metadata_only=is_metadata_only,
-                    )
-                )
+            mm_features = build_mm_features(
+                decoder_mm_hashes,
+                decoder_mm_positions,
+                decoder_mm_inputs,
+                lora_request,
+                self.lora_config is not None
+                and self.lora_config.enable_tower_connector_lora,
+                skip_mm_cache=skip_mm_cache,
+                metadata_only=metadata_only,
+            )
 
         return EngineCoreRequest(
             request_id=request_id,

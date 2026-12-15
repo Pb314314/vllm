@@ -19,6 +19,7 @@ from vllm.entrypoints.serve.utils.api_utils import (
     validate_json_request,
     with_cancellation,
 )
+from vllm.exceptions import VLLMNotFoundError, VLLMValidationError
 
 from ...serve.engine.protocol import ErrorResponse
 from .protocol import (
@@ -87,6 +88,53 @@ async def generate(request: GenerateRequest, raw_request: Request):
         return JSONResponse(content=generator.model_dump())
 
     return StreamingResponse(content=generator, media_type="text/event-stream")
+
+
+def _parse_since(since: str | None) -> dict[int, int]:
+    """`since` is `dp_rank:version,...`; a rank not in it gets all its keys."""
+    if not since:
+        return {}
+    try:
+        versions = {
+            int(rank): int(version)
+            for rank, version in (item.split(":") for item in since.split(","))
+        }
+    except ValueError:
+        versions = None
+    # msgpack carries int64.
+    if versions is None or not all(-(2**63) <= v < 2**63 for v in versions.values()):
+        raise VLLMValidationError(
+            "since must be a list of `dp_rank:version`", parameter="since"
+        )
+    return versions
+
+
+@router.get("/inference/v1/snapshot/layout")
+async def snapshot_layout(raw_request: Request):
+    """What a router needs to compute this engine's snapshot ids."""
+    layout = await engine_client(raw_request).get_snapshot_layout()
+    if layout is None:
+        raise VLLMNotFoundError(
+            "This server has no snapshots: they need prefix caching or a KV "
+            "connector, and a cryptographic --prefix-caching-hash-algo."
+        )
+    return layout
+
+
+@router.get("/inference/v1/snapshot/keys")
+async def snapshot_keys(raw_request: Request, since: str | None = None):
+    """Each engine's resumable snapshot keys added and removed since the version
+    given for its DP rank, keyed by DP rank. An engine sends its whole set, with
+    `full` set, when its rank is not in `since` or the version is older than
+    its change log."""
+    keys = await engine_client(raw_request).get_snapshot_keys(_parse_since(since))
+    if not any(keys.values()):
+        raise VLLMNotFoundError(
+            "No engine serves snapshot keys: they need a snapshot prefix-caching "
+            "mode and a cryptographic --prefix-caching-hash-algo."
+        )
+    # Plain lists of strings: skip `jsonable_encoder`, slow on a full set.
+    return JSONResponse(content={str(rank): delta for rank, delta in keys.items()})
 
 
 abort_router = APIRouter()
