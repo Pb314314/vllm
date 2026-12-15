@@ -13,11 +13,13 @@ from math import lcm
 import pytest
 
 from tests.v1.core.utils import (
+    chunked_local_layer,
     create_scheduler,
     new_kv_cache_group,
     new_kv_cache_layer,
+    new_kv_cache_spec,
     new_mamba_layer,
-    new_sliding_window_layer,
+    sliding_window_layer,
 )
 from tests.v1.kv_connector.unit import utils as pd_utils
 from vllm.config import KVTransferConfig
@@ -70,6 +72,46 @@ def _mamba_group(name: str = "mamba", block_size: int = BS) -> KVCacheGroup:
             block_size=block_size,
         ),
     )
+
+
+def _swa_group(
+    window: int = 40, block_size: int = BS, name: str = "swa", **kwargs
+) -> KVCacheGroup:
+    return new_kv_cache_group(
+        [name],
+        sliding_window_layer(
+            new_kv_cache_spec(block_size=block_size, num_kv_heads=1, head_size=1),
+            window,
+            **kwargs,
+        ),
+    )
+
+
+def _chunked_group(chunk: int = 64) -> KVCacheGroup:
+    return new_kv_cache_group(
+        ["chunked"],
+        chunked_local_layer(
+            new_kv_cache_spec(block_size=BS, num_kv_heads=1, head_size=1), chunk
+        ),
+    )
+
+
+# Layouts every index scenario runs on. Window groups: sliding window (window
+# of 3 blocks), chunked local, a short-conv-like window of one block that a
+# request may not hit in the step that fills it (Inkling), and a sliding window
+# beside a Mamba state.
+LAYOUTS = {
+    "fa": lambda: [_fa_group()],
+    "mamba": lambda: [_fa_group(), _mamba_group()],
+    "swa": lambda: [_fa_group(), _swa_group()],
+    "chunked": lambda: [_fa_group(), _chunked_group()],
+    "conv": lambda: [
+        _fa_group(),
+        _swa_group(40),
+        _swa_group(4, name="conv", same_step_hits=False),
+    ],
+    "swa+mamba": lambda: [_fa_group(), _swa_group(), _mamba_group()],
+}
 
 
 def _scheduler(
@@ -554,12 +596,15 @@ def _trace_prompts(rng: random.Random, num: int) -> list[list[int]]:
     return prompts
 
 
-@pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize("layout", list(LAYOUTS))
 @pytest.mark.parametrize("seed", [0, 1])
-def test_match_equals_main_finder(hybrid: bool, seed: int):
+def test_match_equals_main_finder(layout: str, seed: int):
     rng = random.Random(seed)
-    groups = [_fa_group(), _mamba_group()] if hybrid else [_fa_group()]
-    scheduler = _scheduler(groups, num_blocks=48, max_num_batched_tokens=64)
+    groups = LAYOUTS[layout]()
+    hybrid = layout != "fa"
+    scheduler = _scheduler(
+        groups, num_blocks=48 * len(groups), max_num_batched_tokens=64
+    )
     coordinator = scheduler.kv_cache_manager.coordinator
     assert isinstance(coordinator, SnapshotKVCacheCoordinator)
     oracle = _oracle(scheduler)
@@ -933,23 +978,22 @@ def test_foreign_state_is_not_attached():
     index = _index(scheduler)
     other = _request(list(range(1000, 1037)))
     (foreign,) = pool.get_new_blocks(1)
-    pool._insert_block_hash(
-        make_block_hash_with_group_id(other.block_hashes[1], 1), foreign, 32
-    )
+    foreign_key = make_block_hash_with_group_id(other.block_hashes[1], 1)
+    pool._insert_block_hash(foreign_key, foreign, 32)
     pool.free_blocks([foreign])
     request = _request(list(range(37)))
     _run(scheduler, request)
-    assert foreign.block_hash is None
+    assert foreign.block_hash != foreign_key
     (node,) = index.nodes.values()
     assert node.state is not None and node.state != [foreign]
 
 
-@pytest.mark.parametrize("hybrid", [False, True])
-def test_free_count_is_main_s(hybrid: bool):
+@pytest.mark.parametrize("layout", list(LAYOUTS))
+def test_free_count_is_main_s(layout: str):
     """The index never changes the free count: not when making room, not on
     an external eviction, and not at release (same counts as block mode on a
     trace without pressure)."""
-    groups = [_fa_group(), _mamba_group()] if hybrid else [_fa_group()]
+    groups = LAYOUTS[layout]()
     schedulers = {
         mode: _scheduler(groups, num_blocks=256, mode=mode, max_num_batched_tokens=64)
         for mode in ("block", "snapshot")
@@ -1001,17 +1045,9 @@ def test_reset_clears_the_index_only_when_the_pool_resets():
 # 9. What v1 supports.
 
 
-def _swa_group() -> KVCacheGroup:
-    return new_kv_cache_group(
-        ["swa"],
-        new_sliding_window_layer(32, block_size=BS, num_kv_heads=1, head_size=1),
-    )
-
-
 @pytest.mark.parametrize(
     ("groups", "match"),
     [
-        (lambda: [_fa_group(), _swa_group()], "SlidingWindowManager"),
         (lambda: [_mamba_group()], "without full-attention"),
         # The default hash block (16) is below the Mamba block: fine hits.
         (lambda: [_fa_group(), _mamba_group(block_size=32)], "finer than"),
