@@ -616,7 +616,7 @@ class SnapshotIndex:
                     return None
                 if (k + 1) * bs > end:
                     continue
-                if self.sub_block and b.block_hash_num_tokens != (k + 1) * bs:
+                if b.block_hash_num_tokens != (k + 1) * bs:
                     return None
                 # A block starting before `start` is the request's own block
                 # at its tip's tail, which only tails may hold.
@@ -754,13 +754,16 @@ class SnapshotIndex:
                 short -= self._remove(victim)
 
     def _reclaim(self, node: SnapshotNode, blocks: Sequence[KVCacheBlock]) -> int:
-        """Drop `node`'s claims on `blocks`; uncache the ones no other node
-        holds and move the free ones to the queue head."""
+        """Drop `node`'s claims on `blocks`; uncache the free ones no other
+        node holds and move them to the queue head. A block a request holds
+        stays cached for it; its release uncaches it if no node takes it."""
         moved: list[KVCacheBlock] = []
         for block in blocks:
             if not self._disown(node, block):
                 if self.sub_block:
                     self._trim(block)
+                continue
+            if block.ref_cnt > 0:
                 continue
             self.pool._maybe_evict_cached_block(block)
             if _queued(block):
@@ -838,6 +841,10 @@ class SnapshotIndex:
         for node, gid, key in lost:
             by_key.setdefault(key, []).append((node, gid))
         for key, group in by_key.items():
+            # An earlier key's `_remove` may have dropped these nodes.
+            group = [(node, gid) for node, gid in group if node.alive]
+            if not group:
+                continue
             copy = self.pool.cached_block_hash_to_block.get_one_block(key)
             if (
                 copy is not None
@@ -1380,13 +1387,15 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         self._commit(request)
         # Open tails, duplicate copies and states no snapshot uses. In the hit,
         # only blocks left with a partial-tail key (their node was dropped):
-        # no snapshot can own them.
+        # no snapshot can own them. A block another request holds is
+        # uncached when that one frees it (`free_blocks`).
         for gid in index.cacheable_group_ids:
             bs = self.group_block_sizes[gid]
             for i, block in enumerate(tables[gid]):
                 if (
                     block.block_hash is not None
                     and block.block_id not in index.owner
+                    and block.ref_cnt == 1
                     and (
                         i >= num_hit // bs
                         or block.block_hash_num_tokens != (i + 1) * bs

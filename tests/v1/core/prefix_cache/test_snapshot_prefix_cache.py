@@ -1018,6 +1018,99 @@ def test_hit_on_a_running_request_s_copy(mode: str):
     assert _hit(scheduler, prompt + [7, 1]) == 224
 
 
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+def test_abort_keeps_blocks_another_request_s_hit_holds(mode: str):
+    """R is mid-prefill with P's blocks hashed and no state; Q computes its own
+    copies of P and saves a snapshot at 64; R2 hits it and takes R's copies,
+    as main's finder does. Aborting R leaves them cached while R2 holds them,
+    as in block mode."""
+    scheduler = _scheduler(
+        [_fa_group(), _mamba_group()],
+        num_blocks=128,
+        mode=mode,
+        max_num_batched_tokens=64,
+        long_prefill_token_threshold=32,
+    )
+    shared = list(range(64))
+    r = _request(shared + list(range(1000, 1200)))
+    scheduler.add_request(r)
+    _step(scheduler)
+    q = _request(shared + [1] * 6)
+    scheduler.add_request(q)
+    while not q.is_finished():
+        _step(scheduler)
+    r2 = _request(shared + [2] * 20, max_tokens=30)
+    scheduler.add_request(r2)
+    _step(scheduler)
+    coordinator = scheduler.kv_cache_manager.coordinator
+    hit = coordinator.get_blocks(r2.request_id)[0][:4]
+    assert hit == coordinator.get_blocks(r.request_id)[0][:4]
+    scheduler.finish_requests(r.request_id, RequestStatus.FINISHED_ABORTED)
+    assert all(b.block_hash is not None for b in hit)
+    _drain(scheduler)
+
+
+def test_evicting_a_snapshot_keeps_a_running_request_s_block_cached():
+    """A snapshot repaired onto a running request's own copy (its block was
+    evicted outside the index) is then evicted under pressure. The copy stays
+    cached while the request holds it, so the request still saves its
+    snapshot and a later prompt hits it."""
+    scheduler = _scheduler(
+        [_fa_group(), _mamba_group()], num_blocks=64, max_num_batched_tokens=48
+    )
+    pool = scheduler.kv_cache_manager.block_pool
+    index = _index(scheduler)
+    shared = list(range(48))
+    _run(scheduler, _request(shared + [1] * 5))
+    (node,) = index.nodes.values()
+    assert node.position == 48
+    # Prompt logprobs skip the cache: the request computes its own copies.
+    prompt = shared + list(range(100, 140))
+    request = _request(prompt, prompt_logprobs=1)
+    scheduler.add_request(request)
+    _step(scheduler)
+    copy = scheduler.kv_cache_manager.coordinator.get_blocks(request.request_id)[0][2]
+    scheduler.kv_cache_manager.evict_blocks({node.blocks[0][2].block_id})
+    assert node.blocks[0][2] is copy
+    index.make_room(pool.get_num_uncached_free_blocks(pool.get_num_free_blocks()) + 1)
+    assert not node.alive and copy.block_hash is not None
+    _drain(scheduler)
+    assert _hit(scheduler, prompt + [1]) == 80
+
+
+def test_repair_skips_a_snapshot_its_eviction_already_removed():
+    """With a prefix match unit of 8, block 7 holds N120's tail (key 120, no
+    other copy) and N128's full block (key 128; B, mid-prefill, has a copy).
+    Evicting it outside the index removes N120 and its subtree, N128 too; the
+    repair must not then move dead N128 onto B's copy, which would stay
+    cached with no snapshot to resume it."""
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=128, prefix_match_unit=8)
+    hbs = _hash_block_size(scheduler)
+    pool = scheduler.kv_cache_manager.block_pool
+    index = _index(scheduler)
+    prompt = list(range(1000, 1121))
+    _run(scheduler, _request(prompt, max_tokens=12, hash_block_size=hbs))
+    shared = prompt + [7] * 7
+    # A child keeps N128 when pressure drops the states up to 128.
+    _run(scheduler, _request(shared + list(range(30)), hash_block_size=hbs))
+    nodes = {n.position: n for n in index.nodes.values()}
+    block = nodes[128].blocks[0][-1]
+    assert nodes[120].blocks[0][-1] is block
+    while any(n.state is not None for n in nodes.values() if n.position <= 128):
+        index.make_room(
+            pool.get_num_uncached_free_blocks(pool.get_num_free_blocks()) + 1
+        )
+    scheduler.max_num_scheduled_tokens = 136
+    b = _request(shared + list(range(5000, 5200)), hash_block_size=hbs)
+    scheduler.add_request(b)
+    _step(scheduler)
+    copy = scheduler.kv_cache_manager.coordinator.get_blocks(b.request_id)[0][7]
+    assert copy.block_hash == block.block_hash and copy.block_id not in index.owner
+    scheduler.kv_cache_manager.evict_blocks({block.block_id})
+    assert not nodes[128].alive and copy.block_id not in index.owner
+    _drain(scheduler)
+
+
 # 7. Preemption inside the step that cached the blocks.
 
 
