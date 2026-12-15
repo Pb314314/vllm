@@ -874,12 +874,49 @@ class SnapshotIndex:
             return
         if self.hybrid:
             self._deprioritize_superseded_state(request, rs)
+            self._demote_unused_branch(request, rs)
         if rs.tip is None:
             return
         if rs.tip.alive and not self.hybrid:
             for node in rs.tip.chain():
                 self._touch(node)
         self._unpin(rs.tip)
+
+    def _demote(self, node: SnapshotNode | None) -> None:
+        if node is not None and node in self.lru:
+            self.lru.pop(node)
+            self.deprioritized[node] = None
+
+    def _demote_unused_branch(self, request: Request, rs: _ReqState) -> None:
+        """The state a finished request resumed from tells which of the
+        previous turn's two states (prompt end, decode end) the next turn
+        used: the other one is evicted first."""
+        if request.status not in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_REPETITION,
+        ):
+            return
+        if not rs.num_hit or rs.num_hit <= request.shared_prefix_boundary:
+            return
+        hit = self.nodes.get(self._key(request.block_hashes, rs.num_hit))
+        if hit is None:
+            return
+        # Resumed from a decode-end state: the prompt-end state below it.
+        below = hit.parent
+        while below is not None and below.state is None:
+            below = below.parent
+        if (
+            below is not None
+            and len(below.children) == 1
+            and below.position > request.shared_prefix_boundary
+        ):
+            self._demote(below)
+        # Resumed from a prompt-end state: its other leaves.
+        on_path = set(map(id, rs.tip.chain())) if rs.tip is not None else set()
+        for child in hit.children:
+            if not child.children and id(child) not in on_path:
+                self._demote(child)
 
     def _deprioritize_superseded_state(self, request: Request, rs: _ReqState) -> None:
         """Main's `MambaManager._deprioritize_superseded_state` on snapshot
