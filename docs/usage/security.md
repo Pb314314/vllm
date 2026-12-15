@@ -228,6 +228,8 @@ When `--api-key` is configured, the following endpoints require Bearer token aut
 - `/v1/load_lora_adapter` - Load a LoRA adapter (can alter model behavior; only available when `--enable-lora` is set and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`)
 - `/v1/unload_lora_adapter` - Unload a LoRA adapter (can alter model behavior; only available when `--enable-lora` is set and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`)
 - `/inference/v1/generate` - Generate completions (available when `--enable-scale-out` is set, or with `--tokens-only`; otherwise returns HTTP 403 with instructions to enable it)
+- `/inference/v1/snapshot/layout` - Prefix-cache block hash parameters, including `none_hash`, and the snapshot namespace (same availability as `/inference/v1/generate`; only with a cryptographic hash algorithm; see [Prefix Snapshots for Routers](../features/prefix_snapshots.md))
+- `/inference/v1/snapshot/keys` - Block hashes of the prompt prefixes each engine holds (same availability as `/inference/v1/generate`). With the hash parameters from `/inference/v1/snapshot/layout`, a caller can test whether a known prompt is cached; give tenants different `cache_salt` values to keep their prefixes apart
 - `/cohere/v2/chat/render` - Render Cohere Chat v2 requests (requires `VLLM_ENABLE_COHERE_API=1` and either `--enable-scale-out` or `--tokens-only`)
 - `/v2/embed` - Cohere Embed API
 - `/v2/rerank` - Cohere Rerank API
@@ -678,6 +680,8 @@ If tenants must be isolated from each other, enforce it in the deployment archit
 Prefix caching reuses KV cache blocks across requests that share a common prompt prefix. In multi-tenant deployments, that reuse is a timing side channel ([CVE-2025-46570](https://github.com/vllm-project/vllm/security/advisories/GHSA-4qjh-9fv9-r85r)).
 
 An attacker sharing the same backend can measure differences in Time to First Token (TTFT) to infer whether a guessed prompt prefix matches another user's cached prompt: when the prefix is already cached, prefill is faster. Research has shown this signal is nearly perfectly distinguishable (ROC AUC of 0.99) at prefix lengths of just 8 tokens. See [Leaking Secrets from Prefix Caches](https://arxiv.org/html/2411.18191v1) for details.
+
+`/inference/v1/snapshot/keys` answers the same question exactly and in bulk: it lists the block hashes of every cached prefix. Let only the router reach the `/inference/*` endpoints (through a gateway or a network ACL), and give each tenant its own `cache_salt`.
 
 ### Cache Salting
 

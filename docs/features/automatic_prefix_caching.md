@@ -12,6 +12,8 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 [examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py](../../examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py)
 
+Routers can name the prefixes the cache holds; see [Prefix Snapshots for Routers](prefix_snapshots.md).
+
 ## Hybrid Mamba models
 
 With prefix caching enabled, Mamba state is stored only on the Mamba block grid, so a prefix-cache hit can resume only at a block boundary. `--enable-mamba-shared-prefix-checkpoint` also stores a checkpoint at the shared-prefix junction, the point where an earlier request with the same prefix stopped. Requests whose shared prefix ends inside a block can then reuse it.
@@ -121,7 +123,7 @@ With `--prefix-match-unit`, a request can resume inside a Mamba block, so Replay
 
 ## Snapshot mode
 
-`--prefix-caching-mode snapshot` (default `block`) indexes the prefix cache by snapshot instead of by block. A snapshot is a prefix the engine can resume from: the KV of every token before position `m` and, for hybrid models, the recurrent state saved at `m`. It is not related to [initialized snapshots](initialized_snapshots.md).
+`--prefix-caching-mode snapshot` (default `block`) indexes the prefix cache by snapshot instead of by block. A snapshot is a prefix the engine can resume from: the KV of every token before position `m` and, for hybrid models, the recurrent state saved at `m`. It is the unit that [Prefix Snapshots for Routers](prefix_snapshots.md) names; it is not related to [initialized snapshots](initialized_snapshots.md).
 
 Snapshots sit where block mode already keeps resumable state: at every scheduler block for full attention, and at every saved Mamba state for hybrid models. Snapshot mode changes only how the cache is matched and evicted:
 
