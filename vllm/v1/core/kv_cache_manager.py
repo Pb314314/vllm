@@ -376,21 +376,27 @@ class KVCacheManager:
         )
 
         blocks = self.create_kv_cache_blocks(computed_blocks)
-        return (
-            blocks,
-            num_new_computed_tokens,
-            self._keep_shared_prefix_boundary(request, shared_prefix_boundary),
-        )
+        return blocks, num_new_computed_tokens, shared_prefix_boundary
 
-    def _keep_shared_prefix_boundary(self, request: Request, boundary: int) -> int:
-        """Keep a junction already on `request` (marked by the renderer or found
-        by an earlier lookup) unless `boundary` is larger, for models with a
-        prefix-cached Mamba group. It is floored to the block grid: full
-        attention keeps no key inside a block a request is still filling."""
-        if self.state_checkpoint_alignment is None:
-            return boundary
+    def get_marked_prefix_boundary(self, request: Request) -> int:
+        """The junction at `request.marked_prefix_boundary`, for models with a
+        prefix-cached Mamba group, or 0.
+
+        It is the last block boundary a request sharing only the marked prefix
+        can hit: a block hash covers the hash lookahead tokens past its end,
+        and full attention keeps no key inside a block a request is still
+        filling.
+        """
+        if self.state_checkpoint_alignment is None or not (
+            self.prefix_cache_lookup_enabled(request)
+        ):
+            return 0
+        reachable = max(
+            0,
+            request.marked_prefix_boundary - self.block_pool.num_hash_lookahead_tokens,
+        )
         block_size = self.coordinator.scheduler_block_size
-        return max(boundary, request.shared_prefix_boundary // block_size * block_size)
+        return reachable // block_size * block_size
 
     def get_computed_blocks_for_connector(
         self, request: Request, max_cache_hit_length: int | None = None
@@ -438,13 +444,8 @@ class KVCacheManager:
 
         num_local = per_group_hits[fa_group_id]
         blocks = self.create_kv_cache_blocks(computed)
-        # Per-group lookups do not detect an uncached shared prefix.
-        return (
-            blocks,
-            num_local,
-            self._keep_shared_prefix_boundary(request, 0),
-            min(per_group_hits) < num_local,
-        )
+        # Per-group lookups do not detect an uncached shared prefix (boundary 0).
+        return blocks, num_local, 0, min(per_group_hits) < num_local
 
     def allocate_slots(
         self,

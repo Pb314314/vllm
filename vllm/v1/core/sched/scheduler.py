@@ -1370,6 +1370,13 @@ class Scheduler(SchedulerInterface):
                         )
                         connector_prefix_cache_hits = num_external_computed_tokens
 
+                    # The renderer's mark never displaces a junction a lookup
+                    # found: a sibling resumes there, not at the mark.
+                    if not request.shared_prefix_boundary:
+                        request.shared_prefix_boundary = (
+                            self.kv_cache_manager.get_marked_prefix_boundary(request)
+                        )
+
                     # Total computed tokens (local + external).
                     num_computed_tokens = (
                         num_new_local_computed_tokens + num_external_computed_tokens

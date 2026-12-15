@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+from datetime import datetime
+from types import SimpleNamespace
 
 import jinja2
 import pytest
 import torch
+from transformers.utils import chat_template_utils
 
 from vllm.assets.image import ImageAsset
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
@@ -30,7 +33,7 @@ from vllm.renderers.hf import (
     resolve_chat_template_kwargs,
     safe_apply_chat_template,
 )
-from vllm.renderers.params import ChatParams
+from vllm.renderers.params import ChatParams, TokenizeParams
 from vllm.tokenizers import get_tokenizer
 
 from ..models.registry import HF_EXAMPLE_MODELS
@@ -1286,14 +1289,18 @@ class TestSystemPromptBoundary:
         return HfRenderer(vllm_config, get_tokenizer("Qwen/Qwen3.5-0.8B"))
 
     @staticmethod
-    def _render(renderer, *conversations, chat_params=None, is_async=False):
+    def _render(
+        renderer, *conversations, chat_params=None, tok_params=None, is_async=False
+    ):
         chat_params = chat_params or ChatParams()
         if is_async:
             _, inputs = asyncio.run(
-                renderer.render_chat_async(list(conversations), chat_params)
+                renderer.render_chat_async(list(conversations), chat_params, tok_params)
             )
         else:
-            _, inputs = renderer.render_chat(list(conversations), chat_params)
+            _, inputs = renderer.render_chat(
+                list(conversations), chat_params, tok_params
+            )
         return inputs
 
     @staticmethod
@@ -1351,3 +1358,46 @@ class TestSystemPromptBoundary:
         boundary = self._common_prefix_len(a, b)
         assert (placeholder.offset < boundary) == (image_in == "system")
         assert a["shared_prefix_boundary"] == boundary
+
+    def test_output_budget_does_not_render_the_system_prompt_again(
+        self, renderer, monkeypatch
+    ):
+        """Clients vary `max_tokens` per request; it does not change the system
+        tokens, so the cached system prompt end is reused."""
+        system = {"role": "system", "content": "Answer briefly. " * 40}
+        chat = [system, {"role": "user", "content": "Name a prime."}]
+        self._render(renderer, chat, tok_params=TokenizeParams(8192, 16))
+
+        rendered = []
+        render_messages = renderer.render_messages
+
+        def spy(messages, *args, **kwargs):
+            rendered.append(messages)
+            return render_messages(messages, *args, **kwargs)
+
+        monkeypatch.setattr(renderer, "render_messages", spy)
+        (inputs,) = self._render(renderer, chat, tok_params=TokenizeParams(8192, 32))
+        assert rendered == [chat]
+        assert inputs["shared_prefix_boundary"] > 100
+
+    def test_mark_follows_a_template_that_renders_the_date(self, renderer, monkeypatch):
+        """A cached system prompt end only holds while the prompt still starts
+        with the tokens it was cached for: after the date changes the mark is
+        still at the end of the system prompt."""
+        template = (
+            "{% for m in messages %}<|im_start|>{{ m.role }}\n"
+            "{% if m.role == 'system' %}Today: {{ strftime_now('%Y-%m-%d') }}\n"
+            "{% endif %}{{ m.content }}<|im_end|>\n{% endfor %}"
+            "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+        )
+        system = {"role": "system", "content": "Mind the calendar. " * 40}
+        for day in (14, 15):
+            today = SimpleNamespace(now=lambda day=day: datetime(2026, 12, day))
+            monkeypatch.setattr(chat_template_utils, "datetime", today)
+            a, b = self._render(
+                renderer,
+                [system, {"role": "user", "content": "Name a prime."}],
+                [system, {"role": "user", "content": "Write a haiku."}],
+                chat_params=ChatParams(chat_template=template),
+            )
+            assert a["shared_prefix_boundary"] == self._common_prefix_len(a, b) > 100

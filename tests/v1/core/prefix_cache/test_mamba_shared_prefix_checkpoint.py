@@ -76,7 +76,9 @@ def _prefill(manager, stub, request, *, external=0) -> list[int]:
     test in this file hard-codes one.
     """
     blocks, local, junction = manager.get_computed_blocks(request)
-    request.shared_prefix_boundary = junction
+    request.shared_prefix_boundary = junction or manager.get_marked_prefix_boundary(
+        request
+    )
     ends = []
     first = True
     while request.num_computed_tokens < request.num_tokens:
@@ -387,6 +389,26 @@ def test_disabled_by_default():
     assert Scheduler._mamba_block_aligned_split(stub, request, 8192) == 1536
 
 
+def _marked_sibling_hit(system, marked, shared_prefix_checkpoint):
+    """Prefill a chat whose system prompt ends at `system` (marked or not),
+    then return the hit of a chat sharing only that system prompt."""
+    block_size, hash_block_size = 512, 32
+    manager = _manager(
+        block_size, hash_block_size, shared_prefix_checkpoint=shared_prefix_checkpoint
+    )
+    stub = _stub(manager, block_size, hash_block_size)
+    first = make_request(
+        "first",
+        PREFIX[:system] + [-1] * 583,
+        hash_block_size,
+        sha256,
+        num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
+    )
+    first.marked_prefix_boundary = system if marked else 0
+    _prefill(manager, stub, first)
+    return _sibling_hit(manager, system, [-2] * 583, hash_block_size)
+
+
 @pytest.mark.parametrize("shared_prefix_checkpoint", [True, False])
 def test_a_marked_system_prompt_end_is_resumable_from_the_second_request(
     shared_prefix_checkpoint,
@@ -395,33 +417,56 @@ def test_a_marked_system_prompt_end_is_resumable_from_the_second_request(
     treats it as a junction, so the second one, sharing only the system prompt,
     resumes at its last block boundary instead of recomputing it. Inside that
     block full attention keeps no key once the first request fills it."""
-    block_size, hash_block_size = 512, 32
-    system = 2017
+    assert _marked_sibling_hit(2017, False, shared_prefix_checkpoint) == 0
+    assert _marked_sibling_hit(2017, True, shared_prefix_checkpoint) == 1536
 
-    def second_hit(marked):
+
+@pytest.mark.parametrize("shared_prefix_checkpoint", [True, False])
+def test_a_mark_on_the_block_grid_is_resumable_under_hash_lookahead(
+    shared_prefix_checkpoint,
+):
+    """With a hash lookahead (MTP/EAGLE) the block hash ending at the mark also
+    covers the first user token, so the state is saved one block earlier."""
+    assert _marked_sibling_hit(1024, True, shared_prefix_checkpoint) == 512
+
+
+@pytest.mark.parametrize("shared_prefix_checkpoint", [True, False])
+def test_a_mark_never_displaces_an_observed_junction(shared_prefix_checkpoint):
+    """Chats share a system prompt head but each has its own system tail. The
+    second one finds the shared head as a junction and saves a state there; the
+    mark at its own system end must not replace it, or later chats miss."""
+    block_size, hash_block_size, head, system = 512, 32, 1024, 2100
+
+    def hits(marked):
         manager = _manager(
             block_size,
             hash_block_size,
             shared_prefix_checkpoint=shared_prefix_checkpoint,
         )
         stub = _stub(manager, block_size, hash_block_size)
-        first = make_request(
-            "first",
-            PREFIX[:system] + [-1] * 583,
-            hash_block_size,
-            sha256,
-            num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
-        )
-        first.shared_prefix_boundary = system if marked else 0
-        _prefill(manager, stub, first)
-        return _sibling_hit(manager, system, [-2] * 583, hash_block_size)
+        hits = []
+        for i in range(1, 4):
+            tail = [i * 100_000 + t for t in range(system - head)]
+            request = make_request(
+                f"chat{i}",
+                PREFIX[:head] + tail + [-i] * 583,
+                hash_block_size,
+                sha256,
+                num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
+            )
+            request.marked_prefix_boundary = system if marked else 0
+            hits.append(manager.get_computed_blocks(request)[1])
+            _prefill(manager, stub, request)
+            manager.free(request)
+        return hits
 
-    assert second_hit(marked=False) == 0
-    assert second_hit(marked=True) == system // block_size * block_size
+    unmarked = hits(marked=False)
+    assert unmarked[2] > 0
+    assert hits(marked=True) == unmarked
 
 
 def test_a_mark_is_ignored_without_a_mamba_group():
-    """Pure full attention resumes anywhere: the mark is dropped at lookup."""
+    """Pure full attention resumes anywhere: the mark adds no junction."""
     init_none_hash(sha256)
     manager = make_kv_cache_manager(
         kv_cache_config=_make_hybrid_kv_cache_config(16, 1024, ["full"]),
@@ -430,5 +475,5 @@ def test_a_mark_is_ignored_without_a_mamba_group():
         hash_block_size=16,
     )
     request = make_request("r", PREFIX[:200], 16, sha256)
-    request.shared_prefix_boundary = 100
-    assert manager.get_computed_blocks(request)[2] == 0
+    request.marked_prefix_boundary = 100
+    assert manager.get_marked_prefix_boundary(request) == 0

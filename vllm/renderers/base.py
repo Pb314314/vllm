@@ -144,7 +144,9 @@ class BaseRenderer(ABC, Generic[_T]):
         self.chat_template_config = ChatTemplateConfig()
         self.mm_request_policy = MultiModalRequestPolicy()
         self.fingerprint_settings: RenderFingerprintSettings | None = None
-        self._system_prompt_tokens = LRUCache[tuple[str, ...], list[int]](256)
+        # Key of a system prompt -> (where it ends in the prompt, hash of the
+        # tokens before that).
+        self._system_prompt_ends = LRUCache[int, tuple[int, int]](256)
 
         # Background multimodal warmup task (a future returned by
         # _mm_executor) so it overlaps engine-core initialization while
@@ -1675,14 +1677,17 @@ class BaseRenderer(ABC, Generic[_T]):
     def _system_prompt_messages(
         self,
         conversation: list["ChatCompletionMessageParam"],
+        eng_prompt: EngineInput,
         chat_params: ChatParams,
         tok_params: TokenizeParams,
-    ) -> tuple[tuple[str, ...], list["ChatCompletionMessageParam"]] | None:
-        """The cache key and messages that render `conversation` up to where its
-        leading system/developer messages end, or None if nothing to mark."""
+    ) -> tuple[int, list["ChatCompletionMessageParam"], TokenizeParams] | None:
+        """The cache key, messages and tokenize params that render
+        `conversation` up to where its leading system/developer messages end,
+        or None if nothing to mark."""
         if not (
             self.config.cache_config.enable_prefix_caching
             and self.model_config.is_hybrid
+            and eng_prompt["type"] in ("token", "multimodal")
         ):
             return None
         roles, n = ("system", "developer"), 0
@@ -1695,25 +1700,47 @@ class BaseRenderer(ABC, Generic[_T]):
             *conversation[:n],
             {"role": "user", "content": ""},
         ]
+        # The output budget and detokenization do not change prompt tokens, so
+        # they must not split the cache.
+        tok_params = replace(
+            tok_params,
+            max_output_tokens=0 if tok_params.max_output_tokens == 0 else None,
+            needs_detokenization=False,
+            return_token_offsets=False,
+        )
         dumped = json.dumps(messages, sort_keys=True, default=str)
-        return (dumped, repr(chat_params), repr(tok_params)), messages
+        return hash((dumped, repr(chat_params), repr(tok_params))), messages, tok_params
 
     def _mark_system_prompt_end(
-        self, key: tuple[str, ...], eng_prompt: EngineInput
-    ) -> None:
-        """Set `shared_prefix_boundary` where `eng_prompt` stops matching the
-        cached system prompt tokens."""
-        if eng_prompt["type"] not in ("token", "multimodal"):
-            return
+        self,
+        key: int,
+        eng_prompt: EngineInput,
+        system_tokens: list[int] | None = None,
+    ) -> bool:
+        """Set `shared_prefix_boundary` where `eng_prompt` stops matching
+        `system_tokens`, and cache that end under `key`. Without
+        `system_tokens`, use the cached end; return False if there is none or
+        `eng_prompt` does not start with the tokens it was cached for."""
         engine_input = cast(dict[str, Any], eng_prompt)
         tokens = engine_input["prompt_token_ids"]
-        end = 0
-        for a, b in zip(self._system_prompt_tokens[key], tokens):
-            if a != b:
-                break
-            end += 1
+        if system_tokens is None:
+            cached = self._system_prompt_ends.get(key)
+            if cached is None:
+                return False
+            end, prefix_hash = cached
+            # Templates can render the date or time into the system prompt.
+            if hash(tuple(tokens[:end])) != prefix_hash:
+                return False
+        else:
+            end = 0
+            for a, b in zip(system_tokens, tokens):
+                if a != b:
+                    break
+                end += 1
+            self._system_prompt_ends[key] = (end, hash(tuple(tokens[:end])))
         if 0 < end < len(tokens):
             engine_input["shared_prefix_boundary"] = end
+        return True
 
     def _mark_system_prompt_ends(
         self,
@@ -1725,22 +1752,26 @@ class BaseRenderer(ABC, Generic[_T]):
         """Mark where each chat's leading system/developer messages end, so a
         hybrid model saves a prefix-cache state there from its first request."""
         for conversation, eng_prompt in zip(conversations, eng_prompts):
-            found = self._system_prompt_messages(conversation, chat_params, tok_params)
+            found = self._system_prompt_messages(
+                conversation, eng_prompt, chat_params, tok_params
+            )
             if found is None:
                 continue
-            key, messages = found
-            if key not in self._system_prompt_tokens:
-                system: Mapping[str, Any] = {}
-                try:
-                    _, prompt = self.render_messages(messages, chat_params)
-                    (tok_prompt,) = self.tokenize_prompts([prompt], tok_params)
-                    system = self.process_for_engine(
-                        tok_prompt, 0.0, skip_mm_cache=True, tok_params=tok_params
-                    )
-                except Exception:
-                    logger.debug("Cannot render the system prompt", exc_info=True)
-                self._system_prompt_tokens[key] = system.get("prompt_token_ids", [])
-            self._mark_system_prompt_end(key, eng_prompt)
+            key, messages, system_tok_params = found
+            if self._mark_system_prompt_end(key, eng_prompt):
+                continue
+            system: Mapping[str, Any] = {}
+            try:
+                _, prompt = self.render_messages(messages, chat_params)
+                (tok_prompt,) = self.tokenize_prompts([prompt], system_tok_params)
+                system = self.process_for_engine(
+                    tok_prompt, 0.0, skip_mm_cache=True, tok_params=system_tok_params
+                )
+            except Exception:
+                logger.debug("Cannot render the system prompt", exc_info=True)
+            self._mark_system_prompt_end(
+                key, eng_prompt, system.get("prompt_token_ids", [])
+            )
 
     async def _mark_system_prompt_ends_async(
         self,
@@ -1750,24 +1781,28 @@ class BaseRenderer(ABC, Generic[_T]):
         tok_params: TokenizeParams,
     ) -> None:
         for conversation, eng_prompt in zip(conversations, eng_prompts):
-            found = self._system_prompt_messages(conversation, chat_params, tok_params)
+            found = self._system_prompt_messages(
+                conversation, eng_prompt, chat_params, tok_params
+            )
             if found is None:
                 continue
-            key, messages = found
-            if key not in self._system_prompt_tokens:
-                system: Mapping[str, Any] = {}
-                try:
-                    _, prompt = await self.render_messages_async(messages, chat_params)
-                    (tok_prompt,) = await self.tokenize_prompts_async(
-                        [prompt], tok_params
-                    )
-                    system = await self.process_for_engine_async(
-                        tok_prompt, 0.0, skip_mm_cache=True, tok_params=tok_params
-                    )
-                except Exception:
-                    logger.debug("Cannot render the system prompt", exc_info=True)
-                self._system_prompt_tokens[key] = system.get("prompt_token_ids", [])
-            self._mark_system_prompt_end(key, eng_prompt)
+            key, messages, system_tok_params = found
+            if self._mark_system_prompt_end(key, eng_prompt):
+                continue
+            system: Mapping[str, Any] = {}
+            try:
+                _, prompt = await self.render_messages_async(messages, chat_params)
+                (tok_prompt,) = await self.tokenize_prompts_async(
+                    [prompt], system_tok_params
+                )
+                system = await self.process_for_engine_async(
+                    tok_prompt, 0.0, skip_mm_cache=True, tok_params=system_tok_params
+                )
+            except Exception:
+                logger.debug("Cannot render the system prompt", exc_info=True)
+            self._mark_system_prompt_end(
+                key, eng_prompt, system.get("prompt_token_ids", [])
+            )
 
     def render_chat(
         self,
