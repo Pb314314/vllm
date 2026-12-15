@@ -36,6 +36,7 @@ from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
     resolve_cache_hit_alignment_tokens,
 )
+from vllm.v1.core.prefix_snapshot import get_snapshot_layout
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -1054,8 +1055,12 @@ def test_drafter_blocks_under_an_existing_snapshot_are_kept(mode: str):
 )
 def test_drafter_window_is_not_a_state(groups, hybrid: bool):
     """A snapshot keeps a window state for a sliding window, not for a
-    DFlash/DSpark drafter's window."""
-    assert _index(_scheduler(groups(), num_blocks=400)).hybrid == hybrid
+    DFlash/DSpark drafter's window, and the published layout agrees."""
+    scheduler = _scheduler(groups(), num_blocks=400)
+    published = get_snapshot_layout(scheduler.vllm_config, scheduler.kv_cache_config)
+    assert published is not None
+    assert published.resume == ("state" if hybrid else "kv_prefix")
+    assert _index(scheduler).hybrid == hybrid
 
 
 # The pool's fallback pop reaches a pinned snapshot.
@@ -1505,6 +1510,72 @@ def test_a_state_saved_inside_a_block_this_step_does_not_hold_admission(dcp: int
             steps.append([num_scheduled.get(r.request_id, 0) for r in requests])
         scheduled[mode] = steps
     assert scheduled["snapshot"] == scheduled["block"]
+
+
+@pytest.mark.parametrize("layout", list(LAYOUTS))
+def test_keys_since_replays_to_the_resumable_set(layout: str):
+    """A router that pulls `keys_since` after every step, under eviction and
+    a reset, holds exactly the index's resumable keys, and the deepest prompt
+    key it holds is the scheduler's hit."""
+    scheduler = _scheduler(
+        LAYOUTS[layout](),
+        num_blocks=24 * len(LAYOUTS[layout]()),
+        max_num_batched_tokens=64,
+    )
+    index = _index(scheduler)
+    coordinator = scheduler.kv_cache_manager.coordinator
+    assert isinstance(coordinator, SnapshotKVCacheCoordinator)
+    held: set[str] = set()
+    version = -1
+
+    def pull() -> None:
+        nonlocal version
+        keys = coordinator.get_snapshot_keys(version)
+        if keys["full"]:
+            held.clear()
+        held.difference_update(keys["removed"])
+        held.update(keys["added"])
+        version = keys["version"]
+        expected = {
+            bytes(n.key).hex() for n in index.nodes.values() if index._resumable(n)
+        }
+        assert held == expected
+
+    def predicted(prompt: list[int]) -> int:
+        """The hit a router predicts: the deepest prompt key it holds."""
+        hbs = _hash_block_size(scheduler)
+        hashes = _request(prompt, hash_block_size=hbs).block_hashes
+        keys = [bytes(h).hex() for h in hashes][: (len(prompt) - 1) // hbs]
+        return max(
+            ((i + 1) * hbs for i, key in enumerate(keys) if key in held), default=0
+        )
+
+    prompts = _trace_prompts(random.Random(3), 24)
+    for i in range(0, len(prompts), 4):
+        for p in prompts[i : i + 4]:
+            scheduler.add_request(_request(p, max_tokens=3))
+        while scheduler.requests:
+            _step(scheduler)
+            pull()
+        for p in prompts[i : i + 4]:
+            assert predicted(p) == _hit(scheduler, p)
+        if i == 12:
+            assert scheduler.reset_prefix_cache()
+            pull()
+    assert held
+
+
+def test_keys_since_a_previous_process_is_full():
+    """A version from an engine that ran before this one, even one past this
+    engine's first changes, gets the full set rather than a delta."""
+    old = _scheduler(LAYOUTS["fa"](), num_blocks=24)
+    _run(old, *(_request(list(range(i, i + 40))) for i in range(0, 200, 50)))
+    stale = _index(old).version
+    scheduler = _scheduler(LAYOUTS["fa"](), num_blocks=24)
+    _run(scheduler, _request(list(range(40))))
+    coordinator = scheduler.kv_cache_manager.coordinator
+    assert isinstance(coordinator, SnapshotKVCacheCoordinator)
+    assert coordinator.get_snapshot_keys(stale)["full"]
 
 
 def test_reset_clears_the_index_only_when_the_pool_resets():

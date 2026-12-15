@@ -10,10 +10,18 @@ from uuid import uuid4
 import httpx
 import pytest
 from openai.types.chat import ChatCompletionMessageParam
+from PIL import Image
 from prometheus_client.parser import text_string_to_metric_families
 
 from tests.utils import RemoteOpenAIServer
+from vllm import envs
+from vllm.entrypoints.scale_out.token_in_token_out.block_hashes import (
+    prompt_block_hashes,
+)
+from vllm.entrypoints.scale_out.token_in_token_out.protocol import GenerateRequest
+from vllm.multimodal.utils import encode_image_url
 from vllm.utils.math_utils import round_down
+from vllm.v1.engine import PrefixHashConfig
 
 MODEL = "Qwen/Qwen3.5-0.8B"
 NUM_CONVERSATIONS = 8
@@ -98,14 +106,17 @@ async def _wait_for_counters(
 def server(request):
     mtp, prefix_caching_mode = request.param
     args = ["--enable-prompt-tokens-details"]
+    env = None
     if prefix_caching_mode != "block":
-        args += ["--prefix-caching-mode", prefix_caching_mode]
+        # Scale-out serves /render and the snapshot keys; dev mode the reset.
+        args += ["--prefix-caching-mode", prefix_caching_mode, "--enable-scale-out"]
+        env = {"VLLM_SERVER_DEV_MODE": "1"}
     if mtp:
         args += [
             "--speculative-config",
             json.dumps({"method": "mtp", "num_speculative_tokens": 1}),
         ]
-    with RemoteOpenAIServer(MODEL, args) as remote_server:
+    with RemoteOpenAIServer(MODEL, args, env_dict=env) as remote_server:
         yield remote_server
 
 
@@ -199,3 +210,151 @@ async def test_prefix_cache_hit_rate(server: RemoteOpenAIServer) -> None:
             queries += sum(prompt for prompt, _ in counts)
             hits += sum(cached for _, cached in counts)
             await _wait_for_counters(metrics, (queries, hits))
+
+
+async def _cached_tokens(client: httpx.AsyncClient, prompt: list[int]) -> int:
+    response = await client.post(
+        "/v1/completions",
+        json={"model": MODEL, "prompt": prompt, "max_tokens": 1},
+    )
+    response.raise_for_status()
+    return response.json()["usage"]["prompt_tokens_details"]["cached_tokens"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    envs.VLLM_USE_RUST_FRONTEND,
+    reason="The Rust frontend does not serve the snapshot layout yet.",
+)
+@pytest.mark.parametrize(
+    "server", [pytest.param((False, "snapshot"), id="snapshot")], indirect=True
+)
+async def test_snapshot_mode_resumes_from_the_deepest_state(
+    server: RemoteOpenAIServer,
+) -> None:
+    """With `--prefix-caching-mode snapshot`, the next turn and a fork of a
+    prompt both resume from the deepest state on their path, the last
+    granularity boundary of the first prompt."""
+    async with httpx.AsyncClient(
+        base_url=server.url_root, timeout=METRICS_TIMEOUT
+    ) as client:
+        response = await client.get("/inference/v1/snapshot/layout")
+        response.raise_for_status()
+        layout = response.json()
+        assert layout["resume"] == "state"
+        g = layout["granularity"]
+        base = uuid4().int % 10000
+        prompt = [base + 1000 + i % 5000 for i in range(3 * g + g // 2)]
+        assert await _cached_tokens(client, prompt) == 0
+        for offset in (7000, 9000):
+            turn = prompt + [base + offset + i for i in range(2 * g)]
+            assert await _cached_tokens(client, turn) == 3 * g
+
+
+def _image_turn(color: tuple[int, int, int], text: str) -> ChatCompletionMessageParam:
+    image = Image.new("RGB", (224, 224), color=color)
+    return {
+        "role": "user",
+        "content": [
+            {"type": "image_url", "image_url": {"url": encode_image_url(image)}},
+            {"type": "text", "text": text},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    envs.VLLM_USE_RUST_FRONTEND,
+    reason="The Rust frontend does not serve the snapshot layout yet.",
+)
+@pytest.mark.parametrize(
+    "server", [pytest.param((False, "snapshot"), id="snapshot")], indirect=True
+)
+async def test_router_key_set_predicts_the_cache_hit(
+    server: RemoteOpenAIServer,
+) -> None:
+    """A router that knows only token ids and the hash function keeps each
+    engine's resumable keys from the snapshot-keys deltas. The deepest prompt
+    key in that set must be the engine's cache hit, for later turns, a fork and
+    images, and a prefix-cache reset must empty the set."""
+    async with httpx.AsyncClient(
+        base_url=server.url_root, timeout=METRICS_TIMEOUT
+    ) as client:
+        layout = (await client.get("/inference/v1/snapshot/layout")).json()
+        config = PrefixHashConfig(
+            hash_algo=layout["hash_algo"],
+            hash_block_size=layout["hash_block_size"],
+            none_hash=bytes.fromhex(layout["none_hash"]),
+            num_lookahead_tokens=layout["lookahead"],
+        )
+        versions: dict[str, int] = {}
+        keys: dict[str, set[str]] = {}
+
+        async def pull() -> dict:
+            since = ",".join(f"{rank}:{v}" for rank, v in versions.items())
+            response = await client.get(
+                "/inference/v1/snapshot/keys", params={"since": since}
+            )
+            response.raise_for_status()
+            body = response.json()
+            for rank, delta in body.items():
+                rank_keys = keys.setdefault(rank, set())
+                if delta["full"]:
+                    rank_keys.clear()
+                rank_keys.difference_update(delta["removed"])
+                rank_keys.update(delta["added"])
+                versions[rank] = delta["version"]
+            return body
+
+        async def predicted_and_cached(
+            messages: list[ChatCompletionMessageParam],
+        ) -> tuple[int, int]:
+            await pull()
+            rendered = await client.post(
+                "/v1/chat/completions/render",
+                json={"model": MODEL, "messages": messages},
+            )
+            rendered.raise_for_status()
+            request = GenerateRequest.model_validate(rendered.json())
+            block_size = config.hash_block_size
+            ids = [bytes(h).hex() for h in prompt_block_hashes(request, config)]
+            ids = ids[: (len(request.token_ids) - 1) // block_size]
+            predicted = max(
+                (
+                    (i + 1) * block_size
+                    for rank_keys in keys.values()
+                    for i, key in enumerate(ids)
+                    if key in rank_keys
+                ),
+                default=0,
+            )
+            response = await client.post(
+                "/v1/chat/completions",
+                json={"model": MODEL, "messages": messages, "max_tokens": MAX_TOKENS},
+            )
+            response.raise_for_status()
+            usage = response.json()["usage"]
+            return predicted, usage["prompt_tokens_details"]["cached_tokens"]
+
+        first, second, fork = _user_turns(uuid4().int % 1000)
+        turn1 = [_image_turn((255, 0, 0), first)]
+        assert await predicted_and_cached(turn1) == (0, 0)
+        turn2 = turn1 + [
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": second},
+        ]
+        predicted, cached = await predicted_and_cached(turn2)
+        assert predicted == cached > 0
+        forked = turn1 + [
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": fork},
+        ]
+        predicted, cached = await predicted_and_cached(forked)
+        assert predicted == cached > 0
+        # The same text with another image shares no block with the first.
+        assert await predicted_and_cached([_image_turn((0, 0, 255), first)]) == (0, 0)
+
+        (await client.post("/reset_prefix_cache")).raise_for_status()
+        body = await pull()
+        assert all(delta["full"] for delta in body.values())
+        assert not any(keys.values())
