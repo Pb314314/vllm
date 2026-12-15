@@ -112,7 +112,9 @@ The endpoint is served next to `/inference/v1/generate`: with `--enable-scale-ou
 
 The set is at most one pull interval old. A key that left the set after the pull can still look held, and one added since can be missed. Both cost a routing decision, never correctness: the engine matches every request against its own cache.
 
-With a DFlash or DSpark drafter, whose layers keep a sliding window over the context KV, a listed key is usable only if the drafter's blocks in the window before it are also cached; the engine checks this at lookup. Without memory pressure every listed key keeps them, so the set stays exact. Under memory pressure a drafter block can be evicted while its key stays listed, so the predicted hit can be longer than the real one; the engine then reuses the shorter prefix it still holds.
+With a DFlash or DSpark drafter, whose layers keep a sliding window over the context KV, a hit at a listed key also needs the drafter blocks in the window before the end of the request; the engine checks this at lookup, as block mode does. A request computes drafter KV only near the end of each prefill chunk, so a key at a branch point (a shared system prompt followed by different user messages) is listed without those blocks. A request that ends within that window past the key then hits shorter than predicted, even without memory pressure; under memory pressure an evicted drafter block does the same. The engine reuses the shorter prefix it still holds.
+
+On sliding-window models, the engine can also resume where no key is listed: after memory pressure drops a snapshot's window, a lookup can rebuild it from window blocks that other snapshots hold, and only then lists the key again. Until that lookup, the router underestimates the hit.
 
 ## 4. Per request: HBM and store hits
 

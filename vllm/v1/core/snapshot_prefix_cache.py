@@ -208,6 +208,9 @@ class SnapshotIndex:
         self.tips: dict[BlockHash, BlockHash | None] = {}
         self.clock = 0
         self.reqs: dict[str, _ReqState] = {}
+        # Keys `_cover` added in this step: their block's KV is written by
+        # this step's forward, so a lookup does not resume there yet.
+        self.covered_this_step: set[BlockHashWithGroupId] = set()
         # (group id, block, position, hash) of pending-group blocks hashed since
         # the last commit, filled by `SnapshotBlockPool._insert_block_hash`.
         self.pending_states: list[
@@ -764,6 +767,7 @@ class SnapshotIndex:
             if not self.hybrid:
                 return False
             self.pool.cache_partial_block(request, table[idx], position, gid, bs)
+            self.covered_this_step.add(make_block_hash_with_group_id(key, gid))
         return True
 
     def _deepest_on_path(
@@ -1540,20 +1544,28 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         hit_blocks: list[list[KVCacheBlock]] = [[] for _ in self.single_type_managers]
         limit = max_cache_hit_length
         longest = None
-        for gid in index.kv_group_ids:
-            manager = self.single_type_managers[gid]
-            (hit_blocks[gid],), limit = type(manager).find_longest_cache_hit(
-                block_hashes=block_hashes,
-                max_length=limit,
-                kv_cache_group_ids=[gid],
-                block_pool=pool,
-                block_size=manager.group_block_size,
-                manager_config=manager.manager_config,
-                alignment_tokens=index.g,
-                dcp_world_size=manager.dcp_world_size,
-            )
-            if longest is None:
-                longest = limit
+        while True:
+            for gid in index.kv_group_ids:
+                manager = self.single_type_managers[gid]
+                (hit_blocks[gid],), limit = type(manager).find_longest_cache_hit(
+                    block_hashes=block_hashes,
+                    max_length=limit,
+                    kv_cache_group_ids=[gid],
+                    block_pool=pool,
+                    block_size=manager.group_block_size,
+                    manager_config=manager.manager_config,
+                    alignment_tokens=index.g,
+                    dcp_world_size=manager.dcp_world_size,
+                )
+                if longest is None:
+                    longest = limit
+            # A key `_cover` added in this step is one main does not have, on
+            # KV this step's forward writes: resuming or saving there would
+            # change admission, so the hit and the junction end before it.
+            if limit == 0 or not self._covered_this_step(block_hashes, limit):
+                break
+            limit -= 1
+            longest = None
         node = index.match(block_hashes, limit, num_request_tokens)
         position = node.position if node is not None else 0
         for gid in index.kv_group_ids:
@@ -1576,6 +1588,23 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         self._tail_hits(hit_blocks, block_hashes, position, num_request_tokens)
         assert longest is not None
         return tuple(hit_blocks), position, longest - position
+
+    def _covered_this_step(self, block_hashes: list[BlockHash], position: int) -> bool:
+        """Whether a full-attention key at `position` (inside a block) is one
+        `_cover` added in this step."""
+        index = self.index
+        if not index.covered_this_step or position % index.hash_block_size:
+            return False
+        key = block_hashes[position // index.hash_block_size - 1]
+        return any(
+            position % self.group_block_sizes[gid]
+            and make_block_hash_with_group_id(key, gid) in index.covered_this_step
+            for gid in index.kv_group_ids
+        )
+
+    def new_step_starts(self) -> None:
+        super().new_step_starts()
+        self.index.covered_this_step.clear()
 
     def _window_hit(
         self,

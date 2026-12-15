@@ -36,6 +36,7 @@ from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
     resolve_cache_hit_alignment_tokens,
 )
+from vllm.v1.core.prefix_snapshot import get_snapshot_layout
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
@@ -988,6 +989,22 @@ def test_drafter_blocks_under_an_existing_snapshot_are_kept(mode: str):
     assert _hit(scheduler, system + list(range(3000, 3026))) == 64
 
 
+@pytest.mark.parametrize(
+    ("groups", "resume"),
+    [
+        (lambda: [_fa_group(), _dflash_group()], "kv_prefix"),
+        (lambda: [_fa_group(), _swa_group(), _dflash_group()], "state"),
+    ],
+)
+def test_layout_resume_leaves_out_the_drafter(groups, resume: str):
+    """The published layout says whether a snapshot keeps a window state as
+    the index does: a DFlash/DSpark drafter's window is not one."""
+    scheduler = _scheduler(groups(), num_blocks=400)
+    published = get_snapshot_layout(scheduler.vllm_config, scheduler.kv_cache_config)
+    assert published is not None and published.resume == resume
+    assert _index(scheduler).hybrid == (resume == "state")
+
+
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
 def test_deepest_is_the_decode_crossed_state(mode: str):
     """A hybrid request that decodes past a block boundary leaves that state
@@ -1370,9 +1387,10 @@ def test_foreign_state_is_not_attached():
 def test_free_count_is_main_s(layout: str, dcp: int, pmu: int | None):
     """The index never changes the free count: not when making room, not on
     an external eviction, and not at release (same counts as block mode on a
-    trace without pressure or aborts). After an abort the counts can differ:
-    snapshot mode frees the aborted request's unowned blocks, so a later
-    request shares a running copy where block mode reuses the idle one."""
+    trace without pressure, aborts or duplicate copies). When two copies of
+    a block are cached (after an abort, or when requests recompute a block a
+    coarse hit misses), a hit can take another copy than block mode's, so the
+    counts can differ by those blocks."""
     groups = LAYOUTS[layout]()
     schedulers = {
         mode: _scheduler(
@@ -1408,6 +1426,42 @@ def test_free_count_is_main_s(layout: str, dcp: int, pmu: int | None):
         scheduler.kv_cache_manager.evict_blocks({block_id})
     index.check(quiescent=True)
     assert pool.get_num_free_blocks() == num_free
+
+
+@pytest.mark.parametrize("dcp", [2, 4])
+def test_a_state_saved_inside_a_block_this_step_does_not_hold_admission(dcp: int):
+    """Kimi under DCP with `--prefix-match-unit 8`: a request prefilling in
+    chunks saves states inside a full-attention block, which snapshot mode
+    keys at once. A waiting request that shares the prompt does not wait for
+    the KV this step writes there: both modes schedule the same tokens."""
+    scheduled: dict[str, list[list[int]]] = {}
+    for mode in ("block", "snapshot"):
+        scheduler = _scheduler(
+            LAYOUTS["kimi"](),
+            num_blocks=4096,
+            mode=mode,
+            max_num_batched_tokens=40,
+            dcp=dcp,
+            prefix_match_unit=8,
+        )
+        hbs = _hash_block_size(scheduler)
+        prompt = list(range(124))
+        requests = [_request(prompt, hash_block_size=hbs)]
+        scheduler.add_request(requests[0])
+        steps = []
+        for i in range(12):
+            if i == 1:
+                for tokens in (
+                    prompt + [7] + list(range(1000, 1080)),
+                    list(range(5000, 5100)),
+                    list(range(6000, 6100)),
+                ):
+                    requests.append(_request(tokens, max_tokens=4, hash_block_size=hbs))
+                    scheduler.add_request(requests[-1])
+            num_scheduled = _step(scheduler)[0].num_scheduled_tokens
+            steps.append([num_scheduled.get(r.request_id, 0) for r in requests])
+        scheduled[mode] = steps
+    assert scheduled["snapshot"] == scheduled["block"]
 
 
 @pytest.mark.parametrize("layout", list(LAYOUTS))
