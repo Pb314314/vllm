@@ -31,6 +31,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
     get_block_hash,
     get_request_block_hasher,
     init_none_hash,
@@ -518,6 +519,29 @@ def _pop_uncached(scheduler: Scheduler) -> list:
     )
 
 
+def _uncached_order(scheduler: Scheduler, labels: dict[BlockHash, object]) -> list:
+    """Under pressure, one block at a time until no block is cached: the
+    labels of the keys uncached, in order."""
+    pool = scheduler.kv_cache_manager.block_pool
+
+    def cached() -> set:
+        return {
+            get_block_hash(block.block_hash)
+            for block in pool.blocks
+            if block.block_hash is not None
+        }
+
+    order = []
+    held = _pop_uncached(scheduler)
+    while before := cached():
+        held += pool.get_new_blocks(1)
+        _index(scheduler).check()
+        (gone,) = before - cached()
+        order.append(labels[gone])
+    pool.free_blocks(held)
+    return order
+
+
 def test_hybrid_victim_with_children_drops_only_its_state():
     """Chain N1 -> N2, N1 older. One block: N1 becomes KV-only (its KV backs
     N2). One more: N2 is freed and the free cascades to N1."""
@@ -554,8 +578,6 @@ def test_full_attention_evicts_leaves_in_lru_order():
     """Leaves only; a parent that becomes a leaf goes before newer nodes; a
     chain touched again moves behind the others."""
     scheduler = _scheduler([_fa_group()], num_blocks=32)
-    pool = scheduler.kv_cache_manager.block_pool
-    index = _index(scheduler)
     a = list(range(49))
     b = list(range(1000, 1033))
     positions = {
@@ -564,34 +586,14 @@ def test_full_attention_evicts_leaves_in_lru_order():
         for i, key in enumerate(_request(tokens).block_hashes)
     }
 
-    def cached() -> set:
-        return {
-            get_block_hash(block.block_hash)
-            for block in pool.blocks
-            if block.block_hash is not None
-        }
-
-    def eviction_order() -> list[tuple[bool, int]]:
-        order = []
-        while before := cached():
-            held.extend(pool.get_new_blocks(1))
-            index.check()
-            (gone,) = before - cached()
-            order.append(positions[gone])
-        return order
-
     _run(scheduler, _request(a), _request(b))
-    held = _pop_uncached(scheduler)
     # `a` finished first: its chain goes first, tail first.
     a_first = [(True, 48), (True, 32), (True, 16), (False, 32), (False, 16)]
-    assert eviction_order() == a_first
-    pool.free_blocks(held)
+    assert _uncached_order(scheduler, positions) == a_first
 
     _run(scheduler, _request(a), _request(b))
     _run(scheduler, _request(a))
-    held = _pop_uncached(scheduler)
-    assert eviction_order() == a_first[3:] + a_first[:3]
-    pool.free_blocks(held)
+    assert _uncached_order(scheduler, positions) == a_first[3:] + a_first[:3]
     _index(scheduler).check(quiescent=True)
 
 
@@ -1325,6 +1327,158 @@ def test_copies_past_a_truncated_hit_are_uncached_on_release():
     manager.block_pool.free_blocks(freed)
     index.check(quiescent=True)
     assert _hit(scheduler, tokens + [1]) == 0
+
+
+# Full attention: a node holds a run of snapshots, one per block, so each
+# path below must behave as one node per snapshot (block mode's order).
+
+
+def _block_ids(scheduler: Scheduler, tokens: list[int]) -> list[int]:
+    """The ids of the cached blocks on `tokens`' path (full attention only)."""
+    pool = scheduler.kv_cache_manager.block_pool
+    ids = []
+    for key in _request(tokens).block_hashes:
+        cached = pool.get_cached_block(key, [0])
+        if cached is None:
+            break
+        ids.append(cached[0].block_id)
+    return ids
+
+
+def test_every_snapshot_of_a_run_hits():
+    """A request computing 80 tokens in one step saves its snapshots at 16,
+    ..., 80 as one node. A lookup ending inside the run hits the deepest
+    snapshot before its end."""
+    scheduler = _scheduler([_fa_group()], num_blocks=32)
+    prompt = list(range(81))
+    _run(scheduler, _request(prompt))
+    lengths = range(8, 89, 8)
+    hits = [_hit(scheduler, prompt[:n] + [9999]) for n in lengths]
+    assert hits == [min(n // BS * BS, 80) for n in lengths]
+
+
+def test_chunked_prefill_extends_its_run():
+    """A prompt prefilled in chunks of 32 extends its snapshots at each
+    commit. Every snapshot hits and, under pressure, they go tail first."""
+    scheduler = _scheduler([_fa_group()], num_blocks=32, max_num_batched_tokens=32)
+    prompt = list(range(81))
+    _run(scheduler, _request(prompt))
+    assert _hit(scheduler, prompt[:40] + [9999]) == 32
+    assert _hit(scheduler, prompt + [1]) == 80
+    labels = {key: BS * (i + 1) for i, key in enumerate(_request(prompt).block_hashes)}
+    assert _uncached_order(scheduler, labels) == [80, 64, 48, 32, 16]
+
+
+def test_hit_inside_a_run_keeps_each_snapshot_s_recency():
+    """`b` hits 32 inside `a`'s snapshots 16..80 and adds its own up to 96.
+    Both keep their hits, and each snapshot keeps the recency of the last
+    request through it: `a`'s past 32 go first, then `b`'s, then the
+    shared 32 and 16."""
+    scheduler = _scheduler([_fa_group()], num_blocks=32)
+    a = list(range(81))
+    b = a[:40] + list(range(1000, 1057))
+    _run(scheduler, _request(a))
+    assert _hit(scheduler, b) == 32
+    _run(scheduler, _request(b))
+    assert (_hit(scheduler, a + [1]), _hit(scheduler, b + [1])) == (80, 96)
+    labels = {
+        key: (name, BS * (i + 1))
+        for name, tokens in (("b", b), ("a", a))
+        for i, key in enumerate(_request(tokens).block_hashes)
+    }
+    assert _uncached_order(scheduler, labels) == [
+        ("a", 80),
+        ("a", 64),
+        ("a", 48),
+        ("b", 96),
+        ("b", 80),
+        ("b", 64),
+        ("b", 48),
+        ("a", 32),
+        ("a", 16),
+    ]
+
+
+def test_request_computing_a_cached_prefix_takes_its_snapshots():
+    """`b` skips the cache (prompt logprobs) and computes the 40 tokens it
+    shares with `a` itself: its commit takes `a`'s snapshots at 16 and 32
+    and saves its own past them. Its copies of the shared blocks are
+    uncached at its end; both prompts keep their hits."""
+    scheduler = _scheduler([_fa_group()], num_blocks=32)
+    a = list(range(81))
+    b = a[:40] + list(range(1000, 1057))
+    _run(scheduler, _request(a))
+    _run(scheduler, _request(b, prompt_logprobs=1))
+    assert (_hit(scheduler, a + [1]), _hit(scheduler, b + [1])) == (80, 96)
+    # One cached copy per key: `b`'s copies of the shared blocks are gone.
+    kept = _block_ids(scheduler, a) + _block_ids(scheduler, b)[2:]
+    assert len(kept) == 9 and _hashed(scheduler) == set(kept)
+
+
+@pytest.mark.parametrize("lost", [0, 2])
+def test_block_evicted_outside_the_index_drops_the_snapshots_from_it(lost: int):
+    """A connector evicts block `lost` of a run of snapshots 16..80: the
+    snapshots before the block stay, and the blocks of the others are
+    uncached and handed out next, deepest first."""
+    scheduler = _scheduler([_fa_group()], num_blocks=32)
+    manager = scheduler.kv_cache_manager
+    prompt = list(range(81))
+    _run(scheduler, _request(prompt))
+    blocks = _block_ids(scheduler, prompt)
+    assert len(blocks) == 5
+    manager.evict_blocks({blocks[lost]})
+    _index(scheduler).check(quiescent=True)
+    assert _hit(scheduler, prompt + [1]) == BS * lost
+    assert _hashed(scheduler) == set(blocks[:lost])
+    assert _queue(scheduler)[: 5 - lost] == blocks[lost:][::-1]
+
+
+@pytest.mark.parametrize("num", [3, 5])
+def test_pressure_for_several_blocks_trims_a_run_tail_first(num: int):
+    """One allocation of `num` blocks takes the last `num` snapshots of a
+    run of 16..80 and hands out their blocks from the shallowest one on, as
+    when each eviction moves its block to the head of the free queue."""
+    scheduler = _scheduler([_fa_group()], num_blocks=32)
+    pool = scheduler.kv_cache_manager.block_pool
+    prompt = list(range(81))
+    _run(scheduler, _request(prompt))
+    blocks = _block_ids(scheduler, prompt)
+    held = _pop_uncached(scheduler)
+    taken = pool.get_new_blocks(num)
+    _index(scheduler).check()
+    assert [b.block_id for b in taken] == blocks[5 - num :]
+    assert _hit(scheduler, prompt + [1]) == BS * (5 - num)
+    pool.free_blocks(held + taken)
+    _index(scheduler).check(quiescent=True)
+
+
+def test_commit_stops_where_the_request_s_blocks_stop(monkeypatch):
+    """R computes 64 tokens in one step; its block (32, 48] is uncached right
+    before its commit (no scheduler path does this today). It saves the
+    snapshots at 16 and 32 and stops committing; its blocks past 32 are
+    uncached at its end."""
+    scheduler = _scheduler([_fa_group()], num_blocks=100)
+    manager = scheduler.kv_cache_manager
+    coordinator = manager.coordinator
+    assert isinstance(coordinator, SnapshotKVCacheCoordinator)
+    tokens = list(range(81))
+    request = _request(tokens)
+    commit = coordinator._commit
+
+    def uncache_then_commit(r: Request) -> None:
+        block = coordinator.get_blocks(r.request_id)[0][2]
+        manager.block_pool._maybe_evict_cached_block(block)
+        commit(r)
+
+    monkeypatch.setattr(coordinator, "_commit", uncache_then_commit)
+    _allocate(scheduler, request, 64)
+    monkeypatch.undo()
+    _allocate(scheduler, request, request.num_tokens - request.num_computed_tokens)
+    request.status = RequestStatus.FINISHED_STOPPED
+    manager.free(request)
+    _index(scheduler).check(quiescent=True)
+    assert _hit(scheduler, tokens + [1]) == 32
+    assert len(_hashed(scheduler)) == 2
 
 
 # Duplicates and repair.
