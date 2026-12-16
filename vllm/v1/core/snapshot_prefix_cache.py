@@ -27,9 +27,10 @@ pool's fallback pop, connector evictions, rollbacks) reaches `on_uncached`,
 which repairs the node from another cached copy or drops it and its subtree.
 """
 
+import bisect
 import itertools
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from math import lcm
 from typing import Literal
 
@@ -786,14 +787,13 @@ class SnapshotIndex:
         """The request's blocks of window group `gid` ending at `position`, if
         every one is hashed at its place. A block the request freed or passed
         unhashed is taken from another snapshot's copy, as block mode takes
-        any cached copy. `missing` maps a group to the last block index an
-        earlier probe of this commit found missing: a window over it is
-        missing too. `coverage` holds, once a probe needs it, the request's
-        `_coverage`."""
+        any cached copy. A probe that finds one missing records in `missing`
+        the last block of the group it knows missing. `coverage` holds, once
+        a probe needs it, the request's `_coverage`."""
         bs = self.block_sizes[gid]
         start = self.skipped[gid](position) // bs
         end = position // bs
-        if end > len(tables[gid]) or start <= missing.get(gid, -1) < end:
+        if end > len(tables[gid]):
             return None
         table = tables[gid]
         window = None
@@ -815,12 +815,14 @@ class SnapshotIndex:
                         start=tip.position // bs0 if tip is not None else 0,
                     )
                 )
-            # A node holding a copy holds the full-attention blocks before it.
-            if (
-                block.block_hash is not None
-                or (i + 1) * bs // bs0 > coverage[0]
-                or (copy := self._owned_copy(key)) is None
-            ):
+            # A node holding a copy holds the full-attention blocks before it,
+            # so the unhashed blocks after one past the coverage are missing.
+            if block.block_hash is None and (i + 1) * bs // bs0 > coverage[0]:
+                while i + 1 < len(table) and table[i + 1].block_hash is None:
+                    i += 1
+                missing[gid] = i
+                return None
+            if block.block_hash is not None or (copy := self._owned_copy(key)) is None:
                 missing[gid] = i
                 return None
             if window is None:
@@ -882,21 +884,29 @@ class SnapshotIndex:
         else:
             if self.pending_group_ids:
                 first = self.pending_group_ids[0]
-                candidates: Iterator[int] = iter(
-                    sorted(p for gid, p in states if gid == first and p > pos0)
+                candidates: Sequence[int] = sorted(
+                    p for gid, p in states if gid == first and p > pos0
                 )
             else:
-                candidates = iter(
-                    range(pos0 + g, round_down(num_cached_tokens, g) + 1, g)
-                )
-            # Probes change nothing and move forward, as windows do: only the
-            # last block a probe found missing can be under a later window.
+                candidates = range(pos0 + g, round_down(num_cached_tokens, g) + 1, g)
+            # Probes change nothing and move forward, as windows do: a later
+            # window starting at or before a block a probe found missing
+            # holds it, so its candidate is skipped.
             missing: dict[int, int] = {}
             coverage: list[int] = []
-            for p in candidates:
+            k = 0
+            while k < len(candidates):
+                p = candidates[k]
                 window = self._windows_at(request, tables, states, p, missing, coverage)
+                k += 1
                 if window is not None:
                     windows[p] = window
+                    continue
+                for gid, i in missing.items():
+                    skipped, bs = self.skipped[gid], self.block_sizes[gid]
+                    k = bisect.bisect_right(
+                        candidates, i, k, key=lambda q, s=skipped, b=bs: s(q) // b
+                    )
             positions = list(windows)
         # Full attention pins only the last snapshot: each one of its dense
         # chain is the parent of the next, so unpinning it on the way changes
