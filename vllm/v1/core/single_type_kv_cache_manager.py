@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, CachedBlockLookup
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -76,6 +76,11 @@ class SingleTypeKVCacheManager(ABC):
         return ManagerConfig(cls, cls.Params(**params))
 
     @classmethod
+    def external_hit_config(cls, config: ManagerConfig) -> ManagerConfig:
+        """The policy whose hit covers every block an external hit restores."""
+        return config
+
+    @classmethod
     def layer_config(cls, spec: KVCacheSpec, **params: Any) -> KVCacheLayerConfig:
         """A layer whose KV cache this manager allocates with `Params(**params)`."""
         return KVCacheLayerConfig(cls.config(**params), spec)
@@ -93,6 +98,15 @@ class SingleTypeKVCacheManager(ABC):
     @classmethod
     def sliding_window_reach(cls, config: ManagerConfig) -> int:
         """Tokens before a step's first position to keep readable; 0 means no limit."""
+        return 0
+
+    @classmethod
+    def num_null_hit_blocks(
+        cls, config: ManagerConfig, block_size: int, num_request_tokens: int
+    ) -> int:
+        """Leading blocks that every prefix hit of a request of
+        `num_request_tokens` tokens leaves null, besides those before the
+        window of the hit itself."""
         return 0
 
     @classmethod
@@ -430,12 +444,7 @@ class SingleTypeKVCacheManager(ABC):
             new_computed_blocks = new_computed_blocks[num_skipped_blocks:]
 
         # Touch the computed blocks to make sure they won't be evicted.
-        if self.enable_caching:
-            self.block_pool.touch(new_computed_blocks)
-        else:
-            assert not any(new_computed_blocks), (
-                "Computed blocks should be empty when prefix caching is disabled"
-            )
+        self.block_pool.touch(new_computed_blocks)
 
         # Skip blocks are padded with null blocks.
         req_blocks.extend([self._null_block] * num_skipped_blocks)
@@ -765,7 +774,7 @@ class SingleTypeKVCacheManager(ABC):
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: BlockPool,
+        block_pool: CachedBlockLookup,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,
@@ -901,7 +910,7 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: BlockPool,
+        block_pool: CachedBlockLookup,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,
@@ -1115,6 +1124,19 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         return not (params.bounded_replay or params.rebuilt_by_replay)
 
     @classmethod
+    def external_hit_config(cls, config: ManagerConfig) -> ManagerConfig:
+        """An external hit allocates the re-prefill tail (`extra_retained_tokens`)
+        below the window, so its hit must cover those blocks too."""
+        params = config.params
+        assert isinstance(params, SlidingWindowManager.Params)
+        if not params.extra_retained_tokens:
+            return config
+        return config.replace_params(
+            sliding_window=params.sliding_window + params.extra_retained_tokens,
+            extra_retained_tokens=0,
+        )
+
+    @classmethod
     def prefix_replay_tokens(cls, config: ManagerConfig) -> int:
         params = config.params
         assert isinstance(params, SlidingWindowManager.Params)
@@ -1249,7 +1271,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: BlockPool,
+        block_pool: CachedBlockLookup,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,
@@ -1554,12 +1576,20 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         return max(num_required_blocks - num_held_blocks, 0)
 
     @classmethod
+    def num_null_hit_blocks(
+        cls, config: ManagerConfig, block_size: int, num_request_tokens: int
+    ) -> int:
+        # Drafts read only the window before the request's last token.
+        reach = cls.sliding_window_reach(config)
+        return max(num_request_tokens - reach, 0) // block_size
+
+    @classmethod
     def find_longest_cache_hit(
         cls,
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: BlockPool,
+        block_pool: CachedBlockLookup,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,
@@ -1585,8 +1615,9 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         if num_request_tokens is None:
             num_request_tokens = max_length
         max_num_blocks = max_length // block_size
-        num_retained_tokens = cls.sliding_window_reach(manager_config)
-        first_block = max(num_request_tokens - num_retained_tokens, 0) // block_size
+        first_block = cls.num_null_hit_blocks(
+            manager_config, block_size, num_request_tokens
+        )
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [block_pool.null_block] * max_num_blocks for _ in kv_cache_group_ids
         )
@@ -1729,7 +1760,7 @@ class CircularBufferManager(SingleTypeKVCacheManager):
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: BlockPool,
+        block_pool: CachedBlockLookup,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,
@@ -1803,7 +1834,7 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: BlockPool,
+        block_pool: CachedBlockLookup,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,
@@ -2104,7 +2135,7 @@ class MambaManager(SingleTypeKVCacheManager):
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: BlockPool,
+        block_pool: CachedBlockLookup,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,
@@ -2979,7 +3010,7 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: BlockPool,
+        block_pool: CachedBlockLookup,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,
@@ -3193,7 +3224,7 @@ class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: BlockPool,
+        block_pool: CachedBlockLookup,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,
