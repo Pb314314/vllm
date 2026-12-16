@@ -942,8 +942,10 @@ class SnapshotIndex:
                     is None
                 ):
                     end += g
+                if tip is not None:
+                    tip = self._cut(tip, pos0)
                 node = self._new_node(
-                    tip and self._cut(tip, pos0),
+                    tip,
                     pos0,
                     end,
                     request.block_hashes,

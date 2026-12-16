@@ -1247,6 +1247,42 @@ def test_external_load_after_a_truncated_hit(hybrid: bool):
     index.check(quiescent=True)
 
 
+def test_commit_stops_at_the_last_adopted_snapshot(monkeypatch):
+    """R shares 40 tokens of an 80-token prompt and computes 64 in one chunk:
+    its commit adopts the snapshots at 16 and 32, then cannot save 48 (its
+    own block there is uncached first, which no scheduler path does today).
+    It stops committing with the tip at 32, as block mode."""
+    scheduler = _scheduler([_fa_group()], num_blocks=100)
+    manager = scheduler.kv_cache_manager
+    coordinator = manager.coordinator
+    assert isinstance(coordinator, SnapshotKVCacheCoordinator)
+    index = _index(scheduler)
+    prompt = list(range(81))
+    _run(scheduler, _request(prompt))
+    tokens = prompt[:40] + list(range(900, 960))
+    request = _request(tokens)
+
+    commit = coordinator._commit
+
+    def uncache_then_commit(r: Request) -> None:
+        block = coordinator.get_blocks(r.request_id)[0][2]
+        manager.block_pool._maybe_evict_cached_block(block)
+        commit(r)
+
+    monkeypatch.setattr(coordinator, "_commit", uncache_then_commit)
+    _allocate(scheduler, request, 64)
+    monkeypatch.undo()
+    state = index.reqs[request.request_id]
+    assert state.tip is not None and state.tip.position == 32
+    assert not state.committing
+    _allocate(scheduler, request, request.num_tokens - request.num_computed_tokens)
+    request.status = RequestStatus.FINISHED_STOPPED
+    manager.free(request)
+    index.check(quiescent=True)
+    assert _hit(scheduler, prompt + [1]) == 80
+    assert _hit(scheduler, tokens + [1]) == 32
+
+
 # Duplicates and repair.
 
 
