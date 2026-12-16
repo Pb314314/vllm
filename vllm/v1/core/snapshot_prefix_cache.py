@@ -10,10 +10,11 @@ state) needs only its window ending at `p`. The index keeps one node per
 snapshot, holding the prefix blocks it adds to its parent and its windows.
 A node is keyed by the request's block hash at its position, so a request
 matches the deepest node among its own block hashes. Eviction is by
-snapshot: LRU over nodes, leaves first. Nodes hold no block references;
-idle snapshot blocks stay free at `ref_cnt == 0`, and a victim's blocks are
-uncached and moved to the head of the free queue right before the pool hands
-blocks out.
+snapshot: LRU over nodes, leaves first; a hybrid state with two or more
+children (a fork) goes only when nothing else frees a block. Nodes hold no
+block references; idle snapshot blocks stay free at `ref_cnt == 0`, and a
+victim's blocks are uncached and moved to the head of the free queue right
+before the pool hands blocks out.
 
 When hybrid Mamba models hit finer than a block (`--prefix-match-unit`, a
 hash block smaller than the Mamba block, or decode context parallelism),
@@ -240,6 +241,9 @@ class SnapshotIndex:
         self.lru: OrderedDict[SnapshotNode, None] = OrderedDict()
         # Hybrid: superseded candidates, evicted before `lru` in FIFO order.
         self.deprioritized: OrderedDict[SnapshotNode, None] = OrderedDict()
+        # Hybrid: idle states with two or more children (forks), evicted
+        # only when no candidate frees a block, least recently used first.
+        self.forks: OrderedDict[SnapshotNode, None] = OrderedDict()
         # Hybrid tip chains by key, as `MambaManager._tips`.
         self.tips: dict[BlockHash, BlockHash | None] = {}
         self.clock = 0
@@ -352,8 +356,21 @@ class SnapshotIndex:
             return False
         if self.hybrid:
             # A KV-only leaf is a finished request's tail (`keep_tail`).
-            return node.state is not None or not node.children
+            return not node.children or (
+                node.state is not None and len(node.children) == 1
+            )
         return not node.children
+
+    def _fork(self, node: SnapshotNode) -> bool:
+        """An idle state two or more branches resume from, kept out of `lru`
+        as #73790 keeps its checkpoints with several children."""
+        return (
+            self.hybrid
+            and node.alive
+            and not node.pins
+            and node.state is not None
+            and len(node.children) > 1
+        )
 
     def _resumable(self, node: SnapshotNode | None) -> bool:
         return node is not None and (not self.hybrid or node.state is not None)
@@ -570,6 +587,7 @@ class SnapshotIndex:
     def _pop_candidate(self, node: SnapshotNode) -> None:
         self.lru.pop(node, None)
         self.deprioritized.pop(node, None)
+        self.forks.pop(node, None)
 
     def _touch(self, node: SnapshotNode) -> None:
         self.clock += 1
@@ -586,6 +604,9 @@ class SnapshotIndex:
         elif self.eligible(node):
             self._touch(node)
             self.lru[node] = None
+        elif self._fork(node):
+            self._touch(node)
+            self.forks[node] = None
 
     def _take_states(
         self, request: Request
@@ -964,8 +985,8 @@ class SnapshotIndex:
         """`MambaManager._deprioritize_superseded_state` on snapshot keys: a
         finished request keeps its tip and the tip it resumed from (its
         fallback), and the snapshot that one resumed from is evicted first. A
-        shared-prefix junction and a snapshot resumed from twice (a fork) stay
-        in LRU order."""
+        shared-prefix junction and a snapshot resumed from twice stay in LRU
+        order, and a fork in the index is not a candidate."""
         if request.status not in (
             RequestStatus.FINISHED_STOPPED,
             RequestStatus.FINISHED_LENGTH_CAPPED,
@@ -1015,7 +1036,7 @@ class SnapshotIndex:
         """Free victims until the next `num_blocks` pops take uncached blocks."""
         short = num_blocks - self.pool.get_num_uncached_free_blocks(num_blocks)
         while short > 0:
-            for victim in itertools.chain(self.deprioritized, self.lru):
+            for victim in itertools.chain(self.deprioritized, self.lru, self.forks):
                 blocks = (
                     victim.state
                     if self.hybrid and victim.children
@@ -1088,6 +1109,11 @@ class SnapshotIndex:
         parent = node.parent
         while parent is not None and parent.alive:
             parent.children.remove(node.key)
+            if parent in self.forks and len(parent.children) == 1:
+                # Back to one branch: a candidate again, most recent.
+                del self.forks[parent]
+                self._touch(parent)
+                self.lru[parent] = None
             if parent.children or parent.pins or parent.state is not None:
                 break
             if not self.hybrid:
@@ -1167,6 +1193,7 @@ class SnapshotIndex:
         self.owner.clear()
         self.lru.clear()
         self.deprioritized.clear()
+        self.forks.clear()
         self.tips.clear()
         self.reqs.clear()
         self.pending_states.clear()
@@ -1236,15 +1263,17 @@ class SnapshotIndex:
             assert (node in self.lru) + (node in self.deprioritized) == (
                 self.eligible(node)
             )
+            assert (node in self.forks) == self._fork(node)
         for block_id, entries in self.owner.items():
             assert entries
             for node, _ in entries:
                 assert node.alive and self.nodes[node.key] is node
                 assert any(b.block_id == block_id for b in node.all_blocks())
         assert self.pending_group_ids or not (self.deprioritized or self.tips)
-        assert all(node.alive for node in (*self.lru, *self.deprioritized))
-        uses = [node.last_use for node in self.lru]
-        assert uses == sorted(uses), "LRU out of recency order"
+        assert all(node.alive for node in (*self.lru, *self.deprioritized, *self.forks))
+        for queue in (self.lru, self.forks):
+            uses = [node.last_use for node in queue]
+            assert uses == sorted(uses), "LRU out of recency order"
         pins: dict[SnapshotNode, int] = {}
         for rs in self.reqs.values():
             if rs.tip is not None:
