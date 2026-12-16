@@ -21,12 +21,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from vllm.v1.core.prefix_snapshot import SnapshotLayout
+from vllm.v1.core.prefix_snapshot import SnapshotKindName, SnapshotLayout
 
 PrefixResume = Literal["node", "tail"]
 # A tip can be superseded (by a deeper commit under it) and is evicted
 # first then; a checkpoint, a junction other requests branch from, is not.
-PrefixNodeKind = Literal["tip", "checkpoint"]
+PrefixNodeKind = SnapshotKindName
 
 
 class PrefixIndexStatus(enum.IntEnum):

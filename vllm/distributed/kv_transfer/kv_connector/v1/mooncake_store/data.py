@@ -436,12 +436,16 @@ class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
 
 @dataclass
 class SnapshotCommit:
-    """A chain of snapshot nodes at `positions`, rooted at `parent` (0: none),
-    whose keys every rank reported stored. The master still checks that the
-    keys exist (a commit is fail-closed): a key can be evicted since."""
+    """The records `snapshot_infos` declared, as their ends, kinds and parent
+    (the metadata reaches every worker; rank 0 rebuilds the records with
+    `snapshot_chain` and translates them to nodes). The master still checks
+    that the keys exist (a commit is fail-closed): a key can be evicted
+    since."""
 
     req_id: str
-    parent: int
+    # The declared parent's end (0: a root); None: a first declaration,
+    # whose parent the store resolves.
+    parent: int | None
     positions: list[int]
     # The prefix up to the last position, which only worker rank 0 reads (a
     # chain whose parent is gone is retried on the deepest one still there).
@@ -451,6 +455,8 @@ class SnapshotCommit:
     # Positions committed as checkpoints (shared-prefix junctions); the
     # others are tips.
     checkpoints: list[int] = field(default_factory=list)
+    # A first declaration's first guess at its parent: the store hit.
+    store_hit: int = 0
 
 
 def get_store_snapshot_layout(

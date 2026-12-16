@@ -63,16 +63,6 @@ def _make_coord(
 # ----- ExternalCachedBlockPool -----
 
 
-def test_external_cached_block_pool_tautological_returns_present_for_any_hash():
-    cmap = ExternalCachedBlockPool(16)
-    h = BlockHash(b"\xaa" * 4)
-    res = cmap.get_cached_block(h, [0, 1])
-    assert res is not None
-    assert len(res) == 2
-    assert res[0] is not cmap.null_block
-    assert res[1] is not cmap.null_block
-
-
 def test_external_cached_block_pool_hit_all_groups():
     h = BlockHash(b"\x11\x22\x33\x44")
     cmap = ExternalCachedBlockPool(16, {(0, bytes(h)), (1, bytes(h))})
@@ -160,7 +150,7 @@ def test_coordinator_single_swa_tautological_pool_masks_pre_window():
     groups = [_group(["L0"], _swa(block_size=16, sliding_window=32))]
     coord = _make_coord(groups, hash_block_size=16)
     hs = _hashes(4)  # 4 chunks * 16 tokens
-    cmap = ExternalCachedBlockPool(16)
+    cmap = ExternalCachedBlockPool(16, {(0, bytes(h)) for h in hs})
     masks, hit = coord.find_longest_cache_hit(hs, max_length=64, cached_block_pool=cmap)
     assert hit == 64
     # ceil((sw-1)/block_size) = ceil(31/16) = 2 tail blocks.
@@ -388,7 +378,7 @@ def test_store_mask_fast_path_single_attention_group():
     swa = _swa(block_size=16, sliding_window=32)
     groups = [_group(["L0"], swa), _group(["L1"], swa)]
     coord = _make_coord(groups, hash_block_size=16)
-    assert len(coord.attention_groups) == 1
+    assert len(coord.snapshot_groups.lookups) == 1
     masks = coord.store_mask(64)
     assert masks == (None, None)
 

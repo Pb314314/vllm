@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Snapshot layout, epoch and ids."""
+"""Snapshot layout, epoch, ids and the records core declares to stores."""
 
 import pytest
+import torch
 
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from vllm.utils.hashing import sha256
@@ -12,14 +13,25 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.prefix_snapshot import (
+    SnapshotChain,
     SnapshotLayout,
+    SnapshotSaves,
     get_snapshot_layout,
+    snapshot_groups,
     snapshot_id,
+    snapshot_infos,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec
 
-from .utils import create_scheduler, new_mamba_spec
+from .utils import (
+    create_scheduler,
+    mamba_layer,
+    new_kv_cache_group,
+    new_mamba_spec,
+    sliding_window_layer,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -103,3 +115,180 @@ def test_snapshot_id_is_the_block_hash_ending_at_the_position():
     assert snapshot_id("ns", block_hashes, 0, 16) == ""
     assert snapshot_id("ns", block_hashes, 32, 16) == "ns/0101"
     assert snapshot_id("ns", block_hashes, 64, 16) == "ns/0303"
+
+
+def _store_layout(
+    hybrid: bool, node_unit: int = 0, lookahead: int = 0
+) -> SnapshotLayout:
+    """Granularity, hash and scheduler blocks of 16; full attention, and a
+    Mamba group if `hybrid`."""
+    groups = [
+        new_kv_cache_group(
+            ["attention"],
+            AttentionSpec(
+                block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+        )
+    ]
+    if hybrid:
+        groups.append(
+            new_kv_cache_group(
+                ["mamba"],
+                mamba_layer(new_mamba_spec(block_size=16), enable_prefix_caching=True),
+            )
+        )
+    return SnapshotLayout(
+        namespace="ns",
+        granularity=16,
+        hash_block_size=16,
+        hash_algo="sha256",
+        none_hash=bytes(32),
+        lookahead=lookahead,
+        resume="state" if hybrid else "kv_prefix",
+        groups=snapshot_groups(groups, 16, 16, None),
+        node_unit=node_unit,
+    )
+
+
+def _saves(kv_end, states=(), done=False, num_prompt_tokens=70):
+    return SnapshotSaves(
+        block_hashes=[bytes([i]) * 32 for i in range(8)],
+        num_prompt_tokens=num_prompt_tokens,
+        saved={num_prompt_tokens: kv_end},
+        tails=set(),
+        states={p: {1} for p in states},
+        done=done,
+    )
+
+
+def _first(store_hit=0, hit=0, junctions=(), sent=()):
+    return SnapshotChain(None, store_hit, hit, set(junctions), set(sent))
+
+
+def test_records_follow_the_kept_states():
+    """The design's worked example: states kept at 16, 48 and 64, not at 32,
+    so 32 is not declared. The first record has no parent and its keys start
+    at 0; prefix keys are read by descendants, the state only at its end; a
+    junction the prompt continues past is a checkpoint."""
+    records = snapshot_infos(
+        _saves(64, states=(16, 48, 64)), _store_layout(True), _first(junctions={16})
+    )
+    assert [
+        (r.end, r.parent_end, list(r.keys), list(r.tail_keys), r.kind) for r in records
+    ] == [
+        (16, None, [(0, 16)], [(1, 16)], "checkpoint"),
+        (48, 16, [(0, 32), (0, 48)], [(1, 48)], "tip"),
+        (64, 48, [(0, 64)], [(1, 64)], "tip"),
+    ]
+    assert list(records[0].ancestors(16)) == []
+    assert not any(r.junction_update for r in records)
+
+
+def test_a_first_declaration_starts_above_the_store_hit():
+    """Not above a deeper GPU hit: the saves store the KV below it too."""
+    records = snapshot_infos(
+        _saves(64, states=(16, 48, 64)), _store_layout(True), _first(16, hit=48)
+    )
+    first = records[0]
+    assert [r.end for r in records] == [48, 64]
+    assert first.parent_end is None and list(first.ancestors(16)) == [16, 32]
+    assert list(first.keys) == [(0, 16), (0, 32), (0, 48)]
+
+
+def test_a_junction_at_or_below_the_hit_is_a_junction_update():
+    """A junction at or below the hit that is no record here is re-declared
+    as a member-less checkpoint, once; a junction that is a record is a
+    checkpoint record, one past the hit or at the prompt end is neither, and
+    kv_prefix sends none."""
+    chain = _first(32, hit=64, junctions={16, 32, 48, 64, 80}, sent={16})
+    records = snapshot_infos(_saves(64, states=(48, 64)), _store_layout(True), chain)
+    assert [(r.end, r.kind, r.junction_update) for r in records] == [
+        (32, "checkpoint", True),
+        (48, "checkpoint", False),
+        (64, "tip", False),
+    ]
+    assert not records[0].keys and not records[0].tail_keys
+    kv_prefix = snapshot_infos(_saves(64), _store_layout(False, 32), chain)
+    assert not any(r.junction_update for r in kv_prefix)
+
+
+@pytest.mark.parametrize(
+    "kv_end,done,ends",
+    [
+        # Node units, the prompt end (64) only once it is stored.
+        (70, False, [32, 64]),
+        (48, False, [32]),
+        # Finished with its saves done: the last stored block.
+        (96, True, [32, 64, 96]),
+    ],
+)
+def test_kv_prefix_records_alias_the_positions_inside_them(kv_end, done, ends):
+    records = snapshot_infos(
+        _saves(kv_end, done=done), _store_layout(False, node_unit=32), _first()
+    )
+    assert [r.end for r in records] == ends
+    assert [list(r.aliases) for r in records] == [
+        list(range(parent + 16, end, 16)) for parent, end in zip([0, *ends[:-1]], ends)
+    ]
+    assert [m for r in records for m in (*r.keys, *r.tail_keys)] == [
+        (0, n) for n in range(16, ends[-1] + 1, 16)
+    ]
+
+
+@pytest.mark.parametrize("lookahead,num_prompt_tokens", [(0, 65), (2, 66)])
+def test_a_junction_at_the_reusable_prompt_end_is_a_tip(lookahead, num_prompt_tokens):
+    """A follow-up turn that shares the whole prompt resumes at its end, the
+    request's own deepest resume point: a tip, not a checkpoint."""
+    records = snapshot_infos(
+        _saves(64, states=(48, 64), num_prompt_tokens=num_prompt_tokens),
+        _store_layout(True, lookahead=lookahead),
+        _first(junctions={48, 64}),
+    )
+    assert [(r.end, r.kind) for r in records] == [(48, "checkpoint"), (64, "tip")]
+
+
+@pytest.mark.parametrize(
+    "lookahead,num_prompt_tokens,kv_end,done,ends",
+    [
+        # `num_prompt_tokens - lookahead`, not `max(1, lookahead)`: 64.
+        (0, 64, 64, False, [48, 64]),
+        (2, 66, 64, False, [48, 64]),
+        (2, 66, 80, True, [48, 80]),
+    ],
+)
+def test_kv_prefix_declares_the_prompt_end(
+    lookahead, num_prompt_tokens, kv_end, done, ends
+):
+    records = snapshot_infos(
+        _saves(kv_end, done=done, num_prompt_tokens=num_prompt_tokens),
+        _store_layout(False, node_unit=48, lookahead=lookahead),
+        _first(),
+    )
+    assert [r.end for r in records] == ends
+
+
+def test_a_window_may_reuse_the_parents_window():
+    """Sparse retention keeps the windows at the replay boundary only (48),
+    so block 0 of the window at 32 is not in this generation's saves; it is
+    stored with the window of the parent at 16."""
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    groups = [
+        new_kv_cache_group(["attention"], spec),
+        new_kv_cache_group(["window"], sliding_window_layer(spec, 32)),
+    ]
+    layout = SnapshotLayout(
+        namespace="ns",
+        granularity=16,
+        hash_block_size=16,
+        hash_algo="sha256",
+        none_hash=bytes(32),
+        lookahead=0,
+        resume="state",
+        groups=snapshot_groups(groups, 16, 16, 0),
+    )
+    saves = _saves(32, num_prompt_tokens=49)
+    declared = SnapshotChain(16, 0, 0, set(), set())
+    assert [r.end for r in snapshot_infos(saves, layout, declared)] == [32]
+    assert snapshot_infos(saves, layout, _first()) == []

@@ -20,7 +20,7 @@ import queue
 import socket
 import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -84,7 +84,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_index im
     PrefixIndexReply,
     PrefixIndexStatus,
     PrefixNode,
-    PrefixNodeKind,
     set_pending_protection,
     snapshot_prefix_index,
 )
@@ -114,7 +113,12 @@ from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
     resolve_kv_cache_block_sizes,
 )
-from vllm.v1.core.prefix_snapshot import SnapshotLayout, snapshot_top
+from vllm.v1.core.prefix_snapshot import (
+    SnapshotLayout,
+    SnapshotRecord,
+    snapshot_chain,
+    snapshot_top,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -2707,7 +2711,7 @@ class MooncakeStoreWorker:
     def _attach_prefix_index(
         self, index: MooncakePrefixIndex, layout: SnapshotLayout
     ) -> None:
-        self._snapshot_layout = layout
+        self._snapshot_layout = replace(layout, groups=self.coord.snapshot_groups)
         self._prefix_index_warned_at: dict[str, float] = {}
         self._start_snapshot_committer()
         reply = index.create()
@@ -2945,41 +2949,57 @@ class MooncakeStoreWorker:
     def _snapshot_nodes(
         self, index: MooncakePrefixIndex, job: SnapshotCommit, parent: int
     ) -> list[PrefixNode]:
-        """`job`'s positions past `parent`, as one chain of nodes."""
+        """`job`'s records as one chain of nodes under the store's node at
+        `parent`: the declared parent, or for a first declaration (or after
+        resolution) the node the worker resolved. A record over no parent
+        keys from 0, so it is trimmed above `parent`."""
         hashes = job.block_hashes
-        ends = [p for p in job.positions if p > parent]
-        if not ends:  # A snapshot at or past the chain's end already exists.
+        if not any(p > parent for p in job.positions):
+            # A snapshot at or past the chain's end already exists.
             return []
-
-        def keys(blocks: Iterable[tuple[int, int]]) -> list[str]:
-            return [
-                key
-                for group_id, num_tokens in blocks
-                for key in self._snapshot_keys(group_id, num_tokens, hashes)
-            ]
-
+        layout = self._snapshot_layout
+        records = [
+            record
+            for record in snapshot_chain(
+                layout,
+                hashes,
+                job.parent if parent == job.parent else None,
+                job.positions,
+                frozenset(job.checkpoints),
+            )
+            if record.end > parent
+        ]
         if index.resume == "node":
             return self._kv_prefix_nodes(
-                job, parent, ends, keys, index.max_node_entries
+                records, hashes, parent, index.max_node_entries
             )
+        assert layout.groups is not None
+        groups = layout.groups.groups
         nodes: list[PrefixNode] = []
         cap = index.max_node_entries
-        for end in ends:
+        for record in records:
+            end = record.end
             node_id = self._snapshot_id(hashes, end)
             parent_id = self._snapshot_id(hashes, parent)
-            kv: list[str] = []
+            tail: list[str] = []
             window: list[str] = []
-            tail = keys((group_id, end) for group_id in self.coord.mamba_group_ids)
-            for group_id, num_tokens in self.coord.snapshot_kv_blocks(
-                hashes, parent, end
-            ):
+            blocks = [block for block in record.keys if block[1] > parent]
+            for group_id, num_tokens in record.tail_keys:
+                group = groups[group_id]
+                if group.role == "prefix":
+                    blocks.append((group_id, num_tokens))
+                elif group.state:
+                    tail += self._snapshot_keys(group_id, num_tokens, hashes)
+                else:
+                    window += self._snapshot_keys(group_id, num_tokens, hashes)
+            kv: list[str] = []
+            # Group by group, a group's block keyed at `end` after its others.
+            for group_id, num_tokens in sorted(blocks):
                 block_keys = self._snapshot_keys(group_id, num_tokens, hashes)
-                if group_id in self.coord.window_group_ids:
-                    window += block_keys
-                    continue
-                # A partial last chunk keyed at `end` is read only by a resume
-                # at `end` (a child stores the whole chunk again), so it is
-                # released with this node's tail.
+                # A record's members are blocks; a store chunk can be smaller.
+                # Only the partial last chunk of a block keyed at `end` is
+                # read by a resume at `end` alone (a child stores the whole
+                # chunk again), so it is released with this node's tail.
                 if num_tokens == end and end % self.token_dbs[group_id].chunk_size:
                     n = len(self._lookup_key_prefixes[group_id])
                     tail += block_keys[-n:]
@@ -3001,40 +3021,42 @@ class MooncakeStoreWorker:
                 nodes.append(PrefixNode(segment, parent_id, kv[:cap], resumable=False))
                 kv, parent_id = kv[cap:], segment
                 num_segments += 1
-            nodes.append(
-                PrefixNode(node_id, parent_id, kv, tail, kind=self._node_kind(job, end))
-            )
+            nodes.append(PrefixNode(node_id, parent_id, kv, tail, kind=record.kind))
             parent = end
         return nodes
 
-    @staticmethod
-    def _node_kind(job: SnapshotCommit, position: int) -> PrefixNodeKind:
-        return "checkpoint" if position in job.checkpoints else "tip"
-
     def _kv_prefix_nodes(
         self,
-        job: SnapshotCommit,
+        records: list[SnapshotRecord],
+        hashes: Sequence[BlockHash],
         parent: int,
-        ends: list[int],
-        keys: Callable[[Iterable[tuple[int, int]]], list[str]],
         max_entries: int,
     ) -> list[PrefixNode]:
-        """Full attention with block-aligned ends: one mask serves every node,
-        and a node aliases the granularity positions inside it. A node that
-        would exceed `max_entries` (keys and aliases) ends early, at a
+        """Full attention: a node is resumed from its keys alone (tails fold
+        into keys) and aliases the granularity positions inside it. A node
+        that would exceed `max_entries` (keys and aliases) ends early, at a
         position inside it (any position is resumable here)."""
-        hashes = job.block_hashes
         g = self._snapshot_layout.granularity
-        steps = range(parent + g, ends[-1] + 1, g)
+        # Each record's aliases then its end, above `parent`.
+        steps = [
+            p for record in records for p in (*record.aliases, record.end) if p > parent
+        ]
         step_blocks: list[list[tuple[int, int]]] = [[] for _ in steps]
-        for block in self.coord.snapshot_kv_blocks(hashes, parent, ends[-1]):
-            step_blocks[(block[1] - parent - 1) // g].append(block)
-        # The steps and keys of each node; a node ends at each of `ends`.
-        cuts = set(ends[:-1])
+        for record in records:
+            for block in sorted([*record.keys, *record.tail_keys]):
+                if block[1] > parent:
+                    step_blocks[(block[1] - parent - 1) // g].append(block)
+        kinds = {record.end: record.kind for record in records}
+        # The steps and keys of each node; a node ends at each record.
+        cuts = set(kinds) - {records[-1].end}
         groups: list[tuple[list[int], list[str]]] = [([], [])]
         for step, blocks in zip(steps, step_blocks):
             node_steps, node_keys = groups[-1]
-            step_keys = keys(blocks)
+            step_keys = [
+                key
+                for group_id, num_tokens in blocks
+                for key in self._snapshot_keys(group_id, num_tokens, hashes)
+            ]
             if node_steps and (
                 len(node_keys) + len(step_keys) + len(node_steps) > max_entries
             ):
@@ -3052,7 +3074,7 @@ class MooncakeStoreWorker:
                     parent=self._snapshot_id(hashes, parent),
                     keys=node_keys,
                     aliases=[self._snapshot_id(hashes, p) for p in node_steps[:-1]],
-                    kind=self._node_kind(job, node_steps[-1]),
+                    kind=kinds.get(node_steps[-1], "tip"),
                 )
             )
             parent = node_steps[-1]
@@ -3090,7 +3112,9 @@ class MooncakeStoreWorker:
         if index is None:
             return
         start = time.perf_counter()
-        nodes = self._snapshot_nodes(index, job, job.parent)
+        # A first declaration's first guess: the store hit (#44's hint).
+        parent = job.store_hit if job.parent is None else job.parent
+        nodes = self._snapshot_nodes(index, job, parent)
         replies = self._prefix_commit(index, nodes)
         if replies and replies[0].status is PrefixIndexStatus.PARENT_NOT_FOUND:
             parent = self._live_snapshot_parent(index, job)

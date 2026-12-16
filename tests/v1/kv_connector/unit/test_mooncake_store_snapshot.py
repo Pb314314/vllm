@@ -75,9 +75,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_index im
     PrefixNode,
     snapshot_prefix_index,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (
-    _SnapshotReq,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service import (
     MooncakeStoreService,
 )
@@ -95,7 +92,14 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_cache_hit_alignment_tokens,
     resolve_kv_cache_block_sizes,
 )
-from vllm.v1.core.prefix_snapshot import SnapshotLayout, snapshot_id
+from vllm.v1.core.prefix_snapshot import (
+    SnapshotChain,
+    SnapshotLayout,
+    SnapshotSaves,
+    resume_masks,
+    snapshot_id,
+    snapshot_infos,
+)
 from vllm.v1.core.sched.output import KVConnectorBlockState
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import KVConnectorOutput
@@ -109,6 +113,7 @@ WORKER = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker"
 PREFIX_INDEX = (
     "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_index"
 )
+PREFIX_SNAPSHOT = "vllm.v1.core.prefix_snapshot"
 TABLES = ([1, 2, 3, 4, 5], [0, 7, 8, 9, 10])
 FULL_TABLES = ([1, 2, 3, 4, 5],)
 
@@ -199,8 +204,14 @@ def _done(scheduler, meta, num_workers=1, failed=False):
         )
 
 
+def _parent(commit):
+    """The parent a commit's chain goes under first: a first declaration
+    (no parent) tries the store hit."""
+    return commit.store_hit if commit.parent is None else commit.parent
+
+
 def _chains(meta):
-    return [(c.parent, c.positions) for c in meta.snapshot_commits]
+    return [(_parent(c), c.positions) for c in meta.snapshot_commits]
 
 
 def _prefill(scheduler, tables=TABLES):
@@ -331,7 +342,7 @@ def test_default_unit_fits_the_granularity():
     divide 2048."""
     scheduler = _scheduler(snapshot=False, full_attention=True)
     scheduler._init_snapshot_mode(_layout(granularity=48, full_attention=True))
-    assert scheduler._snapshot_unit == 2064
+    assert scheduler._snapshot_layout.node_unit == 2064
 
 
 def test_a_finish_time_handoff_commits_once_its_save_is_done():
@@ -353,7 +364,9 @@ def test_sub_block_state_stays_in_hbm():
     """A state the core offers off the block grid (an exact shared-prefix
     junction) has no stored KV ending there: no node."""
     scheduler = _scheduler()
-    scheduler._snapshot_layout = _layout(granularity=8)
+    scheduler._snapshot_layout = dataclasses.replace(
+        scheduler._snapshot_layout, granularity=8
+    )
     meta = _step(scheduler, 0, 40, offers=[(1, 8, 40)])
     assert meta.requests[0].boundary_puts[-1].num_tokens == 40
     _done(scheduler, meta)
@@ -512,7 +525,7 @@ def _engine_run(
         output = scheduler.schedule()
         meta = output.kv_connector_metadata
         assert isinstance(meta, MooncakeStoreConnectorMetadata)
-        commits += [(c.req_id, c.parent, c.positions) for c in meta.snapshot_commits]
+        commits += [(c.req_id, _parent(c), c.positions) for c in meta.snapshot_commits]
         steps.append(
             (
                 dict(output.num_scheduled_tokens),
@@ -647,15 +660,21 @@ def test_a_window_counts_only_the_saves_of_its_own_generation():
     scheduler = _engine_scheduler(
         config, specs=("full", "sliding_window_large"), retention_interval=0
     )
-    store_scheduler = scheduler.connector.connector_scheduler
+    layout = scheduler.connector.connector_scheduler._snapshot_layout
     hashes = [uuid.uuid4().bytes * 2 for _ in range(20)]
     # Generation 1 (prompt 150) saved through 176; generation 2 (boundary 176)
     # has saved its first 32 tokens.
-    rec = _SnapshotReq(hashes, 150, kv_end=176, saved={150: 176, 176: 32})
-    assert store_scheduler._snapshot_positions(rec) == [144]
-    rec.saved[176] = 176
+    saved = {150: 176, 176: 32}
+
+    def positions():
+        saves = SnapshotSaves(hashes, 150, saved, set(), {}, done=False)
+        chain = SnapshotChain(0, 0, 0, set(), set())
+        return [r.end for r in snapshot_infos(saves, layout, chain)]
+
+    assert positions() == [144]
+    saved[176] = 176
     # Its boundaries: 175 (a resend, floored to 160) and 176.
-    assert store_scheduler._snapshot_positions(rec) == [144, 160, 176]
+    assert positions() == [144, 160, 176]
 
 
 def test_store_commits_without_hbm_prefix_caching():
@@ -1101,11 +1120,11 @@ def test_full_attention_nodes_split_one_mask():
     alias the granularity positions inside them."""
     worker = _snapshot_worker(full_attention=True)
     _attach(worker, full_attention=True)
-    worker._snapshot_layout = _layout(16, 4, full_attention=True)
+    worker._snapshot_layout = dataclasses.replace(
+        worker._snapshot_layout, granularity=16
+    )
     hashes = _hashes()
-    with patch.object(
-        worker.coord, "snapshot_kv_blocks", wraps=worker.coord.snapshot_kv_blocks
-    ) as masks:
+    with patch(f"{PREFIX_SNAPSHOT}.resume_masks", wraps=resume_masks) as masks:
         worker._commit_snapshots(SnapshotCommit("req-a", 0, [32, 48], hashes))
     assert masks.call_count == 1
     committed = worker.store.committed
