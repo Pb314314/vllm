@@ -10,8 +10,8 @@ state) needs only its window ending at `p`. The index keeps one node per
 snapshot, holding the prefix blocks it adds to its parent and its windows.
 A node is keyed by the request's block hash at its position, so a request
 matches the deepest node among its own block hashes. Eviction is by
-snapshot: LRU over nodes, leaves first; a hybrid state with two or more
-children (a fork) goes only when nothing else frees a block. Nodes hold no
+snapshot: LRU over nodes, leaves first; a hybrid state two or more branches
+continue (a fork) goes only when nothing else frees a block. Nodes hold no
 block references; idle snapshot blocks stay free at `ref_cnt == 0`, and a
 victim's blocks are uncached and moved to the head of the free queue right
 before the pool hands blocks out.
@@ -107,6 +107,7 @@ class SnapshotNode:
         "pins",
         "alive",
         "last_use",
+        "provisional",
     )
 
     def __init__(
@@ -141,6 +142,10 @@ class SnapshotNode:
         # Clock value of the last touch: a full-attention release through
         # it, or its unpin.
         self.last_use = 0
+        # Saved past its request's prompt (a decode-crossed state) or a
+        # finished request's KV-only tail: it continues its parent's chain
+        # only once a later request commits at or past it (`_continued`).
+        self.provisional = False
         gc_untrack(self)
 
     def chain(self) -> list["SnapshotNode"]:
@@ -239,8 +244,9 @@ class SnapshotIndex:
         self.lru: OrderedDict[SnapshotNode, None] = OrderedDict()
         # Hybrid: superseded candidates, evicted before `lru` in FIFO order.
         self.deprioritized: OrderedDict[SnapshotNode, None] = OrderedDict()
-        # Hybrid: idle states with two or more children (forks), evicted
-        # only when no candidate frees a block, least recently used first.
+        # Hybrid: idle states two or more children continue (`_fork`),
+        # evicted only when no candidate frees a block, least recently used
+        # first.
         self.forks: OrderedDict[SnapshotNode, None] = OrderedDict()
         # Hybrid tip chains by key, as `MambaManager._tips`.
         self.tips: dict[BlockHash, BlockHash | None] = {}
@@ -355,21 +361,60 @@ class SnapshotIndex:
         if self.hybrid:
             # A KV-only leaf is a finished request's tail (`keep_tail`).
             return not node.children or (
-                node.state is not None
-                and (len(node.children) == 1 or not self.pending_group_ids)
+                node.state is not None and not self._fork(node)
             )
         return not node.children
 
+    @staticmethod
+    def _deeper(node: SnapshotNode) -> bool:
+        """Whether `node` continues its parent's chain: it has a state, a
+        child, or a running request, and is not provisional."""
+        return not node.provisional and (
+            node.state is not None or bool(node.children) or node.pins > 0
+        )
+
     def _fork(self, node: SnapshotNode) -> bool:
-        """An idle recurrent state two or more branches resume from: it
+        """An idle recurrent state two or more children continue (a decode
+        state no request continued and a finished request's tail do not): it
         leaves `lru` until one branch is left."""
+        nodes = self.nodes
         return (
             bool(self.pending_group_ids)
             and node.alive
             and not node.pins
             and node.state is not None
             and len(node.children) > 1
+            and sum(self._deeper(nodes[key]) for key in node.children) > 1
         )
+
+    def _continued(self, node: SnapshotNode, num_prompt_tokens: int) -> None:
+        """A request committed `node`: the provisional snapshots on its
+        prompt up to `node` now continue their parents' chains."""
+        while node.position > num_prompt_tokens:
+            if node.parent is None:
+                return
+            node = node.parent
+        while True:
+            if node.provisional:
+                node.provisional = False
+                if node.parent is not None:
+                    self._refile(node.parent)
+            if node.parent is None or not node.parent.provisional:
+                return
+            node = node.parent
+
+    def _refile(self, node: SnapshotNode) -> None:
+        """Move the idle `node` in or out of `forks` after its children
+        changed: a candidate that became a fork keeps its recency, and a fork
+        left with one branch is the most recent candidate."""
+        if node in self.forks:
+            if not self._fork(node):
+                del self.forks[node]
+                self._touch(node)
+                self.lru[node] = None
+        elif (node in self.lru or node in self.deprioritized) and self._fork(node):
+            self._pop_candidate(node)
+            self._insert_lru(node, self.forks)
 
     def _resumable(self, node: SnapshotNode | None) -> bool:
         return node is not None and (not self.hybrid or node.state is not None)
@@ -579,6 +624,9 @@ class SnapshotIndex:
         node.pins += 1
         self._pop_candidate(node)
         rs.tip = node
+        if node.parent is not None:
+            # A pin can make a child continue its parent (`_deeper`).
+            self._refile(node.parent)
         if old is not None:
             self._unpin(old)
 
@@ -754,6 +802,8 @@ class SnapshotIndex:
                     rs.committing = False
                     logger.debug("Snapshot commit of %s stopped", request.request_id)
                     break
+                if self.pending_group_ids:
+                    node.provisional = p > request.num_prompt_tokens
             else:
                 if self.hybrid and node.state is None:
                     self._set_state(node, windows[p])
@@ -762,6 +812,8 @@ class SnapshotIndex:
                     # A leaf passed on the way gets a child or the pin.
                     self._pop_candidate(node)
             if self.hybrid:
+                if self.pending_group_ids:
+                    self._continued(node, request.num_prompt_tokens)
                 self._move_pin(rs, node)
             tip, pos0 = node, p
         if tip is not None:
@@ -907,6 +959,7 @@ class SnapshotIndex:
             return
         node = self._new_node(tip, start, end, key, tables, None)
         if node is not None:
+            node.provisional = bool(self.pending_group_ids)
             self._touch(node)
             self.lru[node] = None
 
@@ -973,17 +1026,24 @@ class SnapshotIndex:
                 k: v for k, v in tips.items() if self._resumable(self.nodes.get(k))
             }
 
-    def _insert_lru(self, node: SnapshotNode) -> None:
-        """Make `node` a candidate at its place by `last_use`."""
+    def _insert_lru(
+        self,
+        node: SnapshotNode,
+        queue: "OrderedDict[SnapshotNode, None] | None" = None,
+    ) -> None:
+        """Make `node` a candidate at its place by `last_use` in `queue`
+        (default `lru`)."""
+        if queue is None:
+            queue = self.lru
         older = []
-        for n in self.lru:
+        for n in queue:
             if n.last_use > node.last_use:
                 break
             older.append(n)
-        self.lru[node] = None
-        self.lru.move_to_end(node, last=False)
+        queue[node] = None
+        queue.move_to_end(node, last=False)
         for n in reversed(older):
-            self.lru.move_to_end(n, last=False)
+            queue.move_to_end(n, last=False)
 
     # Eviction.
 
@@ -1064,11 +1124,7 @@ class SnapshotIndex:
         parent = node.parent
         while parent is not None and parent.alive:
             parent.children.remove(node.key)
-            if parent in self.forks and len(parent.children) == 1:
-                # Back to one branch: a candidate again, most recent.
-                del self.forks[parent]
-                self._touch(parent)
-                self.lru[parent] = None
+            self._refile(parent)
             if parent.children or parent.pins or parent.state is not None:
                 break
             if not self.hybrid:
@@ -1164,6 +1220,9 @@ class SnapshotIndex:
             if parent is not None:
                 assert parent.alive and key in parent.children
                 assert parent.position < node.position
+                # `_continued` stops at the first non-provisional ancestor.
+                assert node.provisional or not parent.provisional
+            assert self.pending_group_ids or not node.provisional
             for child in node.children:
                 assert self.nodes[child].parent is node
             assert node.position % g == 0
