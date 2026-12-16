@@ -3991,6 +3991,7 @@ def test_worker_scales_uniform_attention_group_under_dcp(tmp_path, monkeypatch):
     )
 
     assert w._kv_cache_groups[0].block_size == 64
+    assert w.coord.snapshot_groups.groups[0].block_size == 64
     assert w.token_dbs[0].chunk_size == 64
 
 

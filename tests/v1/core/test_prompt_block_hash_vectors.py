@@ -9,6 +9,10 @@ in `VECTORS`; this test checks that the engine still produces those same
 vectors, so a change to the engine's hashing fails here instead of silently
 splitting the two apart.
 
+Each case also pins the snapshot ids a router computes from those hashes (see
+`vllm/v1/core/prefix_snapshot.py`): every candidate position at twice the
+block size, under the namespace `SNAPSHOT_NAMESPACE`.
+
 If the change is intended, update the Rust hasher to match, then regenerate
 the vectors by running this file directly:
 
@@ -29,6 +33,7 @@ from vllm.lora.request import LoRARequest
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.prefix_snapshot import SnapshotLayout, snapshot_candidates
 from vllm.v1.request import Request
 
 pytestmark = pytest.mark.cpu_test
@@ -48,6 +53,8 @@ HASH_FNS: dict[str, Callable[[Any], bytes]] = {
     "sha256": sha256,
     "sha256_cbor": sha256_cbor,
 }
+
+SNAPSHOT_NAMESPACE = "vllm-test"
 
 # Token ids at every encoding-width boundary of both the pickle and CBOR
 # encodings.
@@ -102,7 +109,7 @@ def _case_inputs() -> list[dict[str, Any]]:
     return cases
 
 
-def _engine_block_hashes(case: dict[str, Any]) -> list[str]:
+def _engine_block_hashes(case: dict[str, Any]) -> list[bytes]:
     """The prompt block hashes of the engine's `Request` for this case."""
     lora = case["lora"]
     sampling_params = SamplingParams(max_tokens=17)
@@ -126,7 +133,26 @@ def _engine_block_hashes(case: dict[str, Any]) -> list[str]:
             case["num_lookahead_tokens"],
         ),
     )
-    return [block_hash.hex() for block_hash in request.block_hashes]
+    return list(request.block_hashes)
+
+
+def _snapshot_ids(case: dict[str, Any], block_hashes: list[bytes]) -> list[Any]:
+    """`[position, snapshot id]` of every snapshot candidate of this case."""
+    layout = SnapshotLayout(
+        namespace=SNAPSHOT_NAMESPACE,
+        granularity=case["snapshot_granularity"],
+        hash_block_size=case["block_size"],
+        hash_algo=case["hash_algo"],
+        none_hash=kv_cache_utils.NONE_HASH,
+        lookahead=case["num_lookahead_tokens"],
+        resume="kv_prefix",
+    )
+    return [
+        list(c)
+        for c in snapshot_candidates(
+            block_hashes, len(case["prompt_token_ids"]), layout
+        )
+    ]
 
 
 def _engine_vectors() -> dict[str, Any]:
@@ -141,12 +167,19 @@ def _engine_vectors() -> dict[str, Any]:
             none_hashes[hash_algo] = kv_cache_utils.NONE_HASH.hex()
             for case in _case_inputs():
                 if case["hash_algo"] == hash_algo:
-                    case["block_hashes"] = _engine_block_hashes(case)
+                    block_hashes = _engine_block_hashes(case)
+                    case["block_hashes"] = [h.hex() for h in block_hashes]
+                    case["snapshot_granularity"] = 2 * case["block_size"]
+                    case["snapshot_ids"] = _snapshot_ids(case, block_hashes)
                     cases.append(case)
     finally:
         if saved_seed is not None:
             os.environ["PYTHONHASHSEED"] = saved_seed
-    return {"none_hashes": none_hashes, "cases": cases}
+    return {
+        "none_hashes": none_hashes,
+        "snapshot_namespace": SNAPSHOT_NAMESPACE,
+        "cases": cases,
+    }
 
 
 def _format(vectors: dict[str, Any]) -> str:

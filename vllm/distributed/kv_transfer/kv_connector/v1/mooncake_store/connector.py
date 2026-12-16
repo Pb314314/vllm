@@ -230,7 +230,9 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             # Instances that never load KV from the store skip lookups.
             if self.connector_scheduler.enable_lookup:
                 self._kv_store = MooncakeKVStore(
-                    vllm_config, self.connector_scheduler.client
+                    vllm_config,
+                    self.connector_scheduler.client,
+                    on_load=self.connector_scheduler.snapshot_loaded,
                 )
         else:
             self.connector_worker = MooncakeStoreWorker(vllm_config, kv_cache_config)
@@ -264,8 +266,10 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         request: Request,
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
-        # Core loads through the store side.
-        return 0, False
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_num_new_matched_tokens(
+            request, num_computed_tokens
+        )
 
     def update_state_after_alloc(
         self,

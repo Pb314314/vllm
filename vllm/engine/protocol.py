@@ -335,6 +335,11 @@ class EngineClient(ABC):
         """Get the engine's KV cache group layout."""
         raise NotImplementedError
 
+    async def get_snapshot_layout(self) -> dict[str, Any] | None:
+        """The engine's snapshot layout and epoch (`GET /snapshot/layout`), or
+        None if it has no snapshots. With data parallelism, the first engine's."""
+        return None
+
     async def init_weight_transfer_engine(
         self, init_request: WeightTransferInitRequest
     ) -> None:

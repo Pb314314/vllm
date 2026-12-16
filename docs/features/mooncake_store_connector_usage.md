@@ -454,6 +454,92 @@ reset waits at most 60 seconds.
 - `store_pp_size` (int | list[int]): Layer ranges of Store objects for sharing
   one Store across PP sizes, as a PP size or per-range layer counts. See
   [Sharing one Store across PP sizes](#sharing-one-store-across-pp-sizes). Unset by default.
+- `enable_prefix_index` (bool): Commit the prefixes the store saves to a
+  Mooncake prefix index; lookups still check every block key. See
+  [Prefix index mode](#prefix-index-mode). Ignored on a capacity-only
+  `kv_consumer`. Default: `false`.
+- `prefix_index_kv_unit_tokens` (int): With `enable_prefix_index` on a
+  full-attention model, tokens between the index nodes committed while a request
+  runs (a positive multiple of the snapshot granularity). Default: `2048`,
+  rounded up to a multiple of the granularity.
+
+#### Prefix index mode
+
+With `enable_prefix_index`, worker rank 0 commits the prefixes the normal saves
+make resumable to a Mooncake prefix index (see Mooncake's
+`docs/source/design/store/prefix-index.md`; link TBD), named by their
+[snapshot ids](prefix_snapshots.md#snapshot-ids). Lookups still check every
+block key. What is saved and when is unchanged, but every put is marked
+pending: the master keeps it from eviction until rank 0 commits it or
+`--prefix_index_pending_ttl_ms` (default 10 s) passes.
+
+- **Requirements:** Mooncake with the prefix index API (PR link TBD), for both the
+  Python package and the master; a master started with `--enable_prefix_index`,
+  with `--prefix_index_pending_ttl_ms` above the commit lag under load, and
+  (recommended, a separate Mooncake change) `--put_start_eviction_wait_ms`, so
+  that a put under memory pressure waits for an eviction round instead of
+  failing; a cryptographic
+  `--prefix-caching-hash-algo` (`sha256` or `sha256_cbor`); `kv_role` `kv_both`.
+- **What is committed:** a node where every rank stored the prefix (a job a rank
+  failed to store makes nothing resumable). Hybrid models: every state the store
+  saves on the snapshot grid. A hybrid node that ends inside a Store chunk (e.g.
+  a prompt end under DCP, where a chunk spans many snapshot positions) commits
+  that partial chunk with its state keys: only a resume at that position reads
+  it (a deeper node stores the whole chunk again), so the master frees it when
+  it drops the state. Sliding-window and chunked-local groups: a node only
+  where the store holds the whole window a resume there loads (with main's
+  default retention, the window at the prompt's replay boundary); the window
+  goes in the node's tail, so the master frees it with the tail, and a block
+  that neighbouring windows share stays stored while any of them holds it. A
+  window that would take the tail past Mooncake's entries per node stays with
+  the node's keys. Full-attention models: a node every
+  `prefix_index_kv_unit_tokens`, at the prompt's last block and at the request's
+  last stored block once it finished; the blocks in between are resumable inside
+  a node. Commits run in the background; past 1024 pending chains the oldest are
+  dropped. A node names at most Mooncake's entries per node (2048: its store
+  keys plus its aliases or state keys). A full-attention node over it is split
+  at positions inside it; a hybrid node can only end at a saved state, so the
+  first keys of one over it are committed as Mooncake segments (never a match)
+  in the same call.
+- **Node kinds:** a node at a request's shared-prefix junction (where another
+  request branched off, short of the prompt's end) is committed as a
+  `checkpoint`; every other node, the request's deepest included, as a `tip`,
+  which Mooncake's superseded-first eviction frees first once a deeper commit
+  supersedes it. With a Mooncake package before node kinds (no
+  `mooncake.store.PREFIX_INDEX_NODE_KINDS`), nodes are committed without one.
+- **Router ids:** the index is named by the snapshot `namespace`, and a
+  snapshot's id in it is the raw block hash: for `snapshot_id`
+  `<namespace>/<hex>`, query index `<namespace>` with id `bytes.fromhex(<hex>)`.
+- **When the index is unavailable:** the engine falls back to main's save
+  path, with one warning naming the reason: rank 0 stops
+  committing, and every rank stops marking puts pending. This happens at startup
+  for a Mooncake package or master without the prefix index, a master started
+  without `--enable_prefix_index`, an index of the same name created by an
+  instance with other store keys (e.g. other Store layout settings), a tenant
+  that holds as many indexes as the master allows, or an error creating it; and
+  at runtime when the master restarts without the index or refuses to create it
+  again. An index lost in a master restart or a store reset is created again,
+  or found if another instance created it first; if creating it fails, later
+  calls try again (and miss) for 30 seconds before the fallback.
+  The engine returns to the index only when it restarts.
+- `POST /reset_prefix_cache?reset_external=true` drops the queued commits, waits
+  up to 30 seconds for the one in flight (the reset fails otherwise), then runs
+  `remove_all(force=True)`, which also drops every prefix index of the tenant:
+  other instances sharing the tenant create theirs again on their next call. The
+  index has no weight version: after a weight update, reset with
+  `reset_external=true`.
+- **Unsupported, refused at startup:** `xxhash` and `xxhash_cbor`, a
+  `cache_prefix`, `kv_role` `kv_producer` or `kv_consumer` (for disaggregated
+  prefill, run the store as `kv_both` next to the transfer connector on the
+  prefill instance, e.g. in a `MultiConnector` with `NixlConnector`).
+- **Metrics:** `vllm:mooncake_store_operation_total` with
+  `operation="prefix_probe"` (the commit path's lease-free probe for a live
+  parent; `status` `ok` or `error`) and `operation="prefix_commit"` (`ok`;
+  `rejected` when the master refused a node whose objects are gone, or the
+  tenant holds as many nodes as the master allows (2^20; the index stays on
+  and grows again once eviction frees room); `error`; `dropped` for commits
+  past the queue). For these operations `keys` counts candidates or nodes, not
+  store keys. Failures are logged at most once a minute.
 
 #### Automatic cache prefix
 

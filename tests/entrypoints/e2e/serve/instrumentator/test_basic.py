@@ -94,6 +94,21 @@ async def test_check_health(server: RemoteOpenAIServer):
     assert response.status_code == HTTPStatus.OK
 
 
+@pytest.mark.skipif(
+    envs.VLLM_USE_RUST_FRONTEND,
+    reason="The Rust frontend does not serve /snapshot/layout yet.",
+)
+def test_snapshot_layout(server: RemoteOpenAIServer):
+    response = requests.get(server.url_for("snapshot/layout"))
+    response.raise_for_status()
+    layout = response.json()
+    assert layout["namespace"].startswith("vllm-")
+    assert layout["granularity"] % layout["hash_block_size"] == 0
+    assert layout["resume"] == "kv_prefix"
+    assert layout["lookahead"] == 0
+    assert isinstance(layout["epoch"], int)
+
+
 @pytest.mark.parametrize(
     "server_args",
     [

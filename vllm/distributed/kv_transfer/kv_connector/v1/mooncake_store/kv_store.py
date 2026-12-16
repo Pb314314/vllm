@@ -33,7 +33,12 @@ class MooncakeKVStore(KVStoreConnector):
     wait for rank 0's answers for up to `lookup_timeout_s` together.
     """
 
-    def __init__(self, vllm_config: VllmConfig, client: LookupKeyClient):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        client: LookupKeyClient,
+        on_load: Callable[[StoreLoadJob], None] | None = None,
+    ):
         assert vllm_config.kv_transfer_config is not None
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         self._client = client
@@ -42,6 +47,8 @@ class MooncakeKVStore(KVStoreConnector):
             PROBE_MODE if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE else LOOKUP_MODE
         )
         self._loads: list[StoreLoadJob] = []
+        # Told of each load as it is queued (snapshot mode's store hit).
+        self._on_load = on_load
 
     def prefetch(
         self,
@@ -84,6 +91,8 @@ class MooncakeKVStore(KVStoreConnector):
 
     def load(self, job: StoreLoadJob) -> None:
         self._loads.append(job)
+        if self._on_load is not None:
+            self._on_load(job)
 
     def take_loads(self) -> list[StoreLoadJob]:
         """Loads to send to the workers with this step."""

@@ -48,6 +48,7 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.prefix_snapshot import get_snapshot_layout
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
@@ -429,6 +430,7 @@ class Scheduler(SchedulerInterface):
                 self.store_loads = StoreLoadPlanner(
                     store, self.kv_cache_config, self.vllm_config
                 )
+        self.snapshot_layout = get_snapshot_layout(vllm_config, kv_cache_config)
         self.kv_checksum = KVChecksumScheduler.create(
             self.vllm_config, self.kv_cache_manager, self.connector
         )
@@ -3956,6 +3958,11 @@ class Scheduler(SchedulerInterface):
         config = self.kv_event_publisher.get_publisher_config()
         assert config is None or isinstance(config, KVEventsConfig)
         return config
+
+    def get_snapshot_layout(self) -> dict[str, Any] | None:
+        if self.snapshot_layout is None:
+            return None
+        return self.snapshot_layout.to_json(self.kv_cache_manager.prefix_cache_epoch)
 
     def _connector_finished(
         self, request: Request
