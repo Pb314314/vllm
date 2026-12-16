@@ -159,7 +159,7 @@ class SnapshotNode:
 
 
 class _ReqState:
-    __slots__ = ("tip", "committing", "num_hit")
+    __slots__ = ("tip", "committing", "num_hit", "new_hit")
 
     def __init__(
         self, tip: SnapshotNode | None, committing: bool, num_hit: int = 0
@@ -170,6 +170,8 @@ class _ReqState:
         self.committing = committing
         # Tokens of the request's local prefix-cache hit.
         self.num_hit = num_hit
+        # A hit pinned at admission whose unused branch is not demoted yet.
+        self.new_hit = False
 
 
 def _queued(block: KVCacheBlock) -> bool:
@@ -520,6 +522,7 @@ class SnapshotIndex:
     ) -> None:
         """Pin the node a new request's local hit (`hit`, per group) ends at."""
         rs = self.reqs[request_id] = _ReqState(None, True, position)
+        rs.new_hit = True
         # None: a hybrid hit truncated below its windows (a connector load
         # covers the rest); `commit` anchors the request's first snapshot.
         if (node := self._hit_node(hit, position)) is not None:
@@ -683,6 +686,10 @@ class SnapshotIndex:
         rs = self.reqs.get(request.request_id)
         if rs is None:
             rs = self.reqs[request.request_id] = _ReqState(None, True)
+        if rs.new_hit:
+            rs.new_hit = False
+            if self.pending_group_ids:
+                self._demote_unused_branch(request, rs)
         states = self._take_states(request)
         windows: dict[int, list[KVCacheBlock]] = {}
         if rs.tip is not None and not rs.tip.alive:
@@ -902,7 +909,6 @@ class SnapshotIndex:
             return
         if self.pending_group_ids:
             self._deprioritize_superseded_state(request, rs)
-            self._demote_unused_branch(request, rs)
         if rs.tip is None:
             return
         if rs.tip.alive and not self.hybrid:
@@ -921,14 +927,13 @@ class SnapshotIndex:
             self.deprioritized[node] = None
 
     def _demote_unused_branch(self, request: Request, rs: _ReqState) -> None:
-        """The state a finished request resumed from tells which of the
+        """The state an admitted request resumed from tells which of the
         previous turn's two states (prompt end, decode end) the next turn
-        used: the other one is evicted first."""
-        if request.status not in (
-            RequestStatus.FINISHED_STOPPED,
-            RequestStatus.FINISHED_LENGTH_CAPPED,
-            RequestStatus.FINISHED_REPETITION,
-        ):
+        used: the other one is evicted first. Decided at the first commit
+        after the hit is pinned, whatever the request's end: the client sent
+        this turn. A re-admission after a preemption may hit the request's
+        own states, so only the first admission decides."""
+        if request.num_preemptions:
             return
         if not rs.num_hit or rs.num_hit <= request.shared_prefix_boundary:
             return
@@ -945,11 +950,14 @@ class SnapshotIndex:
             and below.position > request.shared_prefix_boundary
         ):
             self._demote(below)
-        # Resumed from a prompt-end state: its other leaves.
-        on_path = set(map(id, rs.tip.chain())) if rs.tip is not None else set()
+        # Resumed from a prompt-end state: its leaves off the request's path.
+        num_hashed = len(request.block_hashes) * self.hash_block_size
         for key in hit.children:
             child = self.nodes[key]
-            if not child.children and id(child) not in on_path:
+            if not child.children and not (
+                child.position <= num_hashed
+                and self._key(request.block_hashes, child.position) == key
+            ):
                 self._demote(child)
 
     def _deprioritize_superseded_state(self, request: Request, rs: _ReqState) -> None:
