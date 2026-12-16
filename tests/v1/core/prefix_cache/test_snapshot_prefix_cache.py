@@ -958,6 +958,59 @@ def test_fork_with_a_running_branch_is_not_deprioritized():
     _drain(scheduler)
 
 
+def _turn_with_decode_state(
+    scheduler: Scheduler,
+) -> tuple[list[int], SnapshotNode, SnapshotNode, SnapshotNode]:
+    """Turn 1 decodes past a block: its prompt-end state `p` (32) gets a
+    decode-crossed state `d` (48). Turn 2 drops the output and resumes from
+    `p` with a new message, saving `n` (48), as agentic replays do."""
+    index = _index(scheduler)
+    a = list(range(37))
+    request = _request(a, max_tokens=20)
+    _run(scheduler, request)
+    p = index.nodes[request.block_hashes[1]]
+    (d,) = [index.nodes[key] for key in p.children]
+    n = _turn(scheduler, a + list(range(9000, 9020)))
+    assert d.position == n.position == 48 and n.parent is p
+    assert d.provisional and not n.provisional
+    return a, p, d, n
+
+
+def test_decode_state_does_not_make_a_fork():
+    """A prompt-end state `p` with its turn's decode-crossed state `d` (no
+    request continued it) and the next turn `n` has one continuing branch:
+    it is no fork, so it goes in LRU order, before a newer session `b`."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    index = _index(scheduler)
+    _, p, d, n = _turn_with_decode_state(scheduler)
+    b = _turn(scheduler, list(range(5000, 5037)))
+    assert p not in index.forks and index.eligible(p)
+    labels = {p: "p", d: "d", n: "n", b: "b"}
+    assert _eviction_order(scheduler, labels) == ["d", "p", "n", "b"]
+
+
+@pytest.mark.parametrize("branch", ["prompt", "decode"])
+def test_two_continuing_branches_make_a_fork(branch: str):
+    """The prompt-end state `p` becomes a fork once a second branch
+    continues it: another turn `m` resumed from it, or a turn `m` that kept
+    the output and continued the decode-crossed state `d` (`p` is idle then,
+    and leaves `lru`). It then goes last."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    index = _index(scheduler)
+    a, p, d, n = _turn_with_decode_state(scheduler)
+    if branch == "prompt":
+        tokens = a + list(range(9100, 9120))
+    else:
+        tokens = a + [7] * 11 + list(range(9100, 9120))
+    m = _turn(scheduler, tokens)
+    assert m.parent is (p if branch == "prompt" else d)
+    assert d.provisional == (branch == "prompt") and p in index.forks
+    b = _turn(scheduler, list(range(5000, 5037)))
+    labels = {p: "p", d: "d", n: "n", m: "m", b: "b"}
+    order = ["d", "n", "m"] if branch == "prompt" else ["n", "d", "m"]
+    assert _eviction_order(scheduler, labels) == [*order, "b", "p"]
+
+
 @pytest.mark.parametrize("preempted", [False, True])
 def test_unfinished_turn_supersedes_nothing(preempted: bool):
     """Only a finished request moves the tip chain, as in block mode: a third
