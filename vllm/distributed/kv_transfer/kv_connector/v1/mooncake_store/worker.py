@@ -40,6 +40,10 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.distributed.kv_events import BlockStored
+from vllm.distributed.kv_transfer.kv_connector.store.snapshots import (
+    SnapshotInfo,
+    SnapshotKind,
+)
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     CircuitBreaker,
     draft_layer_names,
@@ -114,8 +118,8 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.prefix_snapshot import (
+    SnapshotGroup,
     SnapshotLayout,
-    SnapshotRecord,
     snapshot_chain,
     snapshot_top,
 )
@@ -2929,6 +2933,15 @@ class MooncakeStoreWorker:
             return b""
         return bytes(block_hashes[m // self._snapshot_layout.hash_block_size - 1])
 
+    def _snapshot_store_groups(
+        self,
+    ) -> tuple[tuple[SnapshotGroup, ...], dict[int, int]]:
+        """The layout's store groups, and each one's index by KV cache group
+        id (`KVKey.group_id`)."""
+        assert self._snapshot_layout.groups is not None
+        groups = self._snapshot_layout.groups.groups
+        return groups, {group.group_id: i for i, group in enumerate(groups)}
+
     def _snapshot_keys(
         self, group_id: int, num_tokens: int, block_hashes: Sequence[BlockHash]
     ) -> list[str]:
@@ -2973,8 +2986,7 @@ class MooncakeStoreWorker:
             return self._kv_prefix_nodes(
                 records, hashes, parent, index.max_node_entries
             )
-        assert layout.groups is not None
-        groups = layout.groups.groups
+        groups, store_group_ids = self._snapshot_store_groups()
         nodes: list[PrefixNode] = []
         cap = index.max_node_entries
         for record in records:
@@ -2983,18 +2995,19 @@ class MooncakeStoreWorker:
             parent_id = self._snapshot_id(hashes, parent)
             tail: list[str] = []
             window: list[str] = []
-            blocks = [block for block in record.keys if block[1] > parent]
-            for group_id, num_tokens in record.tail_keys:
-                group = groups[group_id]
-                if group.role == "prefix":
-                    blocks.append((group_id, num_tokens))
-                elif group.state:
-                    tail += self._snapshot_keys(group_id, num_tokens, hashes)
+            blocks = [key for key in record.keys if key.end > parent]
+            for key in record.tail_keys:
+                group_id = store_group_ids[key.group_id]
+                if groups[group_id].role == "prefix":
+                    blocks.append(key)
+                elif groups[group_id].state:
+                    tail += self._snapshot_keys(group_id, key.end, hashes)
                 else:
-                    window += self._snapshot_keys(group_id, num_tokens, hashes)
+                    window += self._snapshot_keys(group_id, key.end, hashes)
             kv: list[str] = []
             # Group by group, a group's block keyed at `end` after its others.
-            for group_id, num_tokens in sorted(blocks):
+            for key in sorted(blocks):
+                group_id, num_tokens = store_group_ids[key.group_id], key.end
                 block_keys = self._snapshot_keys(group_id, num_tokens, hashes)
                 # A record's members are blocks; a store chunk can be smaller.
                 # Only the partial last chunk of a block keyed at `end` is
@@ -3027,7 +3040,7 @@ class MooncakeStoreWorker:
 
     def _kv_prefix_nodes(
         self,
-        records: list[SnapshotRecord],
+        records: list[SnapshotInfo],
         hashes: Sequence[BlockHash],
         parent: int,
         max_entries: int,
@@ -3037,15 +3050,21 @@ class MooncakeStoreWorker:
         that would exceed `max_entries` (keys and aliases) ends early, at a
         position inside it (any position is resumable here)."""
         g = self._snapshot_layout.granularity
-        # Each record's aliases then its end, above `parent`.
+        _, store_group_ids = self._snapshot_store_groups()
+        # Each record's alias positions then its end, above `parent`.
         steps = [
-            p for record in records for p in (*record.aliases, record.end) if p > parent
+            p
+            for record in records
+            for p in range(record.parent_end + g, record.end + 1, g)
+            if p > parent
         ]
         step_blocks: list[list[tuple[int, int]]] = [[] for _ in steps]
         for record in records:
-            for block in sorted([*record.keys, *record.tail_keys]):
-                if block[1] > parent:
-                    step_blocks[(block[1] - parent - 1) // g].append(block)
+            for key in sorted([*record.keys, *record.tail_keys]):
+                if key.end > parent:
+                    step_blocks[(key.end - parent - 1) // g].append(
+                        (store_group_ids[key.group_id], key.end)
+                    )
         kinds = {record.end: record.kind for record in records}
         # The steps and keys of each node; a node ends at each record.
         cuts = set(kinds) - {records[-1].end}
@@ -3074,7 +3093,7 @@ class MooncakeStoreWorker:
                     parent=self._snapshot_id(hashes, parent),
                     keys=node_keys,
                     aliases=[self._snapshot_id(hashes, p) for p in node_steps[:-1]],
-                    kind=kinds.get(node_steps[-1], "tip"),
+                    kind=kinds.get(node_steps[-1], SnapshotKind.TIP),
                 )
             )
             parent = node_steps[-1]

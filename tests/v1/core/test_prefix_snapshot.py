@@ -2,10 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Snapshot layout, epoch, ids and the records core declares to stores."""
 
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path
+
 import pytest
 import torch
 
+import vllm
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
+from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
+from vllm.distributed.kv_transfer.kv_connector.store.snapshots import SnapshotKind
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
@@ -17,6 +25,7 @@ from vllm.v1.core.prefix_snapshot import (
     SnapshotLayout,
     SnapshotSaves,
     get_snapshot_layout,
+    is_junction_update,
     snapshot_groups,
     snapshot_id,
     snapshot_infos,
@@ -150,15 +159,39 @@ def _store_layout(
     )
 
 
+HASHES = [bytes([i]) * 32 for i in range(8)]
+TIP, CHECKPOINT = SnapshotKind.TIP, SnapshotKind.CHECKPOINT
+
+
+def _id(position: int) -> bytes:
+    return HASHES[position // 16 - 1]
+
+
+def _key(group_id: int, end: int) -> KVKey:
+    """Group `group_id`'s block (16 tokens) that ends at `end`."""
+    return KVKey(group_id, (end - 1) // 16 * 16, end, _id(end))
+
+
 def _saves(kv_end, states=(), done=False, num_prompt_tokens=70):
     return SnapshotSaves(
-        block_hashes=[bytes([i]) * 32 for i in range(8)],
+        block_hashes=HASHES,
         num_prompt_tokens=num_prompt_tokens,
         saved={num_prompt_tokens: kv_end},
         tails=set(),
         states={p: {1} for p in states},
         done=done,
     )
+
+
+def test_core_imports_no_kv_transfer():
+    """`prefix_snapshot` imports the store types lazily: core (imported by
+    every engine) must not load the KV connectors."""
+    code = (
+        f"import sys; sys.path.insert(0, {str(Path(vllm.__file__).parents[1])!r}); "
+        "import vllm.v1.core.kv_cache_manager, vllm.v1.core.prefix_snapshot; "
+        "assert 'vllm.distributed.kv_transfer' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-I", "-c", code], check=True)
 
 
 def _first(store_hit=0, hit=0, junctions=(), sent=()):
@@ -174,14 +207,16 @@ def test_records_follow_the_kept_states():
         _saves(64, states=(16, 48, 64)), _store_layout(True), _first(junctions={16})
     )
     assert [
-        (r.end, r.parent_end, list(r.keys), list(r.tail_keys), r.kind) for r in records
+        (r.id, r.end, r.parent, r.parent_end, list(r.keys), list(r.tail_keys), r.kind)
+        for r in records
     ] == [
-        (16, None, [(0, 16)], [(1, 16)], "checkpoint"),
-        (48, 16, [(0, 32), (0, 48)], [(1, 48)], "tip"),
-        (64, 48, [(0, 64)], [(1, 64)], "tip"),
+        (_id(16), 16, None, 0, [_key(0, 16)], [_key(1, 16)], CHECKPOINT),
+        (_id(48), 48, _id(16), 16, [_key(0, 32), _key(0, 48)], [_key(1, 48)], TIP),
+        (_id(64), 64, _id(48), 48, [_key(0, 64)], [_key(1, 64)], TIP),
     ]
-    assert list(records[0].ancestors(16)) == []
-    assert not any(r.junction_update for r in records)
+    assert [list(r.ancestors) for r in records] == [[], [], []]
+    assert [r.aliases for r in records] == [(), (), ()]
+    assert not any(map(is_junction_update, records))
 
 
 def test_a_first_declaration_starts_above_the_store_hit():
@@ -191,8 +226,9 @@ def test_a_first_declaration_starts_above_the_store_hit():
     )
     first = records[0]
     assert [r.end for r in records] == [48, 64]
-    assert first.parent_end is None and list(first.ancestors(16)) == [16, 32]
-    assert list(first.keys) == [(0, 16), (0, 32), (0, 48)]
+    assert first.parent is None and first.parent_end == 0
+    assert list(first.ancestors) == [_id(16), _id(32)]
+    assert list(first.keys) == [_key(0, 16), _key(0, 32), _key(0, 48)]
 
 
 def test_a_junction_at_or_below_the_hit_is_a_junction_update():
@@ -202,14 +238,17 @@ def test_a_junction_at_or_below_the_hit_is_a_junction_update():
     kv_prefix sends none."""
     chain = _first(32, hit=64, junctions={16, 32, 48, 64, 80}, sent={16})
     records = snapshot_infos(_saves(64, states=(48, 64)), _store_layout(True), chain)
-    assert [(r.end, r.kind, r.junction_update) for r in records] == [
-        (32, "checkpoint", True),
-        (48, "checkpoint", False),
-        (64, "tip", False),
+    assert [(r.end, r.kind, is_junction_update(r)) for r in records] == [
+        (32, CHECKPOINT, True),
+        (48, CHECKPOINT, False),
+        (64, TIP, False),
     ]
-    assert not records[0].keys and not records[0].tail_keys
+    update = records[0]
+    assert (update.id, update.parent, update.parent_end) == (_id(32), None, 0)
+    assert not update.keys and not update.tail_keys and not update.ancestors
+    assert not is_junction_update(replace(records[1], keys=list(records[1].keys)))
     kv_prefix = snapshot_infos(_saves(64), _store_layout(False, 32), chain)
-    assert not any(r.junction_update for r in kv_prefix)
+    assert not any(map(is_junction_update, kv_prefix))
 
 
 @pytest.mark.parametrize(
@@ -228,10 +267,11 @@ def test_kv_prefix_records_alias_the_positions_inside_them(kv_end, done, ends):
     )
     assert [r.end for r in records] == ends
     assert [list(r.aliases) for r in records] == [
-        list(range(parent + 16, end, 16)) for parent, end in zip([0, *ends[:-1]], ends)
+        list(map(_id, range(parent + 16, end, 16)))
+        for parent, end in zip([0, *ends[:-1]], ends)
     ]
     assert [m for r in records for m in (*r.keys, *r.tail_keys)] == [
-        (0, n) for n in range(16, ends[-1] + 1, 16)
+        _key(0, n) for n in range(16, ends[-1] + 1, 16)
     ]
 
 
@@ -244,7 +284,7 @@ def test_a_junction_at_the_reusable_prompt_end_is_a_tip(lookahead, num_prompt_to
         _store_layout(True, lookahead=lookahead),
         _first(junctions={48, 64}),
     )
-    assert [(r.end, r.kind) for r in records] == [(48, "checkpoint"), (64, "tip")]
+    assert [(r.end, r.kind) for r in records] == [(48, CHECKPOINT), (64, TIP)]
 
 
 @pytest.mark.parametrize(

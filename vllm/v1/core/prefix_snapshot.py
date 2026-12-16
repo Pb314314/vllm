@@ -17,10 +17,10 @@ import bisect
 import hashlib
 import json
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from vllm.config import VllmConfig
 from vllm.utils.hashing import get_hash_fn_by_name
@@ -46,19 +46,21 @@ from vllm.v1.kv_cache_interface import (
 )
 
 if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
+    from vllm.distributed.kv_transfer.kv_connector.store.snapshots import (
+        SnapshotInfo,
+    )
     from vllm.v1.core.block_pool import BlockPool
 
 SnapshotResume = Literal["state", "kv_prefix"]
-SnapshotKindName = Literal["tip", "checkpoint"]
-# A block of a store group, keyed at the tokens it ends at:
-# `(store group id, num_tokens)`.
-SnapshotMember = tuple[int, int]
 
 
 @dataclass(frozen=True, slots=True)
 class SnapshotGroup:
     """How a resume reads one store group (design `layout.groups`)."""
 
+    # The KV cache group id (`KVKey.group_id`).
+    group_id: int
     # `prefix`: the whole prefix, read by every deeper resume (full
     # attention). `tail`: only what a resume at exactly the position loads,
     # a state or a window.
@@ -276,9 +278,13 @@ def snapshot_groups(
     scheduler_block_size: int,
     hit_alignment: int,
     retention_interval: int | None,
+    group_ids: Sequence[int] | None = None,
 ) -> SnapshotGroups:
     """The roles and hit search of a store's (prefix-cacheable, DCP-resolved)
-    groups."""
+    groups; `group_ids` are their KV cache group ids (default: their
+    indices)."""
+    if group_ids is None:
+        group_ids = range(len(kv_cache_groups))
     lookups = sorted(
         prefix_lookup_groups(kv_cache_groups),
         key=lambda g: not issubclass(g.manager_cls, FullAttentionManager),
@@ -286,6 +292,7 @@ def snapshot_groups(
     return SnapshotGroups(
         groups=tuple(
             SnapshotGroup(
+                group_id=group_id,
                 role="prefix"
                 if issubclass(g.manager_cls, FullAttentionManager)
                 else "tail",
@@ -293,7 +300,7 @@ def snapshot_groups(
                 block_size=g.block_size,
                 manager_config=coverage_manager_config(g.manager_config),
             )
-            for g in kv_cache_groups
+            for group_id, g in zip(group_ids, kv_cache_groups, strict=True)
         ),
         lookups=tuple(tuple(lookup.group_ids) for lookup in lookups),
         scheduler_block_size=scheduler_block_size,
@@ -556,14 +563,14 @@ class _ChainMembers:
         self._block_hashes = block_hashes
         self._parent_end = parent_end
         self._ends = ends
-        self._members: list[tuple[list[SnapshotMember], list[SnapshotMember]]] = []
+        self._members: list[tuple[list[KVKey], list[KVKey]]] = []
 
-    def get(self, i: int) -> tuple[list[SnapshotMember], list[SnapshotMember]]:
+    def get(self, i: int) -> tuple[list["KVKey"], list["KVKey"]]:
         if not self._members:
             self._members = self._compute()
         return self._members[i]
 
-    def _compute(self) -> list[tuple[list[SnapshotMember], list[SnapshotMember]]]:
+    def _compute(self) -> list[tuple[list["KVKey"], list["KVKey"]]]:
         layout, hashes, ends = self._layout, self._block_hashes, self._ends
         if layout.resume == "state":
             parents = [self._parent_end, *ends[:-1]]
@@ -574,65 +581,67 @@ class _ChainMembers:
         # kv_prefix: one mask for the chain, as for a single record, so an
         # end inside a block does not split it.
         keys, tail_keys = snapshot_members(layout, hashes, self._parent_end, ends[-1])
-        members: list[tuple[list[SnapshotMember], list[SnapshotMember]]] = [
-            ([], []) for _ in ends
-        ]
-        for member in keys:
-            members[bisect.bisect_left(ends, member[1])][0].append(member)
+        members: list[tuple[list[KVKey], list[KVKey]]] = [([], []) for _ in ends]
+        for key in keys:
+            members[bisect.bisect_left(ends, key.end)][0].append(key)
         members[-1][1].extend(tail_keys)
         return members
 
 
-@dataclass(frozen=True, slots=True, eq=False)
-class SnapshotRecord:
-    """One declared snapshot: `SnapshotInfo` in positions, with members in
-    blocks, not store keys.
+class _Members(Sequence["KVKey"]):
+    """A record's `keys` or `tail_keys`: a view of its chain's members."""
 
-    Maps to `SnapshotInfo` with `hbs = layout.hash_block_size` and
-    `id(p) = block_hashes[p // hbs - 1]`: `id = id(end)`; `parent = None` if
-    `parent_end` is None, else `id(parent_end)` (0: a root);
-    `SnapshotInfo.parent_end = parent_end or 0`; `ancestors` and `aliases`
-    map position by position to ids; `kind` to `SnapshotKind`. A member
-    `(g, n)` is group `g`'s block ending at `n`, which a store keys in
-    chunks that divide the block (each a `KVKey` with `block_hash` the id at
-    the chunk's end). Members are not split by chunk: the chunks of a
-    `prefix` block in `tail_keys` that end at or below the last multiple of
-    the store chunk are `SnapshotInfo.keys`, and only its partial last chunk
-    is a tail key (the client splits it). A junction update has no members.
-    """
+    __slots__ = ("_chain", "_index", "_tail")
 
-    end: int
-    parent_end: int | None
-    # kv_prefix: grid positions in `(parent_end or 0, end)`.
-    aliases: Sequence[int] = ()
-    kind: SnapshotKindName = "tip"
-    _members: _ChainMembers | None = None
-    _index: int = 0
+    def __init__(self, chain: _ChainMembers, index: int, tail: bool):
+        self._chain = chain
+        self._index = index
+        self._tail = tail
 
-    @property
-    def keys(self) -> Sequence[SnapshotMember]:
-        """`prefix` blocks keyed in `(parent_end, end]`, by group then block."""
-        return () if self._members is None else self._members.get(self._index)[0]
+    def _keys(self) -> list["KVKey"]:
+        return self._chain.get(self._index)[self._tail]
 
-    @property
-    def tail_keys(self) -> Sequence[SnapshotMember]:
-        """What only a resume at exactly `end` reads: each state group's
-        state at `end`, then each `prefix` block keyed at `end` inside it
-        (whose whole store chunks are prefix keys, see the class docstring),
-        then each window block, by group then block."""
-        return () if self._members is None else self._members.get(self._index)[1]
+    @overload
+    def __getitem__(self, i: int) -> "KVKey": ...
 
-    @property
-    def junction_update(self) -> bool:
-        """A member-less checkpoint re-declaration of an existing record."""
-        return self._members is None
+    @overload
+    def __getitem__(self, i: slice) -> list["KVKey"]: ...
 
-    def ancestors(self, granularity: int) -> range:
-        """With no parent: the grid positions below `end`, for the store to
-        resolve the parent from."""
-        if self.parent_end is not None or self.junction_update:
-            return range(0)
-        return range(granularity, self.end, granularity)
+    def __getitem__(self, i: int | slice) -> "KVKey | list[KVKey]":
+        return self._keys()[i]
+
+    def __len__(self) -> int:
+        return len(self._keys())
+
+    def __iter__(self) -> Iterator["KVKey"]:
+        return iter(self._keys())
+
+
+class _Ids(Sequence[BlockHash]):
+    """The snapshot ids at `positions`, read from the block hashes on access."""
+
+    __slots__ = ("_block_hashes", "_hash_block_size", "_positions")
+
+    def __init__(
+        self, block_hashes: Sequence[BlockHash], hash_block_size: int, positions: range
+    ):
+        self._block_hashes = block_hashes
+        self._hash_block_size = hash_block_size
+        self._positions = positions
+
+    @overload
+    def __getitem__(self, i: int) -> BlockHash: ...
+
+    @overload
+    def __getitem__(self, i: slice) -> "_Ids": ...
+
+    def __getitem__(self, i: int | slice) -> "BlockHash | _Ids":
+        if isinstance(i, slice):
+            return _Ids(self._block_hashes, self._hash_block_size, self._positions[i])
+        return self._block_hashes[self._positions[i] // self._hash_block_size - 1]
+
+    def __len__(self) -> int:
+        return len(self._positions)
 
 
 def snapshot_members(
@@ -640,18 +649,31 @@ def snapshot_members(
     block_hashes: Sequence[BlockHash],
     parent_end: int | None,
     end: int,
-) -> tuple[list[SnapshotMember], list[SnapshotMember]]:
+) -> tuple[list["KVKey"], list["KVKey"]]:
     """The `keys` and `tail_keys` of a record at `end` over `parent_end`
-    (None: from 0), from the blocks a resume at `end` loads."""
+    (None: from 0): a key per group block a resume at `end` loads, ending at
+    `end` at most. `keys` are the `prefix` blocks keyed in `(parent_end,
+    end]`; `tail_keys` are each state group's state at `end`, then each
+    `prefix` block keyed at `end` inside it, then each window block; both by
+    group then block."""
+    from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
+
     groups = layout.groups
     assert groups is not None, "the layout has no store groups"
     parent_end = parent_end or 0
-    masks = resume_masks(groups, layout.hash_block_size, block_hashes, end)
-    keys: list[SnapshotMember] = []
-    partial: list[SnapshotMember] = []
-    windows: list[SnapshotMember] = []
-    states = [(gid, end) for gid, group in enumerate(groups.groups) if group.state]
-    for gid, (group, mask) in enumerate(zip(groups.groups, masks, strict=True)):
+    hash_block_size = layout.hash_block_size
+
+    def key(group: SnapshotGroup, num_tokens: int) -> KVKey:
+        start = (num_tokens - 1) // group.block_size * group.block_size
+        block_hash = block_hashes[num_tokens // hash_block_size - 1]
+        return KVKey(group.group_id, start, num_tokens, block_hash)
+
+    masks = resume_masks(groups, hash_block_size, block_hashes, end)
+    keys: list[KVKey] = []
+    partial: list[KVKey] = []
+    windows: list[KVKey] = []
+    states = [key(group, end) for group in groups.groups if group.state]
+    for group, mask in zip(groups.groups, masks, strict=True):
         if group.state:
             continue
         window = group.role == "tail"
@@ -661,11 +683,11 @@ def snapshot_members(
             if not needed or num_tokens <= start:
                 continue
             if window:
-                windows.append((gid, num_tokens))
+                windows.append(key(group, num_tokens))
             elif num_tokens == end and end % group.block_size:
-                partial.append((gid, num_tokens))
+                partial.append(key(group, num_tokens))
             else:
-                keys.append((gid, num_tokens))
+                keys.append(key(group, num_tokens))
     return keys, states + partial + windows
 
 
@@ -675,30 +697,63 @@ def snapshot_chain(
     parent_end: int | None,
     ends: Sequence[int],
     checkpoints: AbstractSet[int],
-) -> list[SnapshotRecord]:
+) -> list["SnapshotInfo"]:
     """The records at `ends` (ascending, above `parent_end`), each the parent
-    of the next; members are computed on first access."""
+    of the next; members are computed on first access.
+
+    With `parent_end` None (a first declaration) the first record has no
+    parent, keys from 0 and its grid positions as `ancestors`; 0 is a root.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.store.snapshots import (
+        SnapshotInfo,
+        SnapshotKind,
+    )
+
     if not ends:
         return []
-    g = layout.granularity
+    g, hash_block_size = layout.granularity, layout.hash_block_size
+    step = g // hash_block_size
     members = _ChainMembers(layout, block_hashes, parent_end or 0, ends)
     records = []
-    parent = parent_end
+    parent = parent_end or 0
     for i, end in enumerate(ends):
+        # The grid ids strictly between `parent` and `end`.
+        first, last = parent // hash_block_size + step, end // hash_block_size
+        aliases = (
+            tuple(block_hashes[first - 1 : last - 1 : step])
+            if layout.resume == "kv_prefix"
+            else ()
+        )
         records.append(
-            SnapshotRecord(
-                end,
-                parent,
-                range((parent or 0) + g, end, g)
-                if layout.resume == "kv_prefix"
-                else (),
-                "checkpoint" if end in checkpoints else "tip",
-                members,
-                i,
+            SnapshotInfo(
+                id=block_hashes[end // hash_block_size - 1],
+                end=end,
+                parent=block_hashes[parent // hash_block_size - 1] if parent else None,
+                parent_end=parent,
+                keys=_Members(members, i, False),
+                tail_keys=_Members(members, i, True),
+                ancestors=(
+                    _Ids(block_hashes, hash_block_size, range(g, end, g))
+                    if i == 0 and parent_end is None
+                    else ()
+                ),
+                aliases=aliases,
+                kind=SnapshotKind.CHECKPOINT
+                if end in checkpoints
+                else SnapshotKind.TIP,
             )
         )
         parent = end
     return records
+
+
+def is_junction_update(info: "SnapshotInfo") -> bool:
+    """Whether `info` is a junction update (design C1): a snapshot without
+    keys and tail keys. `snapshot_chain`'s records are not, and their members
+    are not computed."""
+    if isinstance(info.keys, _Members):
+        return False
+    return not info.keys and not info.tail_keys
 
 
 def _declared_positions(
@@ -814,7 +869,7 @@ def _stored_windows(
 
 def snapshot_infos(
     saves: SnapshotSaves, layout: SnapshotLayout, chain: SnapshotChain
-) -> list[SnapshotRecord]:
+) -> list["SnapshotInfo"]:
     """What a request declares to a store now (design C1-C3): records above
     its previous declaration (above its store hit for a first declaration)
     where every member is stored, shallow to deep, after its junction
@@ -849,8 +904,22 @@ def snapshot_infos(
     )
     if layout.resume != "state":
         return records
+    from vllm.distributed.kv_transfer.kv_connector.store.snapshots import (
+        SnapshotInfo,
+        SnapshotKind,
+    )
+
+    hashes = saves.block_hashes
     updates = [
-        SnapshotRecord(j, None, kind="checkpoint")
+        SnapshotInfo(
+            id=hashes[j // layout.hash_block_size - 1],
+            end=j,
+            parent=None,
+            parent_end=0,
+            keys=(),
+            tail_keys=(),
+            kind=SnapshotKind.CHECKPOINT,
+        )
         for j in sorted(chain.junctions - chain.junctions_sent - checkpoints)
         if 0 < j <= chain.hit and j < prompt_end
     ]

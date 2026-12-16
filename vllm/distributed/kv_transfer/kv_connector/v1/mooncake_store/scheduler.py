@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import NamedTuple
 
 from vllm.config import VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.store.snapshots import SnapshotKind
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
     MooncakeStoreCoordinator,
@@ -42,6 +43,7 @@ from vllm.v1.core.prefix_snapshot import (
     SnapshotChain,
     SnapshotLayout,
     SnapshotSaves,
+    is_junction_update,
     snapshot_infos,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -1037,15 +1039,15 @@ class MooncakeStoreScheduler:
         # Junction updates (member-less checkpoint commits) wait for
         # Mooncake's guard that refuses such a commit for a missing node
         # (design M2(a)): without it, one creates a node without objects.
-        records = [r for r in records if not r.junction_update]
+        records = [r for r in records if not is_junction_update(r)]
         if not records:
             return
         ends = [r.end for r in records]
-        checkpoints = [r.end for r in records if r.kind == "checkpoint"]
+        checkpoints = [r.end for r in records if r.kind is SnapshotKind.CHECKPOINT]
         self._snapshot_commits.append(
             SnapshotCommit(
                 req_id,
-                records[0].parent_end,
+                rec.declared,
                 ends,
                 rec.block_hashes[: ends[-1] // self._hash_block_size],
                 checkpoints,

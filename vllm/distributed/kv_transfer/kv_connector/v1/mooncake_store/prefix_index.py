@@ -21,12 +21,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from vllm.v1.core.prefix_snapshot import SnapshotKindName, SnapshotLayout
+from vllm.distributed.kv_transfer.kv_connector.store.snapshots import SnapshotKind
+from vllm.v1.core.prefix_snapshot import SnapshotLayout
 
 PrefixResume = Literal["node", "tail"]
-# A tip can be superseded (by a deeper commit under it) and is evicted
-# first then; a checkpoint, a junction other requests branch from, is not.
-PrefixNodeKind = SnapshotKindName
 
 
 class PrefixIndexStatus(enum.IntEnum):
@@ -91,8 +89,10 @@ class PrefixNode:
     # False for a segment (`tail` resume): the first keys of a step over
     # Mooncake's entries per node, never a match.
     resumable: bool = True
-    # None: no kind is sent (a segment's does not matter).
-    kind: PrefixNodeKind | None = None
+    # None: no kind is sent (a segment's does not matter). A tip can be
+    # superseded (by a deeper commit under it) and is evicted first then; a
+    # checkpoint, a junction other requests branch from, is not.
+    kind: SnapshotKind | None = None
 
     @property
     def num_entries(self) -> int:
@@ -195,7 +195,9 @@ class MooncakePrefixIndex:
                         "tail_keys": n.tail_keys,
                         "aliases": n.aliases,
                         **({} if n.resumable else {"resumable": False}),
-                        **({"kind": n.kind} if self.sends_kind and n.kind else {}),
+                        **(
+                            {"kind": n.kind.value} if self.sends_kind and n.kind else {}
+                        ),
                     }
                     for n in nodes
                 ],

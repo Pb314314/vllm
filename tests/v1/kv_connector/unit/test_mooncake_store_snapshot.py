@@ -939,13 +939,15 @@ def _recording_store(put_rc=256):
     return store
 
 
-def _snapshot_worker(store=None, *, full_attention=False, attn_groups=(), windows=None):
+def _snapshot_worker(
+    store=None, *, full_attention=False, attn_groups=(), windows=None, group_ids=None
+):
     """Rank 0 over the send thread's stores, before its prefix index is
     attached: attention blocks of 4 tokens, Mamba blocks of 16, hash blocks
     of 4. Its per-key lookup reads the store. `attn_groups` replaces the
     attention group with `(block size, Store token database)` pairs and turns
     on partial hash hits; `windows` maps an attention group to its sliding
-    window."""
+    window; `group_ids` are the store groups' KV cache group ids."""
     store = store if store is not None else FakePrefixStore()
     thread = _make_partial_tail_send_thread(store)
     token_dbs = thread.token_databases
@@ -981,7 +983,7 @@ def _snapshot_worker(store=None, *, full_attention=False, attn_groups=(), window
     worker._prefix_index_enabled = True
     worker.hash_block_size = 4
     worker.coord = MooncakeStoreCoordinator(
-        groups, 16, 4, enable_partial_hash_hits=bool(attn_groups)
+        groups, 16, 4, enable_partial_hash_hits=bool(attn_groups), group_ids=group_ids
     )
     worker._kv_cache_groups = groups
     worker.token_dbs = token_dbs[: len(groups)]
@@ -1338,6 +1340,21 @@ def test_a_segmented_step_keeps_its_partial_tail_on_the_node():
         (node_id, [], states(44) + kv(44), True),
     ]
     assert _stat_statuses(worker, "prefix_commit") == ["ok"]
+
+
+@pytest.mark.parametrize("full_attention", [False, True])
+def test_nodes_key_members_by_their_kv_cache_group(full_attention):
+    """Members name KV cache groups (`KVKey.group_id`), which the worker maps
+    to its store groups: a store that skips KV cache groups (e.g. the QSA
+    ring) commits the same nodes."""
+    hashes = _hashes()
+    committed = []
+    for group_ids in (None, (1, 3)[: 1 if full_attention else 2]):
+        worker = _snapshot_worker(full_attention=full_attention, group_ids=group_ids)
+        _attach(worker, full_attention=full_attention)
+        _committed(worker, [16, 32], hashes, parent=None)
+        committed.append(worker.store.committed)
+    assert committed[0] and committed[1] == committed[0]
 
 
 @pytest.mark.parametrize("full_attention", [False, True])

@@ -69,6 +69,7 @@ class MooncakeStoreCoordinator:
         retention_interval: int | None = None,
         enable_partial_hash_hits: bool = False,
         num_hash_lookahead_tokens: int = 0,
+        group_ids: Sequence[int] | None = None,
     ) -> None:
         # Match core's alignment requirements for prefix-cacheable groups.
         assert all(
@@ -104,6 +105,7 @@ class MooncakeStoreCoordinator:
             scheduler_block_size,
             self.hit_alignment_tokens,
             retention_interval,
+            group_ids,
         )
 
     @classmethod
@@ -138,6 +140,7 @@ class MooncakeStoreCoordinator:
             enable_partial_hash_hits=(
                 alignment is not None and alignment < scheduler_block_size
             ),
+            group_ids=kv_cache_config.prefix_cacheable_group_ids,
         )
 
     def snapshot_layout(
