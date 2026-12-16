@@ -1446,9 +1446,9 @@ def test_repair_skips_a_snapshot_its_eviction_already_removed():
     scheduler.add_request(b)
     _step(scheduler)
     copy = scheduler.kv_cache_manager.coordinator.get_blocks(b.request_id)[0][7]
-    assert copy.block_hash == block.block_hash and copy.block_id not in index.owner
+    assert copy.block_hash == block.block_hash and not index.owner[copy.block_id]
     scheduler.kv_cache_manager.evict_blocks({block.block_id})
-    assert not nodes[128].alive and copy.block_id not in index.owner
+    assert not nodes[128].alive and not index.owner[copy.block_id]
     _drain(scheduler)
 
 
@@ -1548,7 +1548,8 @@ def test_free_count_is_block_mode_s(layout: str, dcp: int, pmu: int | None):
     index.make_room(pool.get_num_uncached_free_blocks(num_free) + 1)
     index.check()
     assert pool.get_num_free_blocks() == num_free
-    for block_id in list(index.owner)[:1]:
+    owned = [block_id for block_id, held in enumerate(index.owner) if held]
+    for block_id in owned[:1]:
         scheduler.kv_cache_manager.evict_blocks({block_id})
     index.check(quiescent=True)
     assert pool.get_num_free_blocks() == num_free
@@ -1628,7 +1629,7 @@ def test_reset_clears_the_index_only_when_the_pool_resets():
     index.check()
     _drain(scheduler)
     assert scheduler.reset_prefix_cache()
-    assert not index.nodes and not index.owner and not index.lru
+    assert not index.nodes and not any(index.owner) and not index.lru
     assert not _hashed(scheduler)
     _run(scheduler, _request(prompt))
     assert _hit(scheduler, prompt) == 48
