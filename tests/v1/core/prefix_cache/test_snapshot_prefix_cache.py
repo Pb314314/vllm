@@ -1283,6 +1283,50 @@ def test_commit_stops_at_the_last_adopted_snapshot(monkeypatch):
     assert _hit(scheduler, tokens + [1]) == 32
 
 
+def test_copies_past_a_truncated_hit_are_uncached_on_release():
+    """FA + Mamba: a 64-token hit cut to 48 and a 16-token connector load,
+    then chunks of 16 that extend the snapshot at 64. The request's own copy
+    of block (48, 64] is a duplicate no snapshot holds, so its release
+    uncaches it before the blocks are freed (PP's deferred free). Evicting
+    the snapshot's copy in that window drops 64 and what extends it, as
+    block mode."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=200)
+    manager = scheduler.kv_cache_manager
+    index = _index(scheduler)
+    prompt = list(range(65))
+    _run(scheduler, _request(prompt))
+    tokens = prompt + list(range(100, 140))
+    request = _request(tokens)
+    blocks, num_hit, _ = manager.get_computed_blocks(request)
+    assert num_hit == 64
+    hit_node = index.nodes[request.block_hashes[64 // BS - 1]]
+    blocks = manager.truncate_computed_blocks(blocks, 48)
+    _allocate(
+        scheduler,
+        request,
+        16,
+        num_new_computed_tokens=48,
+        new_computed_blocks=blocks,
+        num_external_computed_tokens=16,
+    )
+    while request.num_computed_tokens < request.num_tokens:
+        _allocate(
+            scheduler,
+            request,
+            min(16, request.num_tokens - request.num_computed_tokens),
+        )
+    copy = manager.get_blocks(request.request_id).blocks[0][48 // BS]
+    assert copy is not hit_node.blocks[0][-1]
+    request.status = RequestStatus.FINISHED_STOPPED
+    freed = manager.pop_blocks_for_free(request)
+    assert copy.block_hash is None
+    manager.evict_blocks({hit_node.blocks[0][-1].block_id})
+    assert not hit_node.alive
+    manager.block_pool.free_blocks(freed)
+    index.check(quiescent=True)
+    assert _hit(scheduler, tokens + [1]) == 0
+
+
 # Duplicates and repair.
 
 

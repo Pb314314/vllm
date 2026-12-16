@@ -924,12 +924,14 @@ class SnapshotIndex:
                     continue
                 if tip is None and rs.num_hit:
                     # A truncated hit: extend the deepest snapshot on the
-                    # request's path, whose blocks other requests hold.
+                    # request's path, whose blocks other requests hold. The
+                    # request's blocks from its hit to there are copies.
                     found = self._deepest_on_path(request.block_hashes, p)
                     if found is not None:
                         anchor = self._cut(*found)
                         self._move_pin(rs, anchor)
                         tip, pos0 = anchor, anchor.position
+                        rs.first_dup = min(rs.first_dup, rs.num_hit)
                 end = p
                 while (
                     self.dense
