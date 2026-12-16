@@ -519,8 +519,8 @@ def _pop_uncached(scheduler: Scheduler) -> list:
 
 
 def test_hybrid_victim_with_children_drops_only_its_state():
-    """Chain N1 -> N2, N1 older. One block: N1 becomes KV-only (its KV backs
-    N2). One more: N2 is freed and the free cascades to N1."""
+    """Chain N1 -> N2, N1 superseded. One block: N1 becomes KV-only (its KV
+    backs N2). One more: N2 is freed and the free cascades to N1."""
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=32)
     pool = scheduler.kv_cache_manager.block_pool
     index = _index(scheduler)
@@ -529,7 +529,7 @@ def test_hybrid_victim_with_children_drops_only_its_state():
     _run(scheduler, _request(prompt))
     n1, n2 = sorted(index.nodes.values(), key=lambda n: n.position)
     assert (n1.position, n2.position, n2.parent) == (32, 64, n1)
-    assert list(index.lru) == [n1, n2]
+    assert (list(index.deprioritized), list(index.lru)) == ([n1], [n2])
     assert n1.state is not None
     (state,) = n1.state
 
@@ -638,8 +638,9 @@ def test_request_ending_inside_the_tree_refreshes_its_prefix(mode: str):
 def test_hybrid_state_is_ranked_by_its_own_uses():
     """Victim order vector (hybrid): a state is touched only when a request
     lets go of it, as block mode refreshes only the state blocks a request
-    held. The system prompt state `s`, used once and then only passed through by later
-    turns, goes first; each session's states follow by their own last use."""
+    held. Superseded states (`a1`, `b1`, `c1`) go first, then the system
+    prompt state `s` (a fork), used once and then only passed through by
+    later turns; each session's tip follows by its own last use."""
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
     index = _index(scheduler)
     system = list(range(32))
@@ -654,9 +655,10 @@ def test_hybrid_state_is_ranked_by_its_own_uses():
     (s,) = (n for n in index.nodes.values() if n.parent is None)
     assert s.position == 32 and len(s.children) == 3
     labels[s] = "s"
-    assert [labels[n] for n in index.lru] == ["s", "a1", "a2", "b1", "b2", "c1", "c2"]
+    assert [labels[n] for n in index.deprioritized] == ["a1", "b1", "c1"]
+    assert [labels[n] for n in index.lru] == ["s", "a2", "b2", "c2"]
     order = _eviction_order(scheduler, labels)
-    assert order == ["s", "a1", "a2", "b1", "b2", "c1", "c2"]
+    assert order == ["a1", "b1", "c1", "s", "a2", "b2", "c2"]
 
 
 def _eviction_order(scheduler: Scheduler, labels: dict[SnapshotNode, str]) -> list[str]:
@@ -689,11 +691,10 @@ def _turn(scheduler: Scheduler, tokens: list[int]) -> SnapshotNode:
 
 @pytest.mark.parametrize("layout", ["mamba", "full", "swa"])
 def test_superseded_turn_goes_first(layout: str):
-    """Block mode's hybrid rule (`MambaManager._deprioritize_superseded_state`): a
-    finished turn keeps its state and the one it resumed from (a fallback);
-    the state before goes ahead of every other victim, here an older session
-    `b`, first superseded first. Without a Mamba group, as in block mode, no
-    snapshot goes ahead of LRU order."""
+    """The store's superseded rule (Mooncake PR6): a state with one child goes
+    ahead of every other victim, here an older session `b`, least recently
+    used first; no fallback is kept. Without a Mamba group, as in block mode,
+    no snapshot goes ahead of LRU order."""
     extra = {"mamba": [_mamba_group()], "full": [], "swa": [_swa_group()]}[layout]
     groups = [_fa_group(), *extra]
     scheduler = _scheduler(groups, num_blocks=48)
@@ -704,12 +705,12 @@ def test_superseded_turn_goes_first(layout: str):
             node = _turn(scheduler, list(range(base, base + end)))
             labels[node] = f"{name}{turn + 1}"
     if layout != "mamba":
-        assert not index.deprioritized and not index.tips
+        assert not index.deprioritized
     order = _eviction_order(scheduler, labels)
     assert (
         order
         == {
-            "mamba": ["a1", "c1", "b", "a2", "a3", "c2", "c3"],
+            "mamba": ["a1", "a2", "c1", "c2", "b", "a3", "c3"],
             "full": ["b", "a3", "a2", "a1", "c3", "c2", "c1"],
             "swa": ["b", "a3", "a2", "a1", "c3", "c2", "c1"],
         }[layout]
@@ -718,7 +719,8 @@ def test_superseded_turn_goes_first(layout: str):
 
 def test_fork_point_is_not_deprioritized():
     """A state two requests resumed from (a fork, `a1` -> `x2`, `y2`) stays in
-    LRU order when a branch moves on (`x3`), as in block mode."""
+    LRU order when a branch moves on (`x3`); the branch state it supersedes
+    (`x2`) goes first."""
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
     index = _index(scheduler)
     a = list(range(32))
@@ -728,34 +730,79 @@ def test_fork_point_is_not_deprioritized():
     labels[_turn(scheduler, x[:53])] = "x2"
     labels[_turn(scheduler, a + [2] * 21)] = "y2"
     labels[_turn(scheduler, x)] = "x3"
-    assert not index.deprioritized
-    assert _eviction_order(scheduler, labels) == ["b", "a1", "y2", "x2", "x3"]
+    assert [labels[n] for n in index.deprioritized] == ["x2"]
+    assert _eviction_order(scheduler, labels) == ["x2", "b", "a1", "y2", "x3"]
 
 
 @pytest.mark.parametrize("preempted", [False, True])
-def test_unfinished_turn_supersedes_nothing(preempted: bool):
-    """Only a finished request moves the tip chain, as in block mode: a third
-    turn that is aborted or preempted after its prefill deprioritizes
-    nothing."""
+def test_unfinished_turn_supersedes_too(preempted: bool):
+    """Unlike block mode, whose rule moves only on a finished request, the
+    superseded rule is structural, as in the store: a third turn aborted or
+    preempted after its prefill supersedes the state it resumed from, and its
+    own state stays in LRU order."""
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
     index = _index(scheduler)
     a = list(range(69))
     _turn(scheduler, a[:37])
     _turn(scheduler, a[:53])
-    tips = dict(index.tips)
     request = _request(a, max_tokens=8)
     scheduler.add_request(request)
     _step(scheduler)
     (tip,) = [n for n in index.nodes.values() if n.pins]
     assert tip.position == 64
+    assert [n.position for n in index.deprioritized] == [32, 48]
     if preempted:
         scheduler.running.remove(request)
         scheduler._preempt_request(request, 0.0)
     else:
         scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     index.check()
-    assert index.tips == tips and not index.deprioritized
+    assert [n.position for n in index.deprioritized] == [32, 48]
+    assert list(index.lru) == [tip]
     _drain(scheduler)
+
+
+def test_superseded_needs_one_continuing_child():
+    """A state is superseded once exactly one child continues its chain. A
+    finished request's KV-only tail does not (R0's 64 stays in LRU order); a
+    state saved at that tail does (64 goes first). A shared-prefix junction
+    (R1's 80) is never superseded."""
+    scheduler = _scheduler(
+        LAYOUTS["mamba32"](), num_blocks=400, mamba_shared_prefix_checkpoint=True
+    )
+    index = _index(scheduler)
+    history = list(range(1000, 1078))
+    _run(scheduler, _request(history, max_tokens=4))
+    n64, tail = sorted(index.nodes.values(), key=lambda n: n.position)
+    assert (n64.position, tail.position, tail.parent) == (64, 80, n64)
+    assert tail.state is None
+    assert not index.deprioritized and n64 in index.lru
+    history += [7] * 3
+    r1 = _request(history + list(range(2000, 2038)))
+    _run(scheduler, r1)
+    assert r1.shared_prefix_boundary == 80
+    assert tail.junction and tail.state is not None and len(tail.children) == 1
+    assert list(index.deprioritized) == [n64] and tail in index.lru
+
+
+def test_superseded_follows_the_children():
+    """Losing a child refiles a state at its place by last use: a fork left
+    with one branch goes first, a superseded state left with none (here its
+    tip lost, as `on_uncached` drops it) returns to LRU order."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    index = _index(scheduler)
+    a = list(range(32))
+    a1 = _turn(scheduler, a + [1] * 5)
+    x2 = _turn(scheduler, a + [2] * 21)
+    y2 = _turn(scheduler, a + [3] * 21)
+    b = _turn(scheduler, list(range(5000, 5037)))
+    assert list(index.lru) == [x2, a1, y2, b] and not index.deprioritized
+    index._remove(x2)
+    index.check()
+    assert list(index.deprioritized) == [a1] and list(index.lru) == [y2, b]
+    index._remove(y2)
+    index.check()
+    assert not index.deprioritized and list(index.lru) == [a1, b]
 
 
 # Matches equal block mode's finder on the same pool.

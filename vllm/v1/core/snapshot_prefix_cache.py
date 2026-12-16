@@ -56,10 +56,9 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SingleTypeKVCacheManager,
     SlidingWindowManager,
-    supersede_tip,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
-from vllm.v1.request import Request, RequestStatus
+from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -106,6 +105,7 @@ class SnapshotNode:
         "pins",
         "alive",
         "last_use",
+        "junction",
     )
 
     def __init__(
@@ -140,6 +140,9 @@ class SnapshotNode:
         # Clock value of the last touch: a full-attention release through
         # it, or its unpin.
         self.last_use = 0
+        # A shared-prefix junction a request saved a state at: other branches
+        # resume from it, so it is never superseded (sticky).
+        self.junction = False
         gc_untrack(self)
 
     def chain(self) -> list["SnapshotNode"]:
@@ -236,10 +239,9 @@ class SnapshotIndex:
         self.owner: dict[int, list[tuple[SnapshotNode, int]]] = {}
         # Eviction candidates, least recently used first (by `last_use`).
         self.lru: OrderedDict[SnapshotNode, None] = OrderedDict()
-        # Hybrid: superseded candidates, evicted before `lru` in FIFO order.
+        # Hybrid: superseded candidates (`_superseded`), evicted before `lru`,
+        # least recently used first.
         self.deprioritized: OrderedDict[SnapshotNode, None] = OrderedDict()
-        # Hybrid tip chains by key, as `MambaManager._tips`.
-        self.tips: dict[BlockHash, BlockHash | None] = {}
         self.clock = 0
         self.reqs: dict[str, _ReqState] = {}
         # Keys `_cover` added in this step: their block's KV is written by
@@ -352,6 +354,40 @@ class SnapshotIndex:
             # A KV-only leaf is a finished request's tail (`keep_tail`).
             return node.state is not None or not node.children
         return not node.children
+
+    @staticmethod
+    def _deeper(node: SnapshotNode) -> bool:
+        """Whether `node` continues its parent's chain: it has a state, a
+        child, or a running request. Not a finished request's KV-only tail
+        (`keep_tail`)."""
+        return node.state is not None or bool(node.children) or node.pins > 0
+
+    def _superseded(self, node: SnapshotNode) -> bool:
+        """The store's superseded rule (Mooncake PR6) on a Mamba state: exactly
+        one child continues its chain. A tip (none), a fork (two or more) and a
+        shared-prefix junction are not superseded."""
+        if not self.pending_group_ids or node.state is None or node.junction:
+            return False
+        nodes = self.nodes
+        return sum(self._deeper(nodes[key]) for key in node.children) == 1
+
+    def _file(self, node: SnapshotNode) -> None:
+        """Make the candidate `node` (touched) a victim in its queue."""
+        if self._superseded(node):
+            self.deprioritized[node] = None
+        else:
+            self.lru[node] = None
+
+    def _refile(self, node: SnapshotNode) -> None:
+        """Move the candidate `node` to its queue at its place by `last_use`
+        after its children changed."""
+        if node in self.lru:
+            if self._superseded(node):
+                self.lru.pop(node)
+                self._insert_lru(node, self.deprioritized)
+        elif node in self.deprioritized and not self._superseded(node):
+            self.deprioritized.pop(node)
+            self._insert_lru(node, self.lru)
 
     def _resumable(self, node: SnapshotNode | None) -> bool:
         return node is not None and (not self.hybrid or node.state is not None)
@@ -561,6 +597,9 @@ class SnapshotIndex:
         node.pins += 1
         self._pop_candidate(node)
         rs.tip = node
+        if node.parent is not None:
+            # A KV-only tail a request pins now continues its parent.
+            self._refile(node.parent)
         if old is not None:
             self._unpin(old)
 
@@ -582,7 +621,7 @@ class SnapshotIndex:
             self._remove(node)
         elif self.eligible(node):
             self._touch(node)
-            self.lru[node] = None
+            self._file(node)
 
     def _take_states(
         self, request: Request
@@ -714,6 +753,7 @@ class SnapshotIndex:
         # Full attention pins only the last node: each node of its dense chain
         # is the parent of the next, so unpinning it on the way changes nothing.
         tip = rs.tip
+        junction = round_down(request.shared_prefix_boundary, g)
         for p in positions:
             key = self._key(request.block_hashes, p)
             node = self.nodes.get(key)
@@ -740,6 +780,7 @@ class SnapshotIndex:
                     # A leaf passed on the way gets a child or the pin.
                     self._pop_candidate(node)
             if self.hybrid:
+                node.junction |= p == junction
                 self._move_pin(rs, node)
             tip, pos0 = node, p
         if tip is not None:
@@ -900,8 +941,6 @@ class SnapshotIndex:
         rs = self.reqs.pop(request.request_id, None)
         if rs is None:
             return
-        if self.pending_group_ids:
-            self._deprioritize_superseded_state(request, rs)
         if rs.tip is None:
             return
         if rs.tip.alive and not self.hybrid:
@@ -914,54 +953,24 @@ class SnapshotIndex:
             self.clock = clock
         self._unpin(rs.tip)
 
-    def _deprioritize_superseded_state(self, request: Request, rs: _ReqState) -> None:
-        """`MambaManager._deprioritize_superseded_state` on snapshot keys: a
-        finished request keeps its tip and the tip it resumed from (its
-        fallback), and the snapshot that one resumed from is evicted first. A
-        shared-prefix junction and a snapshot resumed from twice (a fork) stay
-        in LRU order."""
-        if request.status not in (
-            RequestStatus.FINISHED_STOPPED,
-            RequestStatus.FINISHED_LENGTH_CAPPED,
-            RequestStatus.FINISHED_REPETITION,
-        ):
-            return
-        tips = self.tips
-        hashes = request.block_hashes
-        junction = round_down(request.shared_prefix_boundary, self.g)
-        junction_key = None
-        if 0 < junction <= len(hashes) * self.hash_block_size:
-            junction_key = self._key(hashes, junction)
-            tips.pop(junction_key, None)
-        hit = self._key(hashes, rs.num_hit) if rs.num_hit else None
-        tip = rs.tip.key if rs.tip is not None else None
-        if tip is None or tip in (hit, junction_key):
-            return
-
-        if (
-            (prev := supersede_tip(tips, hit, tip)) is not None
-            and (node := self.nodes.get(prev)) is not None
-            and self.eligible(node)
-        ):
-            self._pop_candidate(node)
-            self.deprioritized[node] = None
-
-        if len(tips) > self.pool.num_gpu_blocks:
-            self.tips = {
-                k: v for k, v in tips.items() if self._resumable(self.nodes.get(k))
-            }
-
-    def _insert_lru(self, node: SnapshotNode) -> None:
-        """Make `node` a candidate at its place by `last_use`."""
+    def _insert_lru(
+        self,
+        node: SnapshotNode,
+        queue: "OrderedDict[SnapshotNode, None] | None" = None,
+    ) -> None:
+        """Make `node` a candidate at its place by `last_use` in `queue`
+        (default `lru`)."""
+        if queue is None:
+            queue = self.lru
         older = []
-        for n in self.lru:
+        for n in queue:
             if n.last_use > node.last_use:
                 break
             older.append(n)
-        self.lru[node] = None
-        self.lru.move_to_end(node, last=False)
+        queue[node] = None
+        queue.move_to_end(node, last=False)
         for n in reversed(older):
-            self.lru.move_to_end(n, last=False)
+            queue.move_to_end(n, last=False)
 
     # Eviction.
 
@@ -1042,6 +1051,7 @@ class SnapshotIndex:
         parent = node.parent
         while parent is not None and parent.alive:
             parent.children.remove(node.key)
+            self._refile(parent)
             if parent.children or parent.pins or parent.state is not None:
                 break
             if not self.hybrid:
@@ -1121,7 +1131,6 @@ class SnapshotIndex:
         self.owner.clear()
         self.lru.clear()
         self.deprioritized.clear()
-        self.tips.clear()
         self.reqs.clear()
         self.pending_states.clear()
 
@@ -1195,10 +1204,13 @@ class SnapshotIndex:
             for node, _ in entries:
                 assert node.alive and self.nodes[node.key] is node
                 assert any(b.block_id == block_id for b in node.all_blocks())
-        assert self.pending_group_ids or not (self.deprioritized or self.tips)
+        assert self.pending_group_ids or not self.deprioritized
         assert all(node.alive for node in (*self.lru, *self.deprioritized))
-        uses = [node.last_use for node in self.lru]
-        assert uses == sorted(uses), "LRU out of recency order"
+        for queue in (self.lru, self.deprioritized):
+            uses = [node.last_use for node in queue]
+            assert uses == sorted(uses), "LRU out of recency order"
+        for node in (*self.lru, *self.deprioritized):
+            assert (node in self.deprioritized) == self._superseded(node)
         pins: dict[SnapshotNode, int] = {}
         for rs in self.reqs.values():
             if rs.tip is not None:
