@@ -477,10 +477,12 @@ steps:
   timeout_in_minutes: 15
   source_file_dependencies:
     - vllm/distributed/kv_transfer/kv_connector/store/
+    - tests/v1/kv_connector/store/
   device: cpu-small
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/v1/kv_connector/unit/test_store_load_planner.py
+    - pytest -v -s tests/v1/kv_connector/store
 
 - label: ":nvidia: (H200 MIG 18GB) Extract Hidden States Integration"
   key: extract-hidden-states-integration
