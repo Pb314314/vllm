@@ -638,9 +638,10 @@ def test_request_ending_inside_the_tree_refreshes_its_prefix(mode: str):
 def test_hybrid_state_is_ranked_by_its_own_uses():
     """Victim order vector (hybrid): a state is touched only when a request
     lets go of it, as block mode refreshes only the state blocks a request
-    held. Superseded states (`a1`, `b1`, `c1`) go first, then the system
-    prompt state `s` (a fork), used once and then only passed through by
-    later turns; each session's tip follows by its own last use."""
+    held. Superseded states (`a1`, `b1`, `c1`) go first; each session's tip
+    follows by its own last use. The system prompt state `s`, used once and
+    then only passed through by later turns, is a fork (three sessions resume
+    from it): it is not a candidate until one session is left."""
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
     index = _index(scheduler)
     system = list(range(32))
@@ -656,9 +657,9 @@ def test_hybrid_state_is_ranked_by_its_own_uses():
     assert s.position == 32 and len(s.children) == 3
     labels[s] = "s"
     assert [labels[n] for n in index.deprioritized] == ["a1", "b1", "c1"]
-    assert [labels[n] for n in index.lru] == ["s", "a2", "b2", "c2"]
+    assert [labels[n] for n in index.lru] == ["a2", "b2", "c2"]
     order = _eviction_order(scheduler, labels)
-    assert order == ["a1", "b1", "c1", "s", "a2", "b2", "c2"]
+    assert order == ["a1", "b1", "c1", "a2", "b2", "s", "c2"]
 
 
 def _eviction_order(scheduler: Scheduler, labels: dict[SnapshotNode, str]) -> list[str]:
@@ -718,8 +719,8 @@ def test_superseded_turn_goes_first(layout: str):
 
 
 def test_fork_point_is_not_deprioritized():
-    """A state two requests resumed from (a fork, `a1` -> `x2`, `y2`) stays in
-    LRU order when a branch moves on (`x3`); the branch state it supersedes
+    """A state two requests resumed from (a fork, `a1` -> `x2`, `y2`) is not
+    a candidate while both branches live; the branch state it supersedes
     (`x2`) goes first."""
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
     index = _index(scheduler)
@@ -731,7 +732,98 @@ def test_fork_point_is_not_deprioritized():
     labels[_turn(scheduler, a + [2] * 21)] = "y2"
     labels[_turn(scheduler, x)] = "x3"
     assert [labels[n] for n in index.deprioritized] == ["x2"]
-    assert _eviction_order(scheduler, labels) == ["x2", "b", "a1", "y2", "x3"]
+    assert _eviction_order(scheduler, labels) == ["x2", "b", "y2", "a1", "x3"]
+
+
+def _fork_with_branches(
+    scheduler: Scheduler, num_branches: int
+) -> tuple[SnapshotNode, list[SnapshotNode]]:
+    """A state at 32 (`f`) and `num_branches` turns resumed from it, each
+    with its own state at 48."""
+    a = list(range(32))
+    f = _turn(scheduler, a + [1] * 5)
+    branches = [_turn(scheduler, a + [100 + i] * 21) for i in range(num_branches)]
+    assert all(n.parent is f for n in branches) and f.position == 32
+    return f, branches
+
+
+def test_fork_outlives_its_branches():
+    """A fork (`f` -> `x`, `y`, `z`) is not a candidate while two branches
+    are left, as #73790 keeps a checkpoint with several children: `f`, used
+    before all three, keeps its state while `z` and `x` are evicted."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    f, (x, y, z) = _fork_with_branches(scheduler, 3)
+    a = list(range(32))
+    assert _turn(scheduler, a + [100] * 21) is x
+    assert _turn(scheduler, a + [101] * 21) is y
+    labels = {f: "f", x: "x", y: "y", z: "z"}
+    assert _eviction_order(scheduler, labels) == ["z", "x", "f", "y"]
+
+
+def test_fork_left_with_one_branch_is_most_recent():
+    """A fork that drops to one branch becomes a candidate again as the most
+    recent one, as #73790 re-queues it: after `x` is evicted, `f` is used
+    after `b`, a session used after every use of `f`. Its one branch `y`
+    continues it, so it is superseded."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    pool = scheduler.kv_cache_manager.block_pool
+    index = _index(scheduler)
+    f, (x, y) = _fork_with_branches(scheduler, 2)
+    b = _turn(scheduler, list(range(5000, 5037)))
+    assert f.last_use < b.last_use
+    held = _pop_uncached(scheduler)
+    while x.alive:
+        held += pool.get_new_blocks(1)
+        index.check()
+    assert f.state is not None and list(index.lru) == [y, b]
+    assert list(index.deprioritized) == [f] and f.last_use > b.last_use
+    pool.free_blocks(held)
+    index.check(quiescent=True)
+
+
+def test_fork_is_reclaimed_when_nothing_else_frees_a_block():
+    """When only forks are idle (here `f`: running requests hold its
+    branches `x` and `y`), the index still makes room by dropping their
+    states, least recently used first, as it does without forks."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    pool = scheduler.kv_cache_manager.block_pool
+    index = _index(scheduler)
+    f, branches = _fork_with_branches(scheduler, 2)
+    a = list(range(32))
+    for i in range(2):
+        scheduler.add_request(_request(a + [100 + i] * 21 + [9], max_tokens=20))
+    _step(scheduler)
+    assert all(n.pins for n in branches) and not f.pins
+    assert set(index.lru) | set(index.deprioritized) <= {f}
+    num_free = pool.get_num_free_blocks()
+    index.make_room(num_free)
+    index.check()
+    assert pool.get_num_uncached_free_blocks(num_free) == num_free
+    assert f.state is None and all(n.state is not None for n in branches)
+    _drain(scheduler)
+
+
+def test_fork_with_a_running_branch_is_not_deprioritized():
+    """Block mode's superseded rule evicts first the state two turns behind
+    a finished turn (`p` for `r`), unless the tip chains saw it shared. `c`,
+    still running, resumed from `p` too: `p` is a fork in the index and is
+    not deprioritized, so `c`'s next turn can resume there."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    index = _index(scheduler)
+    a = list(range(69))
+    p = _turn(scheduler, a[:37])
+    q = _turn(scheduler, a[:53])
+    c = _request(a[:32] + [5] * 21, max_tokens=30)
+    scheduler.add_request(c)
+    _step(scheduler)
+    assert len(p.children) == 2 and q.parent is p
+    r = _request(a)
+    scheduler.add_request(r)
+    while r.request_id in scheduler.requests:
+        _step(scheduler)
+    assert c.request_id in scheduler.requests
+    assert p not in index.deprioritized and p.state is not None
+    _drain(scheduler)
 
 
 @pytest.mark.parametrize("preempted", [False, True])
@@ -787,8 +879,8 @@ def test_superseded_needs_one_continuing_child():
 
 def test_superseded_follows_the_children():
     """Losing a child refiles a state at its place by last use: a fork left
-    with one branch goes first, a superseded state left with none (here its
-    tip lost, as `on_uncached` drops it) returns to LRU order."""
+    with one branch goes first (used now), a superseded state left with none
+    (here its tip lost, as `on_uncached` drops it) returns to LRU order."""
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
     index = _index(scheduler)
     a = list(range(32))
@@ -796,13 +888,14 @@ def test_superseded_follows_the_children():
     x2 = _turn(scheduler, a + [2] * 21)
     y2 = _turn(scheduler, a + [3] * 21)
     b = _turn(scheduler, list(range(5000, 5037)))
-    assert list(index.lru) == [x2, a1, y2, b] and not index.deprioritized
+    assert list(index.lru) == [x2, y2, b] and list(index.forks) == [a1]
+    assert not index.deprioritized
     index._remove(x2)
     index.check()
     assert list(index.deprioritized) == [a1] and list(index.lru) == [y2, b]
     index._remove(y2)
     index.check()
-    assert not index.deprioritized and list(index.lru) == [a1, b]
+    assert not index.deprioritized and list(index.lru) == [b, a1]
 
 
 def _nodes(index) -> dict[int, SnapshotNode]:
@@ -856,10 +949,12 @@ def test_continued_decode_state_supersedes_its_parent(past: str):
 
 
 def test_dropped_decode_states_stay_tips():
-    """Three turns that each drop the previous output: each prompt state is
-    superseded by the next turn's (32 by 64, 64 by 96), as in the store. The
-    decode-crossed states (48, 80) are leaves no request continued, so they
-    are tips, evicted in LRU order like any other tip."""
+    """Three turns that each drop the previous output. The decode-crossed
+    states (48, 80) are leaves no request continued, so they are tips,
+    evicted in LRU order like any other tip. Each prompt state (32, 64) is a
+    fork (its decode-crossed state and the next turn's), so it is not a
+    candidate until that tip goes; then the next turn's state supersedes it
+    (32 by 64, 64 by 96), as in the store."""
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
     index = _index(scheduler)
     t1 = list(range(37))
@@ -871,10 +966,11 @@ def test_dropped_decode_states_stay_tips():
     nodes = _nodes(index)
     assert sorted(nodes) == [32, 48, 64, 80, 96]
     assert nodes[80].parent is nodes[64] and nodes[96].parent is nodes[64]
-    assert [n.position for n in index.deprioritized] == [32, 64]
+    assert not index.deprioritized
+    assert [n.position for n in index.forks] == [32, 64]
     assert [n.position for n in index.lru] == [48, 80, 96]
     labels = {n: str(p) for p, n in nodes.items()}
-    assert _eviction_order(scheduler, labels) == ["32", "64", "48", "80", "96"]
+    assert _eviction_order(scheduler, labels) == ["48", "32", "80", "64", "96"]
 
 
 # Matches equal block mode's finder on the same pool.
