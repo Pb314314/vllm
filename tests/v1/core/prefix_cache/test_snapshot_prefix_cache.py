@@ -826,6 +826,59 @@ def test_fork_with_a_running_branch_is_not_deprioritized():
     _drain(scheduler)
 
 
+def _turn_with_decode_state(
+    scheduler: Scheduler,
+) -> tuple[list[int], SnapshotNode, SnapshotNode, SnapshotNode]:
+    """Turn 1 decodes past a block: its prompt-end state `p` (32) gets a
+    decode-crossed state `d` (48). Turn 2 drops the output and resumes from
+    `p` with a new message, saving `n` (48), as agentic replays do."""
+    index = _index(scheduler)
+    a = list(range(37))
+    request = _request(a, max_tokens=20)
+    _run(scheduler, request)
+    p = index.nodes[request.block_hashes[1]]
+    (d,) = [index.nodes[key] for key in p.children]
+    n = _turn(scheduler, a + list(range(9000, 9020)))
+    assert d.position == n.position == 48 and n.parent is p
+    assert d.provisional and not n.provisional
+    return a, p, d, n
+
+
+def test_decode_state_does_not_make_a_fork():
+    """A prompt-end state `p` with its turn's decode-crossed state `d` (no
+    request continued it) and the next turn `n` has one continuing branch:
+    it is no fork but superseded, so it goes first."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    index = _index(scheduler)
+    _, p, d, n = _turn_with_decode_state(scheduler)
+    b = _turn(scheduler, list(range(5000, 5037)))
+    assert p not in index.forks and list(index.deprioritized) == [p]
+    labels = {p: "p", d: "d", n: "n", b: "b"}
+    assert _eviction_order(scheduler, labels) == ["p", "d", "n", "b"]
+
+
+@pytest.mark.parametrize("branch", ["prompt", "decode"])
+def test_two_continuing_branches_make_a_fork(branch: str):
+    """The prompt-end state `p` becomes a fork once a second branch
+    continues it: another turn `m` resumed from it, or a turn `m` that kept
+    the output and continued the decode-crossed state `d` (`p` is idle then,
+    and leaves `lru`). It is not a candidate until `n` goes; then its one
+    branch left supersedes it, and it goes ahead of `m` and `b`."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    index = _index(scheduler)
+    a, p, d, n = _turn_with_decode_state(scheduler)
+    if branch == "prompt":
+        tokens = a + list(range(9100, 9120))
+    else:
+        tokens = a + [7] * 11 + list(range(9100, 9120))
+    m = _turn(scheduler, tokens)
+    assert m.parent is (p if branch == "prompt" else d)
+    assert d.provisional == (branch == "prompt") and p in index.forks
+    b = _turn(scheduler, list(range(5000, 5037)))
+    labels = {p: "p", d: "d", n: "n", m: "m", b: "b"}
+    assert _eviction_order(scheduler, labels) == ["d", "n", "p", "m", "b"]
+
+
 @pytest.mark.parametrize("preempted", [False, True])
 def test_unfinished_turn_supersedes_too(preempted: bool):
     """Unlike block mode, whose rule moves only on a finished request, the
@@ -949,12 +1002,11 @@ def test_continued_decode_state_supersedes_its_parent(past: str):
 
 
 def test_dropped_decode_states_stay_tips():
-    """Three turns that each drop the previous output. The decode-crossed
-    states (48, 80) are leaves no request continued, so they are tips,
-    evicted in LRU order like any other tip. Each prompt state (32, 64) is a
-    fork (its decode-crossed state and the next turn's), so it is not a
-    candidate until that tip goes; then the next turn's state supersedes it
-    (32 by 64, 64 by 96), as in the store."""
+    """Three turns that each drop the previous output: each prompt state is
+    superseded by the next turn's (32 by 64, 64 by 96), as in the store. Its
+    decode-crossed state (48, 80) does not continue it, so it is no fork.
+    The decode-crossed states are leaves no request continued, so they are
+    tips, evicted in LRU order like any other tip."""
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
     index = _index(scheduler)
     t1 = list(range(37))
@@ -966,11 +1018,11 @@ def test_dropped_decode_states_stay_tips():
     nodes = _nodes(index)
     assert sorted(nodes) == [32, 48, 64, 80, 96]
     assert nodes[80].parent is nodes[64] and nodes[96].parent is nodes[64]
-    assert not index.deprioritized
-    assert [n.position for n in index.forks] == [32, 64]
+    assert [n.position for n in index.deprioritized] == [32, 64]
+    assert not index.forks
     assert [n.position for n in index.lru] == [48, 80, 96]
     labels = {n: str(p) for p, n in nodes.items()}
-    assert _eviction_order(scheduler, labels) == ["48", "32", "80", "64", "96"]
+    assert _eviction_order(scheduler, labels) == ["32", "64", "48", "80", "96"]
 
 
 # Matches equal block mode's finder on the same pool.

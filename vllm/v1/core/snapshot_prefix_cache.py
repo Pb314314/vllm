@@ -10,8 +10,8 @@ state) needs only its window ending at `p`. The index keeps one node per
 snapshot, holding the prefix blocks it adds to its parent and its windows.
 A node is keyed by the request's block hash at its position, so a request
 matches the deepest node among its own block hashes. Eviction is by
-snapshot: LRU over nodes, leaves first; a hybrid state with two or more
-children (a fork) goes only when nothing else frees a block. Nodes hold no
+snapshot: LRU over nodes, leaves first; a hybrid state two or more branches
+continue (a fork) goes only when nothing else frees a block. Nodes hold no
 block references; idle snapshot blocks stay free at `ref_cnt == 0`, and a
 victim's blocks are uncached and moved to the head of the free queue right
 before the pool hands blocks out.
@@ -248,8 +248,9 @@ class SnapshotIndex:
         # Hybrid: superseded candidates (`_superseded`), evicted before `lru`,
         # least recently used first.
         self.deprioritized: OrderedDict[SnapshotNode, None] = OrderedDict()
-        # Hybrid: idle states with two or more children (forks), evicted
-        # only when no candidate frees a block, least recently used first.
+        # Hybrid: idle states two or more children continue (`_fork`),
+        # evicted only when no candidate frees a block, least recently used
+        # first.
         self.forks: OrderedDict[SnapshotNode, None] = OrderedDict()
         self.clock = 0
         self.reqs: dict[str, _ReqState] = {}
@@ -362,8 +363,7 @@ class SnapshotIndex:
         if self.hybrid:
             # A KV-only leaf is a finished request's tail (`keep_tail`).
             return not node.children or (
-                node.state is not None
-                and (len(node.children) == 1 or not self.pending_group_ids)
+                node.state is not None and not self._fork(node)
             )
         return not node.children
 
@@ -408,9 +408,18 @@ class SnapshotIndex:
             self.lru[node] = None
 
     def _refile(self, node: SnapshotNode) -> None:
-        """Move the candidate `node` to its queue at its place by `last_use`
-        after its children changed."""
-        if node in self.lru:
+        """Move the idle `node` to its queue at its place by `last_use`
+        after its children changed; a fork left with one branch is the most
+        recent candidate."""
+        if node in self.forks:
+            if not self._fork(node):
+                del self.forks[node]
+                self._touch(node)
+                self._file(node)
+        elif (node in self.lru or node in self.deprioritized) and self._fork(node):
+            self._pop_candidate(node)
+            self._insert_lru(node, self.forks)
+        elif node in self.lru:
             if self._superseded(node):
                 self.lru.pop(node)
                 self._insert_lru(node, self.deprioritized)
@@ -419,14 +428,17 @@ class SnapshotIndex:
             self._insert_lru(node, self.lru)
 
     def _fork(self, node: SnapshotNode) -> bool:
-        """An idle recurrent state two or more branches resume from: it
-        leaves `lru` until one branch is left."""
+        """An idle recurrent state two or more children continue
+        (`_deeper`; `_superseded` is one): it leaves the candidates until one
+        branch is left."""
+        nodes = self.nodes
         return (
             bool(self.pending_group_ids)
             and node.alive
             and not node.pins
             and node.state is not None
             and len(node.children) > 1
+            and sum(self._deeper(nodes[key]) for key in node.children) > 1
         )
 
     def _resumable(self, node: SnapshotNode | None) -> bool:
@@ -1100,11 +1112,6 @@ class SnapshotIndex:
         parent = node.parent
         while parent is not None and parent.alive:
             parent.children.remove(node.key)
-            if parent in self.forks and len(parent.children) == 1:
-                # Back to one branch: a candidate again, most recent.
-                del self.forks[parent]
-                self._touch(parent)
-                self._file(parent)
             self._refile(parent)
             if parent.children or parent.pins or parent.state is not None:
                 break
