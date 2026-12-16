@@ -756,6 +756,42 @@ def is_junction_update(info: "SnapshotInfo") -> bool:
     return not info.keys and not info.tail_keys
 
 
+def read_set(keys: Sequence["KVKey"], layout: SnapshotLayout, m: int) -> set["KVKey"]:
+    """The keys among `keys` that a resume at `m` reads: those whose
+    `(group_id, start, end)` is a member of a snapshot at `m` (design C1).
+    A store answers HIT for exactly these after matching `m`."""
+    if m <= 0:
+        return set()
+    # Members depend on positions only, not on the hashes.
+    hashes = [BlockHash(b"")] * (m // layout.hash_block_size)
+    prefix_keys, tail_keys = snapshot_members(layout, hashes, None, m)
+    spans = {(key.group_id, key.start, key.end) for key in prefix_keys + tail_keys}
+    return {key for key in keys if (key.group_id, key.start, key.end) in spans}
+
+
+def snapshot_top_from_keys(
+    keys: Sequence["KVKey"], layout: SnapshotLayout
+) -> tuple[int, int]:
+    """The deepest snapshot position a lookup of a store planner's `keys`
+    can hit, and the deepest one it can hit without reading `per_key` keys
+    (design C6, `top` and `bound`).
+
+    `top` is the largest end among the keys of `tail` groups, else among all
+    keys, on the grid. The planner extends `prefix` keys to the end of the
+    block the top falls in, which is the top itself when hits land on whole
+    blocks, as they do without a state group. `bound` is `top`: layouts have
+    no `per_key` groups.
+    """
+    groups = layout.groups
+    assert groups is not None, "the layout has no store groups"
+    tail_ids = {group.group_id for group in groups.groups if group.role == "tail"}
+    ends = [key.end for key in keys if key.group_id in tail_ids] or [
+        key.end for key in keys
+    ]
+    top = max(ends, default=0) // layout.granularity * layout.granularity
+    return top, top
+
+
 def _declared_positions(
     saves: SnapshotSaves, layout: SnapshotLayout, floor: int
 ) -> list[int]:

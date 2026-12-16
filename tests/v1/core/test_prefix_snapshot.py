@@ -12,8 +12,17 @@ import torch
 
 import vllm
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
-from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
+from tests.v1.kv_connector.unit.utils import create_request, create_vllm_config
+from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+    KVKey,
+    KVStoreConnector,
+    LookupResult,
+)
+from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
 from vllm.distributed.kv_transfer.kv_connector.store.snapshots import SnapshotKind
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
+    MooncakeStoreCoordinator,
+)
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
@@ -26,16 +35,21 @@ from vllm.v1.core.prefix_snapshot import (
     SnapshotSaves,
     get_snapshot_layout,
     is_junction_update,
+    read_set,
     snapshot_groups,
     snapshot_id,
     snapshot_infos,
+    snapshot_members,
+    snapshot_top,
+    snapshot_top_from_keys,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
 from .utils import (
     create_scheduler,
+    full_layer,
     mamba_layer,
     new_kv_cache_group,
     new_mamba_spec,
@@ -332,3 +346,126 @@ def test_a_window_may_reuse_the_parents_window():
     declared = SnapshotChain(16, 0, 0, set(), set())
     assert [r.end for r in snapshot_infos(saves, layout, declared)] == [32]
     assert snapshot_infos(saves, layout, _first()) == []
+
+
+class _HeldStore(KVStoreConnector):
+    """A store holding exactly the keys of `held`."""
+
+    def __init__(self):
+        self.held: set[KVKey] = set()
+
+    def lookup(self, request_id, keys, block_hashes):
+        return [
+            LookupResult.HIT if key in self.held else LookupResult.MISS for key in keys
+        ]
+
+    def prepare_load(self, request_id, keys, block_hashes):
+        return [True] * len(keys)
+
+    def load(self, job):
+        pass
+
+
+def _attention(block_size: int, sliding_window: int | None = None):
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    if sliding_window is None:
+        return full_layer(spec)
+    return sliding_window_layer(spec, sliding_window)
+
+
+def _mamba(block_size: int):
+    spec = new_mamba_spec(block_size=block_size)
+    return mamba_layer(spec, enable_prefix_caching=True)
+
+
+# Layers, `prefix_match_unit` and the DCP size.
+_PLANNER_CASES = {
+    "full_attention": ([_attention(16)], None, 1),
+    "full_attention_two_block_sizes": ([_attention(16), _attention(32)], None, 1),
+    "window_over_granularity": ([_attention(16), _attention(16, 40)], None, 1),
+    "sub_block_mamba": ([_attention(32), _mamba(32)], 16, 1),
+    "window_and_mamba_below_block": (
+        [_attention(32), _attention(16, 32), _mamba(32)],
+        16,
+        1,
+    ),
+    "dcp_2_full_attention": ([_attention(16)], None, 2),
+    "dcp_2_sub_block_mamba": ([_attention(16), _mamba(32)], 16, 2),
+}
+
+
+def _planner_layout(case: str):
+    """A planner over a store holding nothing, and the store layout the
+    Mooncake store coordinator builds for its KV cache config."""
+    layers, prefix_match_unit, dcp = _PLANNER_CASES[case]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=100,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group([f"layer{i}"], layer) for i, layer in enumerate(layers)
+        ],
+    )
+    vllm_config = create_vllm_config(
+        kv_connector="MooncakeStoreConnector", kv_role="kv_both"
+    )
+    vllm_config.cache_config.prefix_match_unit = prefix_match_unit
+    vllm_config.parallel_config.decode_context_parallel_size = dcp
+    scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
+        kv_cache_config, vllm_config
+    )
+    kv_cache_config.hash_block_size = hash_block_size
+    kv_cache_config.cache_hit_alignment_tokens = resolve_cache_hit_alignment_tokens(
+        kv_cache_config, vllm_config, scheduler_block_size, hash_block_size
+    )
+    layout = get_snapshot_layout(vllm_config, kv_cache_config)
+    assert layout is not None
+    coordinator = MooncakeStoreCoordinator.from_kv_cache_config(
+        kv_cache_config, vllm_config, scheduler_block_size, hash_block_size
+    )
+    store = _HeldStore()
+    planner = StoreLoadPlanner(store, kv_cache_config, vllm_config)
+    return store, planner, coordinator.snapshot_layout(layout)
+
+
+def _hit(store, planner, request, lookup, held: set[KVKey]) -> int:
+    """Core's hit when the store holds `held`."""
+    store.held = held
+    results = store.lookup(request.request_id, lookup.keys, request.block_hashes)
+    return planner._plan(request, lookup, 0, results)[0]
+
+
+@pytest.mark.parametrize("case", list(_PLANNER_CASES))
+def test_a_store_answering_the_read_set_gives_cores_hit(case):
+    """Design C1/C6 over core's own hit search (`StoreLoadPlanner._plan`):
+    answering HIT for exactly `read_set(keys, layout, m)` gives core's hit
+    `m`; losing any tail member loses it; `read_set` takes only members of
+    `m`, whatever the request's length; and `snapshot_top_from_keys` of the
+    planner's keys is `snapshot_top`."""
+    store, planner, layout = _planner_layout(case)
+    g = layout.granularity
+    spans_by_length = []
+    # 128 tokens: hashed blocks past the top, which `prefix` keys may reach.
+    for num_tokens in (101, 128):
+        request = create_request(
+            num_tokens=num_tokens, block_size=layout.hash_block_size
+        )
+        lookup = planner._lookup(request)
+        keys = lookup.keys
+        top = snapshot_top(num_tokens, len(request.block_hashes), layout)
+        top_from_keys, bound = snapshot_top_from_keys(keys, layout)
+        assert top_from_keys == bound == top
+        spans_by_length.append({})
+        for m in range(g, top + 1, g):
+            reads = read_set(keys, layout, m)
+            prefix_keys, tail_keys = snapshot_members(
+                layout, request.block_hashes, None, m
+            )
+            assert reads <= {*prefix_keys, *tail_keys}
+            assert _hit(store, planner, request, lookup, reads) == m
+            for key in reads.intersection(tail_keys):
+                assert _hit(store, planner, request, lookup, reads - {key}) < m
+            spans_by_length[-1][m] = {(k.group_id, k.start, k.end) for k in reads}
+    writer, reader = spans_by_length
+    assert all(reader[m] == spans for m, spans in writer.items())
