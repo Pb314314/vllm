@@ -792,7 +792,7 @@ def test_fork_is_reclaimed_when_nothing_else_frees_a_block():
         scheduler.add_request(_request(a + [100 + i] * 21 + [9], max_tokens=20))
     _step(scheduler)
     assert all(n.pins for n in branches) and not f.pins
-    assert set(index.lru) | set(index.deprioritized) <= {f}
+    assert f in index.forks and not (index.lru or index.deprioritized)
     num_free = pool.get_num_free_blocks()
     index.make_room(num_free)
     index.check()
