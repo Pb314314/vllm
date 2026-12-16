@@ -106,6 +106,7 @@ class SnapshotNode:
         "alive",
         "last_use",
         "junction",
+        "provisional",
     )
 
     def __init__(
@@ -143,6 +144,10 @@ class SnapshotNode:
         # A shared-prefix junction a request saved a state at: other branches
         # resume from it, so it is never superseded (sticky).
         self.junction = False
+        # Saved past its request's prompt (a decode-crossed state) or a
+        # finished request's KV-only tail: it continues its parent's chain
+        # only once a later request commits at or past it (`_continued`).
+        self.provisional = False
         gc_untrack(self)
 
     def chain(self) -> list["SnapshotNode"]:
@@ -358,9 +363,10 @@ class SnapshotIndex:
     @staticmethod
     def _deeper(node: SnapshotNode) -> bool:
         """Whether `node` continues its parent's chain: it has a state, a
-        child, or a running request. Not a finished request's KV-only tail
-        (`keep_tail`)."""
-        return node.state is not None or bool(node.children) or node.pins > 0
+        child, or a running request, and is not provisional."""
+        return not node.provisional and (
+            node.state is not None or bool(node.children) or node.pins > 0
+        )
 
     def _superseded(self, node: SnapshotNode) -> bool:
         """The store's superseded rule (Mooncake PR6) on a Mamba state: exactly
@@ -370,6 +376,22 @@ class SnapshotIndex:
             return False
         nodes = self.nodes
         return sum(self._deeper(nodes[key]) for key in node.children) == 1
+
+    def _continued(self, node: SnapshotNode, num_prompt_tokens: int) -> None:
+        """A request committed `node`: the provisional snapshots on its
+        prompt up to `node` now continue their parents' chains."""
+        while node.position > num_prompt_tokens:
+            if node.parent is None:
+                return
+            node = node.parent
+        while True:
+            if node.provisional:
+                node.provisional = False
+                if node.parent is not None:
+                    self._refile(node.parent)
+            if node.parent is None or not node.parent.provisional:
+                return
+            node = node.parent
 
     def _file(self, node: SnapshotNode) -> None:
         """Make the candidate `node` (touched) a victim in its queue."""
@@ -772,6 +794,8 @@ class SnapshotIndex:
                     rs.committing = False
                     logger.debug("Snapshot commit of %s stopped", request.request_id)
                     break
+                if self.pending_group_ids:
+                    node.provisional = p > request.num_prompt_tokens
             else:
                 if self.hybrid and node.state is None:
                     self._set_state(node, windows[p])
@@ -781,6 +805,8 @@ class SnapshotIndex:
                     self._pop_candidate(node)
             if self.hybrid:
                 node.junction |= p == junction
+                if self.pending_group_ids:
+                    self._continued(node, request.num_prompt_tokens)
                 self._move_pin(rs, node)
             tip, pos0 = node, p
         if tip is not None:
@@ -926,6 +952,7 @@ class SnapshotIndex:
             return
         node = self._new_node(tip, start, end, key, tables, None)
         if node is not None:
+            node.provisional = bool(self.pending_group_ids)
             self._touch(node)
             self.lru[node] = None
 
@@ -1145,6 +1172,8 @@ class SnapshotIndex:
             if parent is not None:
                 assert parent.alive and key in parent.children
                 assert parent.position < node.position
+                # `_continued` stops at the first non-provisional ancestor.
+                assert node.provisional or not parent.provisional
             for child in node.children:
                 assert self.nodes[child].parent is node
             assert node.position % g == 0

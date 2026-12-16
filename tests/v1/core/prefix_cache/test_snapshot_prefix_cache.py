@@ -805,6 +805,78 @@ def test_superseded_follows_the_children():
     assert not index.deprioritized and list(index.lru) == [a1, b]
 
 
+def _nodes(index) -> dict[int, SnapshotNode]:
+    return {n.position: n for n in index.nodes.values()}
+
+
+def test_decode_state_supersedes_nothing():
+    """A turn that decodes past a block saves a decode-crossed state (48)
+    under its prompt state (32). The next turn drops the output and resumes
+    from 32, so 48 does not supersede 32: under one block of pressure an
+    older session `b` goes first and the next turn still hits 32."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    index = _index(scheduler)
+    b = _turn(scheduler, list(range(5000, 5037)))
+    a = list(range(37))
+    _run(scheduler, _request(a, max_tokens=20))
+    nodes = _nodes(index)
+    assert nodes[48].parent is nodes[32] and nodes[48].provisional
+    assert not index.deprioritized
+    assert list(index.lru) == [b, nodes[32], nodes[48]]
+    held = _pop_uncached(scheduler)
+    held += scheduler.kv_cache_manager.block_pool.get_new_blocks(1)
+    index.check()
+    assert not b.alive and nodes[32].state is not None
+    assert _hit(scheduler, a + list(range(9000, 9020))) == 32
+    scheduler.kv_cache_manager.block_pool.free_blocks(held)
+
+
+@pytest.mark.parametrize("past", ["prompt", "decode"])
+def test_continued_decode_state_supersedes_its_parent(past: str):
+    """A later turn that keeps the output resumes from the decode-crossed
+    state 48 and commits past it: a state on its prompt (64) or its own
+    decode-crossed state (64). Then 48 continues 32's chain, so 32 is
+    superseded; 48 is too when its child is a prompt state."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    index = _index(scheduler)
+    a = list(range(37))
+    _run(scheduler, _request(a, max_tokens=20))
+    history = a + [7] * 11
+    if past == "prompt":
+        request = _request(history + list(range(9000, 9020)))
+    else:
+        request = _request(history + [1, 2], max_tokens=20)
+    assert _hit(scheduler, request.prompt_token_ids) == 48
+    _run(scheduler, request)
+    nodes = _nodes(index)
+    assert nodes[64].parent is nodes[48] and not nodes[48].provisional
+    assert nodes[64].provisional == (past == "decode")
+    depr = [32, 48] if past == "prompt" else [32]
+    assert [n.position for n in index.deprioritized] == depr
+
+
+def test_dropped_decode_states_stay_tips():
+    """Three turns that each drop the previous output: each prompt state is
+    superseded by the next turn's (32 by 64, 64 by 96), as in the store. The
+    decode-crossed states (48, 80) are leaves no request continued, so they
+    are tips, evicted in LRU order like any other tip."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    index = _index(scheduler)
+    t1 = list(range(37))
+    t2 = t1 + list(range(9000, 9032))
+    t3 = t2 + list(range(9100, 9132))
+    _run(scheduler, _request(t1, max_tokens=20))
+    _run(scheduler, _request(t2, max_tokens=20))
+    _run(scheduler, _request(t3))
+    nodes = _nodes(index)
+    assert sorted(nodes) == [32, 48, 64, 80, 96]
+    assert nodes[80].parent is nodes[64] and nodes[96].parent is nodes[64]
+    assert [n.position for n in index.deprioritized] == [32, 64]
+    assert [n.position for n in index.lru] == [48, 80, 96]
+    labels = {n: str(p) for p, n in nodes.items()}
+    assert _eviction_order(scheduler, labels) == ["32", "64", "48", "80", "96"]
+
+
 # Matches equal block mode's finder on the same pool.
 
 
