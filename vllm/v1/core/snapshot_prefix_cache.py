@@ -400,12 +400,13 @@ class SnapshotIndex:
         block_hashes: Sequence[BlockHash],
         num_blocks: int,
         num_request_tokens: int | None = None,
+        start: int = 0,
     ) -> int:
         """How many of the first `num_blocks` full-attention blocks (of the
         first group) on the path of `block_hashes` nodes hold, and, for a
-        request of `num_request_tokens` tokens, tail groups have cached. Both
-        are downward-closed along the path (a live node's chain is cached):
-        gallop, then bisect."""
+        request of `num_request_tokens` tokens, tail groups have cached, known
+        to be at least `start`. Both are downward-closed along the path (a
+        live node's chain is cached): gallop, then bisect."""
         gid = self.kv_group_ids[0]
         bs = self.block_sizes[gid]
 
@@ -416,7 +417,7 @@ class SnapshotIndex:
                 or self.tail_cached(block_hashes, k * bs, num_request_tokens)
             )
 
-        lo, step = 0, 1
+        lo, step = start, 1
         while lo + step <= num_blocks and covered(lo + step):
             lo, step = lo + step, step * 2
         hi = min(lo + step - 1, num_blocks)
@@ -669,13 +670,15 @@ class SnapshotIndex:
         gid: int,
         position: int,
         missing: dict[int, int],
+        coverage: list[int],
     ) -> list[KVCacheBlock] | None:
         """The request's blocks of window group `gid` ending at `position`, if
         every one is hashed at its place. A block the request freed or passed
         unhashed is taken from another snapshot's copy, as block mode takes
         any cached copy. `missing` maps a group to the last block index an
         earlier probe of this commit found missing: a window over it is
-        missing too."""
+        missing too. `coverage` holds, once a probe needs it, the request's
+        `_coverage`."""
         bs = self.block_sizes[gid]
         start = self.skipped[gid](position) // bs
         end = position // bs
@@ -683,16 +686,30 @@ class SnapshotIndex:
             return None
         table = tables[gid]
         window = None
+        hashes = request.block_hashes
+        bs0 = self.block_sizes[self.kv_group_ids[0]]
         # Check the last block first: when a window is missing, it is usually
         # the last block that is missing, so the probe stops after one check.
         for i in reversed(range(start, end)):
             block = table[i]
-            key = make_block_hash_with_group_id(
-                self._key(request.block_hashes, (i + 1) * bs), gid
-            )
+            key = make_block_hash_with_group_id(self._key(hashes, (i + 1) * bs), gid)
             if block.block_hash == key:
                 continue
-            if block.block_hash is not None or (copy := self._owned_copy(key)) is None:
+            if block.block_hash is None and not coverage:
+                tip = self.reqs[request.request_id].tip
+                coverage.append(
+                    self._coverage(
+                        hashes,
+                        len(hashes) * self.hash_block_size // bs0,
+                        start=tip.position // bs0 if tip is not None else 0,
+                    )
+                )
+            # A node holding a copy holds the full-attention blocks before it.
+            if (
+                block.block_hash is not None
+                or (i + 1) * bs // bs0 > coverage[0]
+                or (copy := self._owned_copy(key)) is None
+            ):
                 missing[gid] = i
                 return None
             if window is None:
@@ -707,15 +724,18 @@ class SnapshotIndex:
         states: dict[tuple[int, int], list[KVCacheBlock]],
         position: int,
         missing: dict[int, int],
+        coverage: list[int],
     ) -> list[KVCacheBlock] | None:
         """Every window group's window at `position`, concatenated, or None if
-        one is missing (`missing`: see `_table_window`)."""
+        one is missing (`missing`, `coverage`: see `_table_window`)."""
         out: list[KVCacheBlock] = []
         for gid in self.state_group_ids:
             if gid in self.pending_group_ids:
                 window = states.get((gid, position))
             else:
-                window = self._table_window(request, tables, gid, position, missing)
+                window = self._table_window(
+                    request, tables, gid, position, missing, coverage
+                )
             if window is None:
                 return None
             out.extend(window)
@@ -761,8 +781,9 @@ class SnapshotIndex:
             # Probes change nothing and move forward, as windows do: only the
             # last block a probe found missing can be under a later window.
             missing: dict[int, int] = {}
+            coverage: list[int] = []
             for p in candidates:
-                window = self._windows_at(request, tables, states, p, missing)
+                window = self._windows_at(request, tables, states, p, missing, coverage)
                 if window is not None:
                     windows[p] = window
             positions = list(windows)
