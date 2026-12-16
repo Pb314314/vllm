@@ -511,6 +511,16 @@ commits it or `--prefix_index_pending_ttl_ms` (default 10 s) passes.
   which Mooncake's superseded-first eviction frees first once a deeper commit
   supersedes it. With a Mooncake package before node kinds (no
   `mooncake.store.PREFIX_INDEX_NODE_KINDS`), nodes are committed without one.
+- **Arrival-time lookup (recommended when requests queue):** a synchronous
+  lookup matches, and so leases, only the request the scheduler is admitting,
+  so the snapshots of requests waiting in the queue can be evicted before they
+  are admitted. With `"lookup_async": true` and a positive
+  `lookup_prefetch_limit` (e.g. `64`), each request is matched when it is added
+  and matched again, renewing the lease, if that result is older than
+  `lookup_prefetch_ttl_s` when the scheduler reaches it. On PD 1P1D agentic
+  traffic this raised the hit rate by 0.014 (GLM-5.3-Flash, C=160) and 0.043
+  (MiniMax-M3.1-Flash without the hybrid KV cache manager, C=40), with no
+  change when requests did not queue. Both options stay off by default.
 - **Router ids:** the index is named by the snapshot `namespace`, and a
   snapshot's id in it is the raw block hash: for `snapshot_id`
   `<namespace>/<hex>`, query index `<namespace>` with id `bytes.fromhex(<hex>)`.
