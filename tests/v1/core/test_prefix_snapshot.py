@@ -429,20 +429,22 @@ def _planner_layout(case: str):
     return store, planner, coordinator.snapshot_layout(layout)
 
 
-def _hit(store, planner, request, lookup, held: set[KVKey]) -> int:
-    """Core's hit when the store holds `held`."""
+def _hit(
+    store, planner, request, lookup, held: set[KVKey], num_local_tokens: int = 0
+) -> int:
+    """Core's hit when the store holds `held` past a local hit."""
     store.held = held
     results = store.lookup(request.request_id, lookup.keys, request.block_hashes)
-    return planner._plan(request, lookup, 0, results)[0]
+    return planner._plan(request, lookup, num_local_tokens, results)[0]
 
 
 @pytest.mark.parametrize("case", list(_PLANNER_CASES))
 def test_a_store_answering_the_read_set_gives_cores_hit(case):
     """Design C1/C6 over core's own hit search (`StoreLoadPlanner._plan`):
     answering HIT for exactly `read_set(keys, layout, m)` gives core's hit
-    `m`; losing any tail member loses it; `read_set` takes only members of
-    `m`, whatever the request's length; and `snapshot_top_from_keys` of the
-    planner's keys is `snapshot_top`."""
+    `m`, or the local hit where that is longer; losing any tail member loses
+    it; `read_set` takes only members of `m`, whatever the request's length;
+    and `snapshot_top_from_keys` of the planner's keys is `snapshot_top`."""
     store, planner, layout = _planner_layout(case)
     g = layout.granularity
     spans_by_length = []
@@ -463,7 +465,9 @@ def test_a_store_answering_the_read_set_gives_cores_hit(case):
                 layout, request.block_hashes, None, m
             )
             assert reads <= {*prefix_keys, *tail_keys}
-            assert _hit(store, planner, request, lookup, reads) == m
+            for local in range(0, num_tokens, planner._alignment):
+                hit = _hit(store, planner, request, lookup, reads, local)
+                assert hit == max(m, local), (m, local)
             for key in reads.intersection(tail_keys):
                 assert _hit(store, planner, request, lookup, reads - {key}) < m
             spans_by_length[-1][m] = {(k.group_id, k.start, k.end) for k in reads}

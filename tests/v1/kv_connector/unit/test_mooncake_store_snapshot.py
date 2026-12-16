@@ -31,7 +31,9 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     mamba_layer,
 )
 from tests.v1.kv_connector.unit.test_mooncake_store_hma_e2e import (
+    _build_worker_with_dict_store,
     _DictStore,
+    _minimal_vllm_config,
 )
 from tests.v1.kv_connector.unit.test_mooncake_store_hma_e2e import (
     _WorkerLookupClient as _KeysLookupClient,
@@ -56,10 +58,7 @@ from tests.v1.kv_connector.unit.utils import (
     set_mtp_config,
 )
 from vllm.config import DeviceConfig, KVTransferConfig, VllmConfig
-from vllm.distributed.kv_transfer.kv_connector.store.interface import (
-    KVKey,
-    StoreLoadJob,
-)
+from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
     MooncakeStoreCoordinator,
 )
@@ -69,6 +68,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
     MooncakeStoreWorkerMetadata,
     RequestTracker,
     SnapshotCommit,
+    per_key_group_ids,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.kv_store import (
+    MooncakeKVStore,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     KeyMetadata,
@@ -84,7 +87,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_index im
     snapshot_prefix_index,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (
+    INDEX_OFF,
+    LEASE_MODE,
     LOOKUP_MODE,
+    MATCH_MSG,
+    PRESENCE_MSG,
+    PROBE_MODE,
+    RESP_OFF,
+    encode_match,
+    encode_presence,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service import (
     MooncakeStoreService,
@@ -112,7 +123,8 @@ from vllm.v1.core.prefix_snapshot import (
     snapshot_top,
 )
 from vllm.v1.core.sched.output import KVConnectorBlockState
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
@@ -143,7 +155,7 @@ def _layout(granularity=16, hash_block_size=16, full_attention=False, ns="ns"):
 
 def _scheduler(*, snapshot=True, hit=0, full_attention=False, kv_unit=2048):
     """A 70-token prompt hashed in 16-token blocks, looked up with no local
-    hit; the store loads its first `hit` tokens."""
+    hit; the prefix index matches it at `hit`."""
     scheduler = _make_bare_scheduler()
     scheduler._store_group_ids = (0, 1)
     if full_attention:
@@ -168,17 +180,8 @@ def _scheduler(*, snapshot=True, hit=0, full_attention=False, kv_unit=2048):
         "req-0", 0, ([], []), prefill_end_tokens=70
     )
     if snapshot:
+        scheduler.client.match.return_value = hit
         assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
-        if hit:
-            hashes = request.block_hashes
-            scheduler.snapshot_loaded(
-                StoreLoadJob(
-                    "req-0",
-                    [KVKey(0, hit - 16, hit, hashes[hit // 16 - 1])],
-                    [1],
-                    hashes[: hit // 16],
-                )
-            )
     return scheduler
 
 
@@ -338,24 +341,39 @@ def test_chain_starts_at_the_store_hit():
     assert _chains(_step(scheduler)) == [(32, [64])]
 
 
-def test_chain_starts_at_the_hit_below_a_longer_loaded_key():
-    """A load may read an attention key that ends past the hit (a longer key
-    of the hit's block); the chain starts at the hit, the state's end."""
-    scheduler = _scheduler()
-    hashes = scheduler._unfinished_requests["req-0"].block_hashes
-    scheduler.snapshot_loaded(
-        StoreLoadJob(
-            "req-0",
-            [KVKey(0, 0, 32, hashes[1]), KVKey(1, 0, 16, hashes[0])],
-            [1, 2],
-            hashes[:2],
-        )
-    )
-    _, second = _prefill(scheduler)
-    assert _chains(second) + _chains(_step(scheduler, done=True)) == [
-        (16, [32]),
-        (32, [64]),
+def test_the_store_answers_the_pass_from_its_match_until_discarded():
+    """A lookup pass is answered from the pass's match: HIT for exactly the
+    keys a resume there reads, every planned key kept, and no store call. A
+    later pass with the same keys and match reuses the answer. Discarding the
+    lookup (blocks allocated, or another source loads) drops only that
+    answer: the request's chain still starts at the match."""
+    scheduler = _scheduler(hit=32)
+    client = scheduler.client
+    store = MooncakeKVStore(_engine_config(), client, scheduler)
+    request = scheduler._unfinished_requests["req-0"]
+    hashes = request.block_hashes
+    keys = [KVKey(0, n - 16, n, hashes[n // 16 - 1]) for n in (16, 32, 48)] + [
+        KVKey(1, n - 16, n, hashes[n // 16 - 1]) for n in (16, 32, 48)
     ]
+    answers = store.lookup("req-0", keys, hashes)
+    assert [r.name for r in answers] == [
+        "HIT", "HIT", "MISS", "MISS", "HIT", "MISS"
+    ]  # fmt: skip
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.kv_store.read_set"
+    ) as read_set:
+        assert store.lookup("req-0", keys, hashes) is answers
+    read_set.assert_not_called()
+    assert store.prepare_load("req-0", keys[:2] + keys[4:5], hashes) == [True] * 3
+    assert not client.lookup.called and not client.lease.called
+    store.discard_lookup("req-0")
+    assert scheduler.snapshot_matches == {}
+    client.discard.assert_called_once_with("req-0")
+    rec = scheduler._snapshot_reqs["req-0"]
+    assert (rec.store_hit, rec.hit, rec.declared) == (32, 32, None)
+    _, second = _prefill(scheduler)
+    assert _chains(second) + _chains(_step(scheduler)) == [(32, [64])]
 
 
 @pytest.mark.parametrize("kv_unit,chain", [(48, [48, 64]), (128, [64])])
@@ -488,6 +506,9 @@ class _MissLookupClient:
 
     def lookup(self, req_id, keys, block_hashes, mode, non_block=False):
         return [False] * len(keys)
+
+    def match(self, req_id, top, block_hashes, non_block=False):
+        return 0
 
     def lease(self, req_id, keys, block_hashes, non_block=False):
         return [False] * len(keys)
@@ -765,6 +786,161 @@ def test_capacity_only_instance_ignores_snapshot_mode():
     config.kv_transfer_config.kv_role = "kv_consumer"
     scheduler = _engine_scheduler(config)
     assert not scheduler.connector.connector_scheduler.snapshot_mode
+
+
+def _rank0_socket_client(match_reply: bytes, **extra_config):
+    """A real lookup client whose rank 0 answers every match with
+    `match_reply` and finds every key, and the (tag, mode or top) frames of
+    each request it sent."""
+    with patch(f"{WORKER}.make_zmq_socket") as make_socket:
+        client = LookupKeyClient(_engine_config(**extra_config))
+    sock = make_socket.return_value
+    sent: list[tuple[bytes, bytes]] = []
+
+    def recv(flags=0):
+        frames = sock.send_multipart.call_args[0][0]
+        sent.append((frames[0], frames[1]))
+        if frames[0] == MATCH_MSG:
+            return match_reply
+        num_keys = len(frames[4]) // 12
+        return encode_presence([True] * num_keys)
+
+    sock.recv.side_effect = recv
+    return client, sent
+
+
+@pytest.mark.parametrize("index_off", [False, True])
+def test_selective_lease_applies_only_to_per_key_lookups(monkeypatch, index_off):
+    """`VLLM_MOONCAKE_STORE_SELECTIVE_LEASE` is ignored in snapshot mode: the
+    lookup is one leasing match and the load sends no lease. When rank 0's
+    index is off, lookups are per key and it applies: a probe, then a lease
+    of the keys the load reads."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    client, sent = _rank0_socket_client(RESP_OFF if index_off else encode_match(32))
+    loaded = []
+
+    def record_loads(meta):
+        loaded.extend(key.end for job in meta.loads for key in job.keys)
+        return {}
+
+    try:
+        _engine_run(True, [list(range(70))], 0, client=client, on_meta=record_loads)
+    finally:
+        client.close()
+    top = (64).to_bytes(4, "big")
+    if index_off:
+        assert sent == [(MATCH_MSG, top), (PRESENCE_MSG, PROBE_MODE)] + [
+            (PRESENCE_MSG, LEASE_MODE)
+        ]
+    else:
+        assert sent == [(MATCH_MSG, top)]
+    assert max(loaded) == (64 if index_off else 32)
+
+
+def test_an_async_match_is_prefetched_once_and_reused():
+    """With async lookups, the match the store prefetches for a new request is
+    the one the request's first lookup pass waits on: rank 0 sees one match."""
+    extra = dict(lookup_async=True, lookup_prefetch_limit=1)
+    client, sent = _rank0_socket_client(encode_match(32), **extra)
+    prefetch_match = client.prefetch_match
+    started = []
+    client.prefetch_match = lambda *args: started.append(prefetch_match(*args))
+    loaded = []
+
+    def record_loads(meta):
+        loaded.extend(key.end for job in meta.loads for key in job.keys)
+        return {}
+
+    try:
+        _engine_run(
+            True, [list(range(70))], 0, client=client, on_meta=record_loads, **extra
+        )
+    finally:
+        client.close()
+    assert started == [True]
+    assert sent == [(MATCH_MSG, (64).to_bytes(4, "big"))]
+    assert max(loaded) == 32
+
+
+def _drafter_kv_cache_config():
+    """Full attention and a DFlash drafter, whose hits read only a window
+    before the request's last token (a `per_key` group)."""
+    attention = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    drafter = DFlashSlidingWindowManager.layer_config(
+        attention, sliding_window=16, num_speculative_tokens=1
+    )
+    return KVCacheConfig(
+        num_blocks=60,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["layer0"], attention),
+            make_kv_cache_group(["layer1"], drafter),
+        ],
+    )
+
+
+def test_a_drafter_layout_looks_up_per_key():
+    """A layout with a group that a snapshot cannot name (a DFlash drafter)
+    declines snapshot mode: lookups are per key, nothing is matched or
+    committed."""
+    kv_cache_config = _drafter_kv_cache_config()
+    assert per_key_group_ids(kv_cache_config) == [1]
+    config = _engine_config(enable_prefix_index=True)
+    block_size, hash_block_size = resolve_kv_cache_block_sizes(kv_cache_config, config)
+    kv_cache_config.hash_block_size = hash_block_size
+    kv_cache_config.cache_hit_alignment_tokens = resolve_cache_hit_alignment_tokens(
+        kv_cache_config, config, block_size, hash_block_size
+    )
+    client = MagicMock(wraps=_MissLookupClient())
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
+        "scheduler.LookupKeyClient",
+        return_value=client,
+    ):
+        scheduler = create_scheduler(
+            config, num_blocks=60, kv_cache_config=kv_cache_config
+        )
+    connector = scheduler.connector
+    assert not connector.connector_scheduler.snapshot_mode
+    assert connector.store_connector._scheduler is None
+    params = SamplingParams(max_tokens=1)
+    params.update_from_generation_config({}, EOS_TOKEN_ID)
+    init_none_hash(sha256)
+    scheduler.add_request(
+        Request(
+            request_id="r0",
+            prompt_token_ids=list(range(70)),
+            sampling_params=params,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(16, sha256, 0),
+        )
+    )
+    meta = scheduler.schedule().kv_connector_metadata
+    assert client.lookup.called and not client.match.called
+    assert not meta.snapshot_commits
+
+
+def test_a_drafter_layout_is_logged_and_counted_on_rank_0():
+    """Worker rank 0 of a `per_key` layout creates no index, marks no put
+    pending, and says why once: a warning and a `prefix_index` operation
+    with status `declined`."""
+    vllm_config = _minimal_vllm_config()
+    vllm_config.kv_transfer_config.kv_connector_extra_config = {
+        "enable_prefix_index": True
+    }
+    with (
+        patch(f"{WORKER}.logger") as log,
+        patch(f"{WORKER}.set_pending_protection") as pending,
+    ):
+        worker = _build_worker_with_dict_store(
+            vllm_config, _drafter_kv_cache_config(), _DictStore()
+        )
+    assert not worker._prefix_index_enabled and not pending.called
+    (warning,) = [c for c in log.warning.call_args_list if "per key" in c.args[0]]
+    assert "DFlashSlidingWindowManager" in str(warning.args)
+    assert _stat_statuses(worker, "prefix_index") == ["declined"]
 
 
 @pytest.mark.parametrize("kv_role", ["kv_producer", "kv_consumer"])
@@ -1119,7 +1295,7 @@ def _resumes_at(worker, num_tokens, hashes):
             default=-1,
         )
     elif positions:
-        reply = worker._prefix_match(index, ids, len(hashes[0]))
+        reply = worker._prefix_match(index, ids, len(hashes[0]), lease=False)
         deepest = reply.deepest_index if reply is not None and reply.ok else -1
     return positions[deepest] if deepest >= 0 else 0
 
@@ -1136,6 +1312,70 @@ def _per_key_hit(worker, hashes, end):
 def _stat_statuses(worker, op):
     stats = worker.get_kv_connector_stats()
     return [] if stats is None else [r["status"] for r in stats.data.get(op, [])]
+
+
+def _match(worker, num_tokens, hashes):
+    """The scheduler's match for a `num_tokens`-token request."""
+    top = snapshot_top(num_tokens, len(hashes), worker._snapshot_layout)
+    return worker.snapshot_match(top, hashes)
+
+
+def test_lookup_matches_the_deepest_snapshot():
+    """A hit is the deepest committed snapshot of the prompt's candidates,
+    leased for the load; a prompt that diverges matches its shared part, and
+    an unknown one misses."""
+    worker = _snapshot_worker()
+    _attach(worker)
+    store = worker.store
+    hashes = _hashes(10)
+    _committed(worker, [16, 32], hashes)
+    assert _match(worker, 40, hashes) == 32
+    assert store.leased == [worker._snapshot_id(hashes, 32)]
+    assert _match(worker, 40, hashes[:5] + _hashes(5)) == 16
+    assert _match(worker, 40, _hashes(10)) == 0
+    # The engine computes the last token: a 32-token prompt resumes at 16.
+    assert _match(worker, 32, hashes) == 16
+    assert _stat_statuses(worker, "prefix_match") == ["ok"] * 4
+
+
+def test_lookup_sends_the_deepest_candidates_that_fit():
+    """Past the binding's match cap the shallowest candidates are cut, so the
+    deepest snapshot still matches; a cap below one id sends none."""
+    worker = _snapshot_worker()
+    index = _attach(worker)
+    hashes = _hashes(10)
+    _committed(worker, [16, 32], hashes)
+    index.max_match_bytes = len(hashes[0])
+    assert _match(worker, 40, hashes) == 32
+    index.max_match_bytes = len(hashes[0]) - 1
+    assert _match(worker, 40, hashes) == 0
+
+
+def test_a_match_that_raises_is_a_miss_with_its_reason():
+    worker = _snapshot_worker()
+    _attach(worker)
+    worker.store.prefix_match = MagicMock(side_effect=RuntimeError("rpc timeout"))
+    with patch(f"{WORKER}.logger") as log:
+        assert _match(worker, 40, _hashes()) == 0
+    assert worker._prefix_index is not None
+    assert "RuntimeError: rpc timeout" in log.warning.call_args.args[1]
+    assert _stat_statuses(worker, "prefix_match") == ["error"]
+
+
+def test_the_match_crosses_the_lookup_channel(monkeypatch):
+    """The scheduler's match reaches rank 0 under its own tag with the top and
+    the request's hashes and returns the position; once rank 0's index is
+    off, INDEX_OFF (the scheduler then looks up per key)."""
+    worker = _snapshot_worker()
+    _attach(worker)
+    hashes = _hashes(10)
+    _committed(worker, [16, 32], hashes)
+    with _lookup_channel(monkeypatch, worker) as client:
+        assert client.match("r", 32, hashes) == 32
+        assert client.match("r", 28, hashes) == 16
+        worker._prefix_index = None
+        assert client.match("r", 32, hashes) == INDEX_OFF
+    assert worker.store.match_leases == [True, True]
 
 
 def test_a_parent_probe_sends_the_deepest_candidates_that_fit():
@@ -1597,6 +1837,7 @@ def _assert_per_key(worker, log, reason):
     _stored(worker, hashes, [16, 32])
     calls = list(store.calls)
     assert _per_key_hit(worker, hashes, 32) and not _per_key_hit(worker, hashes, 36)
+    assert _match(worker, 40, hashes) is None
     meta = MooncakeStoreConnectorMetadata(set())
     meta.snapshot_commits = [SnapshotCommit("r", 0, [16], hashes)]
     worker._capacity_only, worker.can_put = False, True
@@ -1928,21 +2169,30 @@ class _WorkerLookupClient(_KeysLookupClient):
 
     def __init__(self):
         super().__init__(None)
+        self.hits: dict[str, int] = {}
         self.block_hashes: dict[str, list[bytes]] = {}
 
     def lookup(self, req_id, keys, block_hashes, mode, non_block=False):
         self.block_hashes[req_id] = list(block_hashes)
         return super().lookup(req_id, keys, block_hashes, mode, non_block)
 
+    def match(self, req_id, top, block_hashes, non_block=False):
+        hit = self.worker.snapshot_match(top, block_hashes)
+        # As the real client decodes rank 0's answer once its index is off.
+        hit = INDEX_OFF if hit is None else hit
+        self.hits[req_id] = hit
+        self.block_hashes[req_id] = list(block_hashes)
+        return hit
+
 
 def test_a_prompt_the_engine_saved_and_committed_resumes_from_the_store():
     """Request A runs through the real `Scheduler`; its save jobs run through
     the real send thread into the store, and the scheduler's commits through
     rank 0 into the index. Request B, which shares A's first 64 tokens,
-    loads them from the store (the HBM cache was reset; the per-key lookup),
-    and only the rest is computed; its chain starts at that store hit. A's
-    tip is committed, and once it is evicted, B's prefix resumes at its
-    parent. The committed keys are the ones the send thread put."""
+    resumes at A's committed tip from the store (the HBM cache was reset),
+    and only the rest is computed; its chain starts at that store hit. Once
+    A's tip is evicted, B resumes at its parent. The committed keys are the
+    ones the send thread put."""
     store = FakePrefixStore()
     client = _WorkerLookupClient()
     shared = [7] * 64
@@ -2010,7 +2260,7 @@ def test_a_prompt_the_engine_saved_and_committed_resumes_from_the_store():
         on_scheduler=build,
     )
     tip = max(p for req, _, positions in commits if req == "r0" for p in positions)
-    assert tip == 64 and store_hits["r1"] == tip
+    assert tip == 64 and client.hits["r1"] == store_hits["r1"] == tip
     first_b = next(n["r1"] for n, _ in steps if "r1" in n)
     assert first_b == len(prompts[1]) - tip
     # The committed nodes name exactly the KV and states the send thread put.
@@ -2021,7 +2271,7 @@ def test_a_prompt_the_engine_saved_and_committed_resumes_from_the_store():
     worker = workers["rank0"]
     hashes = client.block_hashes["r1"]
     store.evict(worker._prefix_index.name, worker._snapshot_id(hashes, tip))
-    assert _resumes_at(worker, len(prompts[1]), hashes) == 32
+    assert _match(worker, len(prompts[1]), hashes) == 32
 
 
 # ---------------------------------------------------------------------------

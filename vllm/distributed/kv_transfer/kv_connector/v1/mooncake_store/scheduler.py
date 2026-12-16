@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 from typing import NamedTuple
 
 from vllm.config import VllmConfig
-from vllm.distributed.kv_transfer.kv_connector.store.interface import StoreLoadJob
 from vllm.distributed.kv_transfer.kv_connector.store.snapshots import SnapshotKind
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
@@ -24,7 +23,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     RequestTracker,
     SnapshotCommit,
     get_store_snapshot_layout,
+    per_key_group_ids,
     store_group_index,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
+    INDEX_OFF,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
     LookupKeyClient,
@@ -45,6 +48,7 @@ from vllm.v1.core.prefix_snapshot import (
     SnapshotSaves,
     is_junction_update,
     snapshot_infos,
+    snapshot_top,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
@@ -147,8 +151,7 @@ class _SnapshotReq:
     # The end of the last declaration; None until the first one after a
     # lookup (and so after preemption).
     declared: int | None = None
-    # The store's hit (0 until the store loads the request after the last
-    # lookup), and the request's hit (store or GPU).
+    # The store hit at the last lookup, and the request's hit (store or GPU).
     store_hit: int = 0
     hit: int = 0
     # Replay boundary -> KV saved under it: a generation (preemption replays
@@ -178,6 +181,8 @@ class MooncakeStoreScheduler:
         assert vllm_config.kv_transfer_config is not None
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         kvc_extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        self.lookup_async = kvc_extra_config.get("lookup_async", False)
+        # Skips lookup CPU cost on instances that never load KV from the store.
         self.enable_lookup = kvc_extra_config.get("enable_lookup", True)
         self.save_decode_cache = kvc_extra_config.get("save_decode_cache", False)
         kv_event_config = vllm_config.kv_events_config
@@ -245,11 +250,14 @@ class MooncakeStoreScheduler:
             kvc_extra_config.get("enable_prefix_index", False)
             and not self._capacity_only
         ):
-            kv_unit_tokens = kvc_extra_config.get("prefix_index_kv_unit_tokens")
-            self._init_snapshot_mode(
-                get_store_snapshot_layout(vllm_config, kv_cache_config),
-                None if kv_unit_tokens is None else int(kv_unit_tokens),
-            )
+            layout = get_store_snapshot_layout(vllm_config, kv_cache_config)
+            # A layout with `per_key` groups is looked up per key (worker rank
+            # 0 logs and counts it).
+            if not per_key_group_ids(kv_cache_config):
+                kv_unit_tokens = kvc_extra_config.get("prefix_index_kv_unit_tokens")
+                self._init_snapshot_mode(
+                    layout, None if kv_unit_tokens is None else int(kv_unit_tokens)
+                )
 
     def _init_snapshot_mode(
         self, layout: SnapshotLayout, kv_unit_tokens: int | None = None
@@ -263,43 +271,58 @@ class MooncakeStoreScheduler:
         self._snapshot_reqs: dict[str, _SnapshotReq] = {}
         self._snapshot_jobs: dict[int, _SnapshotJob] = {}
         self._snapshot_commits: list[SnapshotCommit] = []
+        # The current lookup pass's match (`m*`) per request, which the store
+        # side answers the pass's lookup from.
+        self.snapshot_matches: dict[str, int] = {}
 
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
         self._kv_cache_manager = kv_cache_manager
 
+    def _lookup_align(self) -> int:
+        # Fine-grained hits may land on a hash boundary inside a block; without
+        # partial hits, prefixes shorter than one physical block are skipped.
+        return (
+            self._hash_block_size if self.enable_partial_hash_hits else self._block_size
+        )
+
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
-    ) -> tuple[int, bool]:
-        """Core loads through the store side (`MooncakeKVStore`); every lookup
-        pass still lands here first, with the local hit. In snapshot mode it
-        (re)starts the request's chain. The store's hit is unknown here: it
-        is 0, as #44's for a store without the prefix, until the store loads
-        the request (`snapshot_loaded`)."""
+    ) -> tuple[int | None, bool]:
+        """Core plans loads through the store side (`MooncakeKVStore`); every
+        lookup pass still lands here first, with the local hit. In snapshot
+        mode this matches the request's deepest snapshot in the prefix index
+        (leased for its load) on every pass, restarts the request's chain
+        above it, and keeps it for the store side's answers. Returns None
+        while an async match is in flight."""
+        if not self.snapshot_mode:
+            return 0, False
+        request_id = request.request_id
+        self.snapshot_matches.pop(request_id, None)
         if (
-            self.snapshot_mode
-            and self.enable_lookup
-            and not request.skip_reading_external_kv
+            not self.enable_lookup
+            or request.skip_reading_external_kv
+            or request.num_tokens < self._lookup_align()
         ):
-            self._snapshot_matched_at(request, 0, num_computed_tokens)
+            return 0, False
+        block_hashes = request.block_hashes
+        top = snapshot_top(request.num_tokens, len(block_hashes), self._snapshot_layout)
+        hit_length = 0
+        if top >= self._snapshot_layout.granularity:
+            matched = self.client.match(
+                request_id, top, block_hashes, non_block=self.lookup_async
+            )
+            if matched is None:
+                # Match not ready yet; scheduler will retry on a later step.
+                return None, False
+            if matched == INDEX_OFF:
+                # Rank 0's index is off: the store answers this pass per key,
+                # and the scheduler leaves snapshot mode once rank 0 reports.
+                self._snapshot_matched_at(request, 0, num_computed_tokens)
+                return 0, False
+            hit_length = matched
+        self.snapshot_matches[request_id] = hit_length
+        self._snapshot_matched_at(request, hit_length, num_computed_tokens)
         return 0, False
-
-    def snapshot_loaded(self, job: StoreLoadJob) -> None:
-        """The store loads `job`: its request's store hit is the shortest
-        group end of its keys. Each group loads its blocks up to the hit and
-        only full attention may read a longer key of the hit's block
-        (`StoreLoadPlanner._available`), so a load with any other group ends
-        at the hit."""
-        if (
-            not self.snapshot_mode
-            or not job.keys
-            or (rec := self._snapshot_reqs.get(job.request_id)) is None
-        ):
-            return
-        group_ends: dict[int, int] = {}
-        for key in job.keys:
-            group_ends[key.group_id] = max(group_ends.get(key.group_id, 0), key.end)
-        rec.store_hit = min(group_ends.values())
-        rec.hit = max(rec.hit, rec.store_hit)
 
     def update_state_after_alloc(self, request: Request) -> None:
         """Track a request whose blocks were allocated, for its saves."""
@@ -755,6 +778,7 @@ class MooncakeStoreScheduler:
             # and every rank puts as main does.
             logger.info("Mooncake prefix index off: no more snapshot commits")
             self.snapshot_mode = False
+            self.snapshot_matches.clear()
         if self.snapshot_mode:
             # A job a rank did not store in full makes no snapshot resumable.
             for store_job_id in meta.failed_saves:

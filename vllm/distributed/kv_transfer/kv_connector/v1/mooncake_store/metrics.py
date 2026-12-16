@@ -3,10 +3,11 @@
 """Per-operation telemetry for MooncakeStoreConnector.
 
 Records one row per Mooncake RPC (`save_exists`, `save_put`, `load_get`,
-`lookup_exists`, `lookup_lease`, and with the prefix index `prefix_probe`
-and `prefix_commit`) with duration, key/byte counts, status, and
-failed-key count. Exposed to the logger via `KVConnectorLogging` and to Prometheus
-via `MooncakeStorePromMetrics`.
+`lookup_exists`, `lookup_lease`, and with the prefix index `prefix_match`,
+`prefix_probe`, `prefix_commit`) with duration, key/byte counts, status, and
+failed-key count; `prefix_index` with status `declined` counts a layout the
+prefix index cannot serve. Exposed to the logger via `KVConnectorLogging` and to
+Prometheus via `MooncakeStorePromMetrics`.
 """
 
 from dataclasses import dataclass

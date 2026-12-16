@@ -229,10 +229,11 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             )
             # Instances that never load KV from the store skip lookups.
             if self.connector_scheduler.enable_lookup:
+                scheduler = self.connector_scheduler
                 self._kv_store = MooncakeKVStore(
                     vllm_config,
-                    self.connector_scheduler.client,
-                    on_load=self.connector_scheduler.snapshot_loaded,
+                    scheduler.client,
+                    scheduler if scheduler.snapshot_mode else None,
                 )
         else:
             self.connector_worker = MooncakeStoreWorker(vllm_config, kv_cache_config)
