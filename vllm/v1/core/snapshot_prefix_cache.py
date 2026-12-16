@@ -1730,11 +1730,24 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
     def _commit(self, request: Request) -> None:
         index = self.index
         rid = request.request_id
+        # `commit` would visit no position and take no state.
+        rs = index.reqs.get(rid)
+        idle = (
+            rs is not None
+            and not index.pending_states
+            and (rs.tip is None or rs.tip.alive)
+        )
+        if idle and (index.pending_group_ids or not rs.committing):
+            return
         num_cached_tokens = min(
             self.single_type_managers[gid].num_cached_block.get(rid, 0)
             * self.group_block_sizes[gid]
             for gid in index.kv_group_ids
         )
+        if idle and round_down(num_cached_tokens, index.g) < (
+            (rs.tip.position if rs.tip is not None else 0) + index.g
+        ):
+            return
         index.commit(request, self.get_blocks(rid), num_cached_tokens)
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
