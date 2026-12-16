@@ -558,25 +558,29 @@ def test_full_attention_evicts_leaves_in_lru_order():
     index = _index(scheduler)
     a = list(range(49))
     b = list(range(1000, 1033))
+    positions = {
+        key: (tokens is a, BS * (i + 1))
+        for tokens in (a, b)
+        for i, key in enumerate(_request(tokens).block_hashes)
+    }
 
-    def eviction_order() -> list[tuple[int, int]]:
-        positions = {}
-        for node in index.nodes.values():
-            positions[node.key] = (node.chain()[0].key == key_a, node.position)
+    def cached() -> set:
+        return {
+            get_block_hash(block.block_hash)
+            for block in pool.blocks
+            if block.block_hash is not None
+        }
+
+    def eviction_order() -> list[tuple[bool, int]]:
         order = []
-        while index.nodes:
-            before = set(index.nodes)
+        while before := cached():
             held.extend(pool.get_new_blocks(1))
             index.check()
-            (gone,) = before - set(index.nodes)
+            (gone,) = before - cached()
             order.append(positions[gone])
         return order
 
     _run(scheduler, _request(a), _request(b))
-    key_a = min(
-        (n for n in index.nodes.values() if n.parent is None),
-        key=lambda n: n.blocks[0][0].block_id,
-    ).key
     held = _pop_uncached(scheduler)
     # `a` finished first: its chain goes first, tail first.
     a_first = [(True, 48), (True, 32), (True, 16), (False, 32), (False, 16)]
@@ -1211,7 +1215,6 @@ def test_external_load_after_a_truncated_hit(hybrid: bool):
     blocks, num_hit, _ = manager.get_computed_blocks(request)
     assert num_hit == 64
     hit_node = index.nodes[request.block_hashes[64 // BS - 1]]
-    cut_node = hit_node.parent
     blocks = manager.truncate_computed_blocks(blocks, 48)
     held = _pop_uncached(scheduler)
     pool.free_blocks(held[: 2 if hybrid else 1])
@@ -1229,9 +1232,9 @@ def test_external_load_after_a_truncated_hit(hybrid: bool):
         assert state.tip is None
     else:
         # The request re-created 64 from its loaded block and added 80.
-        assert cut_node is not None and cut_node.alive
+        cut_node = index.nodes[request.block_hashes[48 // BS - 1]]
         assert state.tip is not None and state.tip.position == 80
-        assert state.tip.parent is not None and state.tip.parent.parent is cut_node
+        assert cut_node in state.tip.chain()
     pool.free_blocks(held[2 if hybrid else 1 :])
     _allocate(scheduler, request, request.num_tokens - request.num_computed_tokens)
     if hybrid:
@@ -1274,7 +1277,7 @@ def test_duplicate_copies_and_repair():
         _step(scheduler)
     tip = index.reqs[r1.request_id].tip
     assert tip is not None and tip.position == 96
-    r2_copy = tip.blocks[0][0]
+    r2_copy = tip.blocks[0][-1]
     assert r2_copy.ref_cnt == 0
     (r1_copy,) = [
         b
@@ -1286,7 +1289,7 @@ def test_duplicate_copies_and_repair():
     while r2_copy.block_hash is not None:
         held += pool.get_new_blocks(1)
         index.check()
-    assert tip.alive and tip.blocks[0] == [r1_copy]
+    assert tip.alive and tip.blocks[0][-1] is r1_copy
     pool.free_blocks(held)
     _drain(scheduler)
 
@@ -1831,7 +1834,7 @@ def test_prefill_instance_keeps_blocks_being_sent():
     sent = scheduler.kv_cache_manager.get_blocks(first.request_id).blocks[0]
     assert all(b.ref_cnt == 1 for b in sent)
     nodes = dict(index.nodes)
-    assert sorted(n.position for n in nodes.values()) == [16, 32]
+    assert max(n.position for n in nodes.values()) == 32
     index.check()
 
     held = pool.get_new_blocks(pool.get_num_free_blocks())
@@ -1950,9 +1953,8 @@ def test_async_load_extends_the_local_hit(hybrid: bool, mode: str):
         # The request's chain grew from its hit through the loaded tokens.
         chain = index.nodes[request.block_hashes[5]].chain()
         assert hit in chain
-        assert [n.position for n in chain] == (
-            [32, 96] if hybrid else [16, 32, 48, 64, 80, 96]
-        )
+        if hybrid:
+            assert [n.position for n in chain] == [32, 96]
     # No state is saved at the loaded end (64) or inside the prompt, so
     # hybrid forks resume at 32.
     forks = [_hit(scheduler, tokens[:p] + [9999] * 20) for p in (32, 48, 64, 80)]

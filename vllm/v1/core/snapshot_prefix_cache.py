@@ -106,6 +106,7 @@ class SnapshotNode:
         "pins",
         "alive",
         "last_use",
+        "stamp",
     )
 
     def __init__(
@@ -137,9 +138,12 @@ class SnapshotNode:
         # Running requests whose tip is this node.
         self.pins = 0
         self.alive = True
-        # Clock value of the last touch: a full-attention release through
-        # it, or its unpin.
+        # Clock value of the last touch of the snapshot at `position`: a
+        # full-attention release through it, or its unpin.
         self.last_use = 0
+        # Full attention: the clock before the last release through the node,
+        # which touched the snapshot at each `q` it holds at `stamp + q // g`.
+        self.stamp: int | None = None
         gc_untrack(self)
 
     def chain(self) -> list["SnapshotNode"]:
@@ -233,6 +237,10 @@ class SnapshotIndex:
             sorted((*self.cacheable_group_ids, *self.tail_reach))
         )
         self.hash_block_size = block_pool.hash_block_size
+        # Every grid position a node's blocks reach is a snapshot (full
+        # attention): a node holds the run of them since its parent, and only
+        # its last one is in `nodes`. Elsewhere a node is one snapshot.
+        self.dense = not self.hybrid and not self.sub_block and not self.tail_reach
         # Window-only layouts: snapshots composed at lookup (`compose`).
         self.composable = self.hybrid and not self.pending_group_ids
         self.nodes: dict[BlockHash, SnapshotNode] = {}
@@ -386,6 +394,96 @@ class SnapshotIndex:
     def _resumable(self, node: SnapshotNode | None) -> bool:
         return node is not None and (not self.hybrid or node.state is not None)
 
+    # Nodes as runs of snapshots (full attention).
+
+    def _start(self, node: SnapshotNode) -> int:
+        return node.parent.position if node.parent is not None else 0
+
+    def _prev(self, node: SnapshotNode) -> int:
+        """The snapshot before `node`'s last: in it or its parent's."""
+        prev = node.position - self.g
+        return prev if self.dense and prev > self._start(node) else self._start(node)
+
+    def _last_use(self, node: SnapshotNode, position: int) -> int:
+        """`last_use` of the snapshot at `position` before `node`'s last."""
+        return 0 if node.stamp is None else node.stamp + position // self.g
+
+    def _blocks_between(
+        self, node: SnapshotNode, lo: int, hi: int
+    ) -> list[KVCacheBlock]:
+        """`node`'s blocks in `(lo, hi]` (full attention)."""
+        start = self._start(node)
+        out: list[KVCacheBlock] = []
+        for gid in self.kv_group_ids:
+            bs = self.block_sizes[gid]
+            out += node.blocks[gid][(lo - start) // bs : (hi - start) // bs]
+        return out
+
+    def _snapshot_at(
+        self,
+        block_hashes: Sequence[BlockHash],
+        position: int,
+        own: KVCacheBlock | None = None,
+    ) -> SnapshotNode | None:
+        """The node holding the snapshot at grid `position` on the path, if
+        any. `own`: the request's own full-attention block ending there, of
+        which a node holding the snapshot holds a cached copy."""
+        if not self.dense:
+            return self.nodes.get(self._key(block_hashes, position))
+        if own is not None and own.block_hash is not None:
+            held = self.owner[own.block_id]
+            if held is not None:
+                return held[0][0] if isinstance(held, list) else held[0]
+            key = own.block_hash
+        else:
+            key = make_block_hash_with_group_id(
+                self._key(block_hashes, position), self.kv_group_ids[0]
+            )
+        return self._holder(key)
+
+    def _cut(self, node: SnapshotNode, position: int) -> SnapshotNode:
+        """The node ending at `position`, one of `node`'s snapshots: `node`
+        or a new node taking `node`'s run up to `position`, which becomes its
+        parent in its place."""
+        if position == node.position:
+            return node
+        start = self._start(node)
+        blocks: list[list[KVCacheBlock]] = [[] for _ in self.block_sizes]
+        for gid in self.kv_group_ids:
+            n = (position - start) // self.block_sizes[gid]
+            blocks[gid] = node.blocks[gid][:n]
+            del node.blocks[gid][:n]
+        last = blocks[self.kv_group_ids[0]][-1].block_hash
+        assert last is not None
+        prefix = SnapshotNode(
+            get_block_hash(last), node.parent, position, tuple(blocks), None
+        )
+        prefix.stamp = node.stamp
+        prefix.last_use = self._last_use(node, position)
+        for gid in self.kv_group_ids:
+            entry = gc_untrack((prefix, gid))
+            for block in blocks[gid]:
+                self.owner[block.block_id] = entry
+        self._replace_child(node.parent, node.key, prefix.key)
+        node.parent = prefix
+        prefix.children.append(node.key)
+        self.nodes[prefix.key] = prefix
+        return prefix
+
+    def _rekey(self, node: SnapshotNode, key: BlockHash) -> None:
+        del self.nodes[node.key]
+        self._replace_child(node.parent, node.key, key)
+        node.key = key
+        self.nodes[key] = node
+
+    @staticmethod
+    def _replace_child(
+        parent: SnapshotNode | None, key: BlockHash, new: BlockHash
+    ) -> None:
+        if parent is not None:
+            children = parent.children
+            children[children.index(key)] = new
+
     # Match.
 
     def _holder(self, key: BlockHashWithGroupId) -> SnapshotNode | None:
@@ -442,23 +540,31 @@ class SnapshotIndex:
         block_hashes: Sequence[BlockHash],
         max_length: int,
         num_request_tokens: int | None = None,
-    ) -> SnapshotNode | None:
+    ) -> tuple[SnapshotNode | None, int]:
         """The deepest resumable snapshot on the request's path, at most
         `max_length` tokens, for a request of `num_request_tokens` tokens
-        (default `max_length + 1`)."""
+        (default `max_length + 1`): its node and position, or (None, 0)."""
         if num_request_tokens is None:
             num_request_tokens = max_length + 1
         top = min(max_length, len(block_hashes) * self.hash_block_size)
         bs = self.block_sizes[self.kv_group_ids[0]]
         covered = self._coverage(block_hashes, top // bs, num_request_tokens)
-        nodes = self.nodes
         for p in self._covered_positions(top, covered):
-            node = nodes.get(self._key(block_hashes, p))
+            node = self._snapshot_at(block_hashes, p)
             if self._resumable(node) and self.tail_cached(
                 block_hashes, p, num_request_tokens
             ):
-                return node
-        return None
+                return node, p
+        return None, 0
+
+    def hit_blocks(
+        self, node: SnapshotNode, position: int, gid: int
+    ) -> list[KVCacheBlock]:
+        """Full-attention group `gid`'s blocks of the snapshot at `position`,
+        one of `node`'s."""
+        blocks = [b for n in node.chain()[:-1] for b in n.blocks[gid]]
+        bs = self.block_sizes[gid]
+        return blocks + node.blocks[gid][: (position - self._start(node)) // bs]
 
     def tail_start(self, gid: int, num_request_tokens: int) -> int:
         """The first block of tail group `gid` a request of
@@ -596,6 +702,11 @@ class SnapshotIndex:
             last = hit[self.kv_group_ids[0]]
         if not last or last[-1].block_hash is None:
             return None
+        if self.dense:
+            node = self._holder(last[-1].block_hash)
+            if node is None or last[-1].block_hash_num_tokens != position:
+                return None
+            return self._cut(node, position)
         node = self.nodes.get(get_block_hash(last[-1].block_hash))
         if node is None or node.position != position or not self._resumable(node):
             return None
@@ -787,42 +898,73 @@ class SnapshotIndex:
                 if window is not None:
                     windows[p] = window
             positions = list(windows)
-        # Full attention pins only the last node: each node of its dense chain
-        # is the parent of the next, so unpinning it on the way changes nothing.
+        # Full attention pins only the last snapshot: each one of its dense
+        # chain is the parent of the next, so unpinning it on the way changes
+        # nothing. `tip` is the node holding the snapshot at `pos0`.
         tip = rs.tip
+        kv0 = self.kv_group_ids[0]
+        bs0 = self.block_sizes[kv0]
         for p in positions:
-            key = self._key(request.block_hashes, p)
-            node = self.nodes.get(key)
+            if p <= pos0:
+                continue
+            own = tables[kv0][p // bs0 - 1] if self.dense else None
+            node = self._snapshot_at(request.block_hashes, p, own)
             if node is None:
                 if self.sub_block and not self._cover(request, tables, p):
                     continue
                 if tip is None and rs.num_hit:
                     # A truncated hit: extend the deepest snapshot on the
                     # request's path, whose blocks other requests hold.
-                    anchor = self._deepest_on_path(request.block_hashes, p)
-                    if anchor is not None:
+                    found = self._deepest_on_path(request.block_hashes, p)
+                    if found is not None:
+                        anchor = self._cut(*found)
                         self._move_pin(rs, anchor)
                         tip, pos0 = anchor, anchor.position
-                node = self._new_node(tip, pos0, p, key, tables, windows.get(p))
+                end = p
+                while (
+                    self.dense
+                    and end + g <= num_cached_tokens
+                    and self._snapshot_at(
+                        request.block_hashes,
+                        end + g,
+                        tables[kv0][(end + g) // bs0 - 1],
+                    )
+                    is None
+                ):
+                    end += g
+                node = self._new_node(
+                    tip and self._cut(tip, pos0),
+                    pos0,
+                    end,
+                    request.block_hashes,
+                    tables,
+                    windows.get(p),
+                    rs,
+                )
+                if node is not None and node.position < end:
+                    tip, pos0, node = node, node.position, None
                 if node is None:
                     rs.committing = False
                     logger.debug("Snapshot commit of %s stopped", request.request_id)
                     break
+                p = end
             else:
                 # The request's blocks from where its chain and `node`'s part
                 # are copies (`_release`).
-                rs.first_dup = min(rs.first_dup, pos0 if node.parent is tip else 0)
+                rs.first_dup = min(
+                    rs.first_dup, pos0 if self.dense or node.parent is tip else 0
+                )
                 if self.hybrid and node.state is None:
                     self._set_state(node, windows[p])
                 self._adopt_tails(node, tables)
-                if not self.hybrid:
+                if not self.hybrid and node.position == p:
                     # A leaf passed on the way gets a child or the pin.
                     self._pop_candidate(node)
             if self.hybrid:
                 self._move_pin(rs, node)
             tip, pos0 = node, p
         if tip is not None:
-            self._move_pin(rs, tip)
+            self._move_pin(rs, self._cut(tip, pos0))
         for window in states.values():
             for block in window:
                 if self.owner[block.block_id] is None:
@@ -883,15 +1025,15 @@ class SnapshotIndex:
 
     def _deepest_on_path(
         self, block_hashes: Sequence[BlockHash], below: int
-    ) -> SnapshotNode | None:
-        """The deepest live node on the path of `block_hashes` before
-        `below`, resumable or not."""
+    ) -> tuple[SnapshotNode, int] | None:
+        """The deepest live snapshot on the path of `block_hashes` before
+        `below`, resumable or not: its node and position."""
         bs = self.block_sizes[self.kv_group_ids[0]]
         covered = self._coverage(block_hashes, (below - 1) // bs)
         for p in self._covered_positions(below - 1, covered):
-            node = self.nodes.get(self._key(block_hashes, p))
+            node = self._snapshot_at(block_hashes, p)
             if node is not None:
-                return node
+                return node, p
         return None
 
     def _new_node(
@@ -899,37 +1041,71 @@ class SnapshotIndex:
         parent: SnapshotNode | None,
         start: int,
         end: int,
-        key: BlockHash,
+        block_hashes: Sequence[BlockHash],
         tables: Sequence[Sequence[KVCacheBlock]],
         window: list[KVCacheBlock] | None,
+        rs: _ReqState | None = None,
     ) -> SnapshotNode | None:
+        """The node of the snapshot at `end` over `parent` (at `start`), or,
+        full attention, of the snapshots up to the last one in `(start, end]`
+        the request's blocks can hold: `parent` itself grown where the
+        snapshot at its end becomes an interior one unchanged, else a new
+        child."""
+        # Tokens up to which the request's blocks can hold a snapshot.
+        limit = end
+        for gid in self.kv_group_ids:
+            bs = self.block_sizes[gid]
+            table = tables[gid]
+            first = start // bs
+            limit = min(limit, len(table) * bs)
+            for k in range(first, cdiv(limit, bs)):
+                b = table[k]
+                if b.is_null or b.block_hash is None:
+                    limit = k * bs
+                    break
+                if (k + 1) * bs > limit:
+                    continue
+                # A block starting before `start` is the request's own block
+                # at its tip's tail, which only tails may hold.
+                if b.block_hash_num_tokens != (k + 1) * bs or (
+                    self.owner[b.block_id] is not None
+                    and not (
+                        k == first
+                        and start % bs
+                        and all(
+                            self._keyed_at_node(n, g, b)
+                            for n, g in self._owners(b.block_id)
+                        )
+                    )
+                ):
+                    limit = (k + 1) * bs - 1
+                    break
+        if limit < end:
+            end = round_down(limit, self.g) if self.dense else start
+        if end <= start:
+            return None
+        key = self._key(block_hashes, end)
         blocks: list[list[KVCacheBlock]] = [[] for _ in self.block_sizes]
         for gid in self.kv_group_ids:
             bs = self.block_sizes[gid]
-            first, stop = start // bs, cdiv(end, bs)
-            delta = list(tables[gid][first:stop])
-            if len(delta) != stop - first:
-                return None
-            for k, b in enumerate(delta, first):
-                if b.is_null or b.block_hash is None:
-                    return None
-                if (k + 1) * bs > end:
-                    continue
-                if b.block_hash_num_tokens != (k + 1) * bs:
-                    return None
-                # A block starting before `start` is the request's own block
-                # at its tip's tail, which only tails may hold.
-                if self.owner[b.block_id] is not None and not (
-                    k == first
-                    and start % bs
-                    and all(
-                        self._keyed_at_node(n, g, b)
-                        for n, g in self._owners(b.block_id)
-                    )
-                ):
-                    return None
-            blocks[gid] = delta
+            blocks[gid] = list(tables[gid][start // bs : cdiv(end, bs)])
         assert window is None or self.hybrid
+        if (
+            self.dense
+            and rs is not None
+            and parent is not None
+            and not parent.children
+            and parent.last_use == 0
+            and parent.stamp is None
+            and parent.pins == (parent is rs.tip)
+        ):
+            # Its snapshot at `start` keeps `last_use` 0 and gets one child.
+            for gid in self.kv_group_ids:
+                parent.blocks[gid].extend(blocks[gid])
+                self._own(parent, gid, blocks[gid])
+            parent.position = end
+            self._rekey(parent, key)
+            return parent
         node = SnapshotNode(key, parent, end, tuple(blocks), None)
         for gid in self.kv_group_ids:
             self._own(node, gid, blocks[gid])
@@ -962,10 +1138,9 @@ class SnapshotIndex:
         start = tip.position if tip is not None else 0
         if not last_state <= start < end or (tip is not None and not tip.alive):
             return
-        key = self._key(request.block_hashes, end)
-        if key in self.nodes:
+        if self._key(request.block_hashes, end) in self.nodes:
             return
-        node = self._new_node(tip, start, end, key, tables, None)
+        node = self._new_node(tip, start, end, request.block_hashes, tables, None)
         if node is not None:
             self._touch(node)
             self.lru[node] = None
@@ -988,12 +1163,13 @@ class SnapshotIndex:
             return
         if rs.tip.alive and not self.hybrid:
             # No node of the chain is a candidate: the tip is pinned and the
-            # others have children.
+            # others have children. The snapshot at `q` gets the `q // g`-th
+            # tick of the chain.
             clock = self.clock
             for node in rs.tip.chain():
-                clock += 1
-                node.last_use = clock
-            self.clock = clock
+                node.stamp = clock
+                node.last_use = clock + node.position // self.g
+            self.clock = clock + rs.tip.position // self.g
         self._unpin(rs.tip)
 
     def _deprioritize_superseded_state(self, request: Request, rs: _ReqState) -> None:
@@ -1065,11 +1241,14 @@ class SnapshotIndex:
     def _make_room(self, short: int) -> None:
         while short > 0:
             for victim in itertools.chain(self.deprioritized, self.lru):
-                blocks = (
-                    victim.state
-                    if self.hybrid and victim.children
-                    else victim.all_blocks()
-                )
+                # What evicting `victim`'s last snapshot frees.
+                prev = self._prev(victim)
+                if self.hybrid and victim.children:
+                    blocks = victim.state
+                elif prev > self._start(victim):
+                    blocks = self._blocks_between(victim, prev, victim.position)
+                else:
+                    blocks = victim.all_blocks()
                 assert blocks is not None
                 # Skip a victim whose free blocks other windows still hold:
                 # dropping it frees nothing and loses a resumable snapshot.
@@ -1079,6 +1258,8 @@ class SnapshotIndex:
                 return
             if self.hybrid and victim.children:
                 short -= self._drop_state(victim)
+            elif prev > self._start(victim):
+                short -= self._drop_last(victim, blocks)
             else:
                 short -= self._remove(victim)
 
@@ -1126,6 +1307,23 @@ class SnapshotIndex:
             moved += self._remove(node)
         return moved
 
+    def _drop_last(self, node: SnapshotNode, blocks: list[KVCacheBlock]) -> int:
+        """Remove the last snapshot (`blocks`) of a leaf holding several; the
+        one before it becomes a candidate, as `_remove` makes a parent left
+        without children."""
+        self._pop_candidate(node)
+        start = self._start(node)
+        moved = self._reclaim(node, blocks)
+        node.position -= self.g
+        node.last_use = self._last_use(node, node.position)
+        for gid in self.kv_group_ids:
+            del node.blocks[gid][(node.position - start) // self.block_sizes[gid] :]
+        last = node.blocks[self.kv_group_ids[0]][-1].block_hash
+        assert last is not None
+        self._rekey(node, get_block_hash(last))
+        self._insert_lru(node)
+        return moved
+
     def _remove(self, node: SnapshotNode) -> int:
         """Remove `node` and its subtree; cascade to the ancestors that are
         left with nothing to resume from."""
@@ -1154,7 +1352,14 @@ class SnapshotIndex:
         node.alive = False
         del self.nodes[node.key]
         self._pop_candidate(node)
-        return self._reclaim(node, node.all_blocks())
+        start = self._start(node)
+        if not self.dense or node.position - start == self.g:
+            return self._reclaim(node, node.all_blocks())
+        # Snapshot by snapshot, as for one node each.
+        return sum(
+            self._reclaim(node, self._blocks_between(node, q, q + self.g))
+            for q in range(start, node.position, self.g)
+        )
 
     def _rehome(
         self,
@@ -1210,7 +1415,15 @@ class SnapshotIndex:
                     assert node.state is not None
                     node.state.remove(block)
                     self._drop_state(node)
+                elif not self.dense:
+                    self._remove(node)
                 else:
+                    # Keep the snapshots before the block's.
+                    start = self._start(node)
+                    i = node.blocks[gid].index(block)
+                    q = round_down(start + i * self.block_sizes[gid], self.g)
+                    if q > start:
+                        self._cut(node, q)
                     self._remove(node)
 
     def clear(self) -> None:
@@ -1239,7 +1452,8 @@ class SnapshotIndex:
                 assert self.nodes[child].parent is node
             assert node.position % g == 0
             if not self.hybrid:
-                assert node.position - start == g, "full attention: dense chain"
+                # Full attention: a dense chain.
+                assert node.position - start == g or self.dense
             for gid in self.kv_group_ids:
                 bs = self.block_sizes[gid]
                 first = start // bs
@@ -1612,8 +1826,9 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                 block_hashes, max_cache_hit_length, num_request_tokens
             )
         index = self.index
-        node = index.match(block_hashes, max_cache_hit_length, num_request_tokens)
-        position = node.position if node is not None else 0
+        node, position = index.match(
+            block_hashes, max_cache_hit_length, num_request_tokens
+        )
         num_uncached_common_prefix_tokens = 0
         if index.hybrid or index.tail_reach:
             # Block mode's shared-prefix junction: full-attention KV cached past
@@ -1637,9 +1852,8 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             )
         hit_blocks: list[list[KVCacheBlock]] = [[] for _ in self.single_type_managers]
         if node is not None and not index.hybrid:
-            chain = node.chain()
             for gid in index.kv_group_ids:
-                hit_blocks[gid] = [b for n in chain for b in n.blocks[gid]]
+                hit_blocks[gid] = index.hit_blocks(node, position, gid)
         elif node is not None:
             # Hybrid roots can overlap (a junction root inside an older
             # root's delta): take the copies block mode would, so running
@@ -1713,8 +1927,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                 break
             limit -= 1
             longest = None
-        node = index.match(block_hashes, limit, num_request_tokens)
-        position = node.position if node is not None else 0
+        node, position = index.match(block_hashes, limit, num_request_tokens)
         for gid in index.kv_group_ids:
             bs = self.group_block_sizes[gid]
             blocks = hit_blocks[gid]
