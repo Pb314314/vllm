@@ -68,6 +68,14 @@ class BlockHashToBlockMap:
         block_id = self._cache.get(key)
         return None if block_id is None else self._blocks[block_id]
 
+    def block_ids(self, key: BlockHashWithGroupId) -> Iterable[int]:
+        """The ids of every block cached under the given key."""
+        dup_ids = self._dup_ids.get(key)
+        if dup_ids is not None:
+            return dup_ids
+        block_id = self._cache.get(key)
+        return () if block_id is None else (block_id,)
+
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
         """Checks whether the key maps to the given block ID."""
         dup_ids = self._dup_ids.get(key)

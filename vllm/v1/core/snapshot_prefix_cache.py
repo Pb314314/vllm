@@ -388,6 +388,54 @@ class SnapshotIndex:
 
     # Match.
 
+    def _holder(self, key: BlockHashWithGroupId) -> SnapshotNode | None:
+        """A node holding a cached copy of `key`."""
+        for block_id in self.pool.cached_block_hash_to_block.block_ids(key):
+            if (held := self.owner[block_id]) is not None:
+                return held[0][0] if isinstance(held, list) else held[0]
+        return None
+
+    def _coverage(
+        self,
+        block_hashes: Sequence[BlockHash],
+        num_blocks: int,
+        num_request_tokens: int | None = None,
+    ) -> int:
+        """How many of the first `num_blocks` full-attention blocks (of the
+        first group) on the path of `block_hashes` nodes hold, and, for a
+        request of `num_request_tokens` tokens, tail groups have cached. Both
+        are downward-closed along the path (a live node's chain is cached):
+        gallop, then bisect."""
+        gid = self.kv_group_ids[0]
+        bs = self.block_sizes[gid]
+
+        def covered(k: int) -> bool:
+            key = make_block_hash_with_group_id(self._key(block_hashes, k * bs), gid)
+            return self._holder(key) is not None and (
+                num_request_tokens is None
+                or self.tail_cached(block_hashes, k * bs, num_request_tokens)
+            )
+
+        lo, step = 0, 1
+        while lo + step <= num_blocks and covered(lo + step):
+            lo, step = lo + step, step * 2
+        hi = min(lo + step - 1, num_blocks)
+        while lo < hi:
+            mid = lo + (hi - lo + 1) // 2
+            if covered(mid):
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
+    def _covered_positions(self, limit: int, num_blocks: int) -> range:
+        """Grid positions up to `limit`, deepest first, where a node can be
+        on the path when nodes hold its first `num_blocks` full-attention
+        blocks: a node's chain holds every full block before it."""
+        bs = self.block_sizes[self.kv_group_ids[0]]
+        top = round_down(min(limit, (num_blocks + 1) * bs - 1), self.g)
+        return range(top, 0, -self.g)
+
     def match(
         self,
         block_hashes: Sequence[BlockHash],
@@ -397,42 +445,19 @@ class SnapshotIndex:
         """The deepest resumable snapshot on the request's path, at most
         `max_length` tokens, for a request of `num_request_tokens` tokens
         (default `max_length + 1`)."""
-        g = self.g
-        top = min(max_length, len(block_hashes) * self.hash_block_size) // g
         if num_request_tokens is None:
             num_request_tokens = max_length + 1
-
-        def ok(k: int) -> SnapshotNode | None:
-            node = self.nodes.get(self._key(block_hashes, k * g))
-            if not self._resumable(node) or not self.tail_cached(
-                block_hashes, k * g, num_request_tokens
+        top = min(max_length, len(block_hashes) * self.hash_block_size)
+        bs = self.block_sizes[self.kv_group_ids[0]]
+        covered = self._coverage(block_hashes, top // bs, num_request_tokens)
+        nodes = self.nodes
+        for p in self._covered_positions(top, covered):
+            node = nodes.get(self._key(block_hashes, p))
+            if self._resumable(node) and self.tail_cached(
+                block_hashes, p, num_request_tokens
             ):
-                return None
-            return node
-
-        lo, best = 0, None
-        if not self.hybrid:
-            # Downward-closed along the path: gallop, then bisect.
-            step = 1
-            while lo + step <= top and (node := ok(lo + step)) is not None:
-                lo, best, step = lo + step, node, step * 2
-            hi = min(lo + step - 1, top)
-            while lo < hi:
-                mid = lo + (hi - lo + 1) // 2
-                if (node := ok(mid)) is not None:
-                    lo, best = mid, node
-                else:
-                    hi = mid - 1
-        else:
-            # States are sparse: top-down, first hit wins. Most positions
-            # have no node, so look the key up before the full check.
-            nodes, hbs = self.nodes, self.hash_block_size
-            for k in range(top, 0, -1):
-                if block_hashes[k * g // hbs - 1] not in nodes:
-                    continue
-                if (node := ok(k)) is not None:
-                    return node
-        return best
+                return node
+        return None
 
     def tail_start(self, gid: int, num_request_tokens: int) -> int:
         """The first block of tail group `gid` a request of
@@ -840,8 +865,10 @@ class SnapshotIndex:
     ) -> SnapshotNode | None:
         """The deepest live node on the path of `block_hashes` before
         `below`, resumable or not."""
-        for k in range((below - 1) // self.g, 0, -1):
-            node = self.nodes.get(self._key(block_hashes, k * self.g))
+        bs = self.block_sizes[self.kv_group_ids[0]]
+        covered = self._coverage(block_hashes, (below - 1) // bs)
+        for p in self._covered_positions(below - 1, covered):
+            node = self.nodes.get(self._key(block_hashes, p))
             if node is not None:
                 return node
         return None
