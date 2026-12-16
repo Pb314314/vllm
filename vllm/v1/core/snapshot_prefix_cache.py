@@ -1259,7 +1259,7 @@ class SnapshotIndex:
             if self.hybrid and victim.children:
                 short -= self._drop_state(victim)
             elif prev > self._start(victim):
-                short -= self._drop_last(victim, blocks)
+                short -= self._drop_last(victim, blocks, short)
             else:
                 short -= self._remove(victim)
 
@@ -1307,15 +1307,33 @@ class SnapshotIndex:
             moved += self._remove(node)
         return moved
 
-    def _drop_last(self, node: SnapshotNode, blocks: list[KVCacheBlock]) -> int:
+    def _drop_last(
+        self, node: SnapshotNode, blocks: list[KVCacheBlock], short: int
+    ) -> int:
         """Remove the last snapshot (`blocks`) of a leaf holding several; the
         one before it becomes a candidate, as `_remove` makes a parent left
-        without children."""
+        without children. Then the next ones while that candidate would be
+        the first victim again, until `short` blocks are free."""
         self._pop_candidate(node)
         start = self._start(node)
-        moved = self._reclaim(node, blocks)
-        node.position -= self.g
-        node.last_use = self._last_use(node, node.position)
+        moved = 0
+        while True:
+            moved += self._reclaim(node, blocks)
+            node.position -= self.g
+            node.last_use = self._last_use(node, node.position)
+            prev = node.position - self.g
+            # The candidate list is sorted by `last_use`, and `_insert_lru`
+            # puts `node` after the others with the same `last_use`.
+            if not (
+                moved < short
+                and prev > start
+                and not self.deprioritized
+                and (not self.lru or next(iter(self.lru)).last_use > node.last_use)
+            ):
+                break
+            blocks = self._blocks_between(node, prev, node.position)
+            if not self._frees_a_block(node, blocks):
+                break
         for gid in self.kv_group_ids:
             del node.blocks[gid][(node.position - start) // self.block_sizes[gid] :]
         last = node.blocks[self.kv_group_ids[0]][-1].block_hash
