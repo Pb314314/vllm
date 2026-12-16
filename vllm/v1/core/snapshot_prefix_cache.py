@@ -159,7 +159,7 @@ class SnapshotNode:
 
 
 class _ReqState:
-    __slots__ = ("tip", "committing", "num_hit")
+    __slots__ = ("tip", "committing", "num_hit", "first_dup")
 
     def __init__(
         self, tip: SnapshotNode | None, committing: bool, num_hit: int = 0
@@ -170,6 +170,10 @@ class _ReqState:
         self.committing = committing
         # Tokens of the request's local prefix-cache hit.
         self.num_hit = num_hit
+        # Where the first snapshot the request adopted (instead of saving its
+        # own copy of the blocks) starts: past its hit, its blocks before
+        # this and its tip are held by its own snapshots.
+        self.first_dup = 1 << 62
 
 
 _Owner = tuple[SnapshotNode, int] | list[tuple[SnapshotNode, int]] | None
@@ -244,6 +248,9 @@ class SnapshotIndex:
         # Hybrid tip chains by key, as `MambaManager._tips`.
         self.tips: dict[BlockHash, BlockHash | None] = {}
         self.clock = 0
+        # Inside `make_room`: the blocks each `_reclaim` moved, for one
+        # prepend at the end.
+        self.moved: list[list[KVCacheBlock]] | None = None
         self.reqs: dict[str, _ReqState] = {}
         # Keys `_cover` added in this step: their block's KV is written by
         # this step's forward, so a lookup does not resume there yet.
@@ -756,6 +763,9 @@ class SnapshotIndex:
                     logger.debug("Snapshot commit of %s stopped", request.request_id)
                     break
             else:
+                # The request's blocks from where its chain and `node`'s part
+                # are copies (`_release`).
+                rs.first_dup = min(rs.first_dup, pos0 if node.parent is tip else 0)
                 if self.hybrid and node.state is None:
                     self._set_state(node, windows[p])
                 self._adopt_tails(node, tables)
@@ -992,6 +1002,19 @@ class SnapshotIndex:
     def make_room(self, num_blocks: int) -> None:
         """Free victims until the next `num_blocks` pops take uncached blocks."""
         short = num_blocks - self.pool.get_num_uncached_free_blocks(num_blocks)
+        if short <= 0:
+            return
+        self.moved = []
+        try:
+            self._make_room(short)
+        finally:
+            moved, self.moved = self.moved, None
+            # As one prepend per `_reclaim`: the last moved first.
+            self.pool.free_block_queue.prepend_n(
+                [block for group in reversed(moved) for block in group]
+            )
+
+    def _make_room(self, short: int) -> None:
         while short > 0:
             for victim in itertools.chain(self.deprioritized, self.lru):
                 blocks = (
@@ -1040,7 +1063,10 @@ class SnapshotIndex:
             if _queued(block):
                 self.pool.free_block_queue.remove(block)
                 moved.append(block)
-        self.pool.free_block_queue.prepend_n(moved)
+        if self.moved is not None:
+            self.moved.append(moved)
+        else:
+            self.pool.free_block_queue.prepend_n(moved)
         return len(moved)
 
     def _drop_state(self, node: SnapshotNode) -> int:
@@ -1801,12 +1827,15 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         # Blocks this request hashed for a step that never ran (preempted
         # inside the scheduling step that cached them) hold no KV. A failed
         # async load frees the request at 0 computed tokens; its hit stays.
+        num_computed = request.num_computed_tokens
         for gid in index.cacheable_group_ids:
-            for block in tables[gid][num_hit // self.group_block_sizes[gid] :]:
+            # A full-attention block keys at most the tokens up to its end.
+            start = max(num_hit, num_computed) if gid in index.kv_group_ids else num_hit
+            for block in tables[gid][start // self.group_block_sizes[gid] :]:
                 if (
                     block.block_hash is not None
                     and block.block_hash_num_tokens is not None
-                    and block.block_hash_num_tokens > request.num_computed_tokens
+                    and block.block_hash_num_tokens > num_computed
                 ):
                     pool._maybe_evict_cached_block(block)
         for manager in self.single_type_managers:
@@ -1825,9 +1854,20 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         # only blocks left with a partial-tail key (their node was dropped):
         # no snapshot can own them. A block another request holds is
         # uncached when that one frees it (`free_blocks`).
+        # Full-attention blocks of one hash block have no partial key: before
+        # the hit they are hit blocks; then up to the tip, the request's own
+        # snapshots hold them.
+        owned_end = 0
+        if rs is not None and not index.sub_block:
+            owned_end = num_hit
+            if rs.tip is not None and rs.tip.alive:
+                owned_end = max(num_hit, min(rs.first_dup, rs.tip.position))
         for gid in index.cacheable_group_ids:
             bs = self.group_block_sizes[gid]
-            for i, block in enumerate(tables[gid]):
+            first = 0
+            if gid in index.kv_group_ids and bs == index.hash_block_size:
+                first = owned_end // bs
+            for i, block in enumerate(tables[gid][first:], first):
                 if (
                     block.block_hash is not None
                     and index.owner[block.block_id] is None
