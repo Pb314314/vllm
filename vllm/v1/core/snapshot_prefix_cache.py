@@ -357,15 +357,16 @@ class SnapshotIndex:
         if self.hybrid:
             # A KV-only leaf is a finished request's tail (`keep_tail`).
             return not node.children or (
-                node.state is not None and len(node.children) == 1
+                node.state is not None
+                and (len(node.children) == 1 or not self.pending_group_ids)
             )
         return not node.children
 
     def _fork(self, node: SnapshotNode) -> bool:
-        """An idle state two or more branches resume from, kept out of `lru`
-        as #73790 keeps its checkpoints with several children."""
+        """An idle recurrent state two or more branches resume from: it
+        leaves `lru` until one branch is left."""
         return (
-            self.hybrid
+            bool(self.pending_group_ids)
             and node.alive
             and not node.pins
             and node.state is not None
