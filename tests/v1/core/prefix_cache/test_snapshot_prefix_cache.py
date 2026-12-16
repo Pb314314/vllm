@@ -716,6 +716,22 @@ def test_superseded_turn_goes_first(layout: str):
     )
 
 
+def test_unused_prompt_end_state_goes_first():
+    """A turn that resumed from the previous turn's decode-end state (`a2`)
+    did not use that turn's prompt-end state (`a1`): it goes ahead of an
+    older session `b`."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    index = _index(scheduler)
+    labels = {_turn(scheduler, list(range(5000, 5037))): "b"}
+    first = _request(list(range(37)), max_tokens=20)
+    _run(scheduler, first)
+    labels[index.nodes[first.block_hashes[1]]] = "a1"
+    labels[index.nodes[first.block_hashes[2]]] = "a2"
+    labels[_turn(scheduler, [*first.all_token_ids, *range(100, 116)])] = "a3"
+    assert [labels[n] for n in index.deprioritized] == ["a1"]
+    assert _eviction_order(scheduler, labels) == ["a1", "b", "a2", "a3"]
+
+
 def test_fork_point_is_not_deprioritized():
     """A state two requests resumed from (a fork, `a1` -> `x2`, `y2`) stays in
     LRU order when a branch moves on (`x3`), as in block mode."""
