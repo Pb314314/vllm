@@ -1027,15 +1027,14 @@ class SnapshotIndex:
         (default `lru`)."""
         if queue is None:
             queue = self.lru
-        older = []
-        for n in queue:
-            if n.last_use > node.last_use:
+        newer = []
+        for n in reversed(queue):
+            if n.last_use <= node.last_use:
                 break
-            older.append(n)
+            newer.append(n)
         queue[node] = None
-        queue.move_to_end(node, last=False)
-        for n in reversed(older):
-            queue.move_to_end(n, last=False)
+        for n in reversed(newer):
+            queue.move_to_end(n)
 
     # Eviction.
 
