@@ -230,6 +230,7 @@ When `--api-key` is configured, the following endpoints require Bearer token aut
 - `/v1/load_lora_adapter` - Load a LoRA adapter (can alter model behavior; only available when `--enable-lora` is set and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`)
 - `/v1/unload_lora_adapter` - Unload a LoRA adapter (can alter model behavior; only available when `--enable-lora` is set and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`)
 - `/inference/v1/generate` - Generate completions (available when `--enable-scale-out` is set, or with `--tokens-only`; otherwise returns HTTP 403 with instructions to enable it)
+- `/inference/v1/snapshot/layout` - Prefix-cache block hash parameters, including `none_hash`, and the snapshot namespace (same availability as `/inference/v1/generate`; only with a cryptographic hash algorithm; see [Prefix Snapshots for Routers](../features/prefix_snapshots.md))
 - `/cohere/v2/chat/render` - Render Cohere Chat v2 requests (requires `VLLM_ENABLE_COHERE_API=1` and either `--enable-scale-out` or `--tokens-only`)
 - `/v2/embed` - Cohere Embed API
 - `/v2/rerank` - Cohere Rerank API

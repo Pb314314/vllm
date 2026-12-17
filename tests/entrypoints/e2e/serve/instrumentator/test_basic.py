@@ -94,6 +94,32 @@ async def test_check_health(server: RemoteOpenAIServer):
     assert response.status_code == HTTPStatus.OK
 
 
+@pytest.mark.skip_rust_frontend("does not serve the snapshot layout yet")
+def test_snapshot_layout_needs_scale_out(server: RemoteOpenAIServer):
+    """The snapshot endpoints sit with `/inference/v1/generate`, behind
+    `--enable-scale-out`, so a plain server must not serve them."""
+    response = requests.get(server.url_for("inference/v1/snapshot/layout"))
+    assert response.status_code == HTTPStatus.FORBIDDEN
+
+
+@pytest.mark.skip_rust_frontend("does not serve the snapshot layout yet")
+@pytest.mark.parametrize("server_args", [["--enable-scale-out"]], indirect=True)
+def test_snapshot_layout(server: RemoteOpenAIServer):
+    response = requests.get(server.url_for("inference/v1/snapshot/layout"))
+    response.raise_for_status()
+    layout = response.json()
+    assert set(layout) == {
+        "namespace",
+        "hash_block_size",
+        "hash_algo",
+        "none_hash",
+        "lookahead",
+        "enable_tower_connector_lora",
+    }
+    assert layout["namespace"].startswith("vllm-")
+    assert layout["lookahead"] == 0
+
+
 @pytest.mark.parametrize(
     "server_args",
     [
