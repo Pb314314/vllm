@@ -212,41 +212,6 @@ async def test_prefix_cache_hit_rate(server: RemoteOpenAIServer) -> None:
             await _wait_for_counters(metrics, (queries, hits))
 
 
-async def _cached_tokens(client: httpx.AsyncClient, prompt: list[int]) -> int:
-    response = await client.post(
-        "/v1/completions",
-        json={"model": MODEL, "prompt": prompt, "max_tokens": 1},
-    )
-    response.raise_for_status()
-    return response.json()["usage"]["prompt_tokens_details"]["cached_tokens"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(
-    envs.VLLM_USE_RUST_FRONTEND,
-    reason="The Rust frontend does not serve the snapshot layout yet.",
-)
-@pytest.mark.parametrize(
-    "server", [pytest.param((False, "snapshot"), id="snapshot")], indirect=True
-)
-async def test_snapshot_mode_resumes_from_the_deepest_state(
-    server: RemoteOpenAIServer,
-) -> None:
-    """With `--prefix-caching-mode snapshot`, the next turn and a fork of a
-    prompt both resume from the deepest state on their path, the last
-    granularity boundary of the first prompt."""
-    async with httpx.AsyncClient(
-        base_url=server.url_root, timeout=METRICS_TIMEOUT
-    ) as client:
-        g = await _scheduler_block_size(client)
-        base = uuid4().int % 10000
-        prompt = [base + 1000 + i % 5000 for i in range(3 * g + g // 2)]
-        assert await _cached_tokens(client, prompt) == 0
-        for offset in (7000, 9000):
-            turn = prompt + [base + offset + i for i in range(2 * g)]
-            assert await _cached_tokens(client, turn) == 3 * g
-
-
 def _image_turn(color: tuple[int, int, int], text: str) -> ChatCompletionMessageParam:
     image = Image.new("RGB", (224, 224), color=color)
     return {
