@@ -172,7 +172,9 @@ def test_repeated_add_or_remove_is_not_a_change():
     assert log.version == version
 
 
-@pytest.mark.parametrize("since", [None, "overflowed", "future", "malformed"])
+@pytest.mark.parametrize(
+    "since", [None, "overflowed", "future", "malformed", "superscript"]
+)
 def test_full_set_when_the_log_cannot_answer(since):
     log = SnapshotKeys(max_changes=2)
     start = log.version
@@ -183,6 +185,7 @@ def test_full_set_when_the_log_cannot_answer(since):
         "overflowed": start,
         "future": f"{instance}.99",
         "malformed": f"{instance}.x",
+        "superscript": f"{instance}.²",
     }.get(since, since)
     delta = log.since(since)
     assert delta["full"] and set(delta["added"]) == {k.hex() for k in K[:4]}

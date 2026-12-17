@@ -30,7 +30,7 @@ def test_since_names_a_version_per_rank(since, versions):
     assert _parse_since(since) == versions
 
 
-@pytest.mark.parametrize("since", ["ab.7", "x:ab.7", "0:", "0:ab.7:2"])
+@pytest.mark.parametrize("since", ["ab.7", "x:ab.7", "²:ab.7", "0:", "0:ab.7:2"])
 def test_rejects_a_since_without_ranks(since):
     """A bare version would be read against every engine's own log."""
     with pytest.raises(VLLMValidationError):

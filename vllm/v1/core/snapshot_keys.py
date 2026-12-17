@@ -71,6 +71,7 @@ class SnapshotKeys:
         instance, _, count = (version or "").partition(".")
         if not (
             instance == self._instance
+            and count.isascii()
             and count.isdigit()
             and self._floor <= int(count) <= self._count
         ):

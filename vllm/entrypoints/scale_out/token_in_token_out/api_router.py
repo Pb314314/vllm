@@ -95,7 +95,7 @@ def _parse_since(since: str | None) -> dict[int, str]:
     versions: dict[int, str] = {}
     for item in since.split(",") if since else ():
         rank, _, version = item.partition(":")
-        if not rank.isdigit() or not version or ":" in version:
+        if not (rank.isascii() and rank.isdigit()) or not version or ":" in version:
             raise VLLMValidationError(
                 "since must be a list of `dp_rank:version`", parameter="since"
             )
