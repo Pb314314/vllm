@@ -718,6 +718,140 @@ def test_superseded_turn_goes_first(layout: str):
     )
 
 
+def test_unused_prompt_end_state_goes_first():
+    """A turn that resumed from the previous turn's decode-end state (`a2`)
+    did not use that turn's prompt-end state (`a1`): it goes ahead of an
+    older session `b`."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    index = _index(scheduler)
+    labels = {_turn(scheduler, list(range(5000, 5037))): "b"}
+    first = _request(list(range(37)), max_tokens=20)
+    _run(scheduler, first)
+    labels[index.nodes[first.block_hashes[1]]] = "a1"
+    labels[index.nodes[first.block_hashes[2]]] = "a2"
+    labels[_turn(scheduler, [*first.all_token_ids, *range(100, 116)])] = "a3"
+    assert [labels[n] for n in index.deprioritized] == ["a1"]
+    assert _eviction_order(scheduler, labels) == ["a1", "b", "a2", "a3"]
+
+
+def _demoted_on_path(index: SnapshotIndex, request: Request) -> list[int]:
+    """Positions of demoted nodes at or past the running request's hit on its
+    path: the request holds or extends them."""
+    hashes = request.block_hashes
+    num_hit = index.reqs[request.request_id].num_hit
+    return [
+        n.position
+        for n in index.deprioritized
+        if num_hit <= n.position <= len(hashes) * BS
+        and n.key == hashes[n.position // BS - 1]
+    ]
+
+
+def _first_turn(scheduler: Scheduler) -> tuple[Request, SnapshotNode, SnapshotNode]:
+    """A finished turn with a prompt-end state at 32 and a decode-end state at
+    48, after an older session `b`; returns the turn and the two states."""
+    index = _index(scheduler)
+    first = _request(list(range(37)), max_tokens=20)
+    _run(scheduler, first)
+    p, d = (index.nodes[first.block_hashes[i]] for i in (1, 2))
+    assert (p.position, d.position, d.parent) == (32, 48, p)
+    return first, p, d
+
+
+@pytest.mark.parametrize("resume", ["prompt_end", "decode_end"])
+def test_unused_branch_is_demoted_at_admission(resume: str):
+    """The next turn's admission shows which of the previous turn's states it
+    continues from; the other one is demoted then, while the turn runs:
+    the decode-end state `d` when it resumes from the prompt end (replayed
+    traffic), the prompt-end state `p` when it resumes from the decode end.
+    Under pressure it goes ahead of an older session `b`, and nothing at or
+    past the turn's hit on its path is demoted."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    pool = scheduler.kv_cache_manager.block_pool
+    index = _index(scheduler)
+    b = _turn(scheduler, list(range(5000, 5037)))
+    first, p, d = _first_turn(scheduler)
+    base = list(range(37)) if resume == "prompt_end" else list(first.all_token_ids)
+    nxt = _request([*base, *range(100, 116)], max_tokens=20)
+    scheduler.add_request(nxt)
+    _step(scheduler)
+    hit, unused = (p, d) if resume == "prompt_end" else (d, p)
+    assert index.reqs[nxt.request_id].num_hit == hit.position
+    assert list(index.deprioritized) == [unused]
+    assert not _demoted_on_path(index, nxt)
+    held = _pop_uncached(scheduler)
+    while unused.alive and unused.state is not None:
+        held += pool.get_new_blocks(1)
+        index.check()
+    assert all(n.alive and n.state is not None for n in (b, hit))
+    pool.free_blocks(held)
+    _drain(scheduler)
+
+
+def test_readmission_after_preemption_demotes_nothing():
+    """A turn preempted after saving a decode state resumes from that state of
+    its own, past its prompt: its re-admission demotes nothing, in particular
+    not its own prompt-end state, which the next turn resumes from."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    index = _index(scheduler)
+    _, _, d = _first_turn(scheduler)
+    prompt = [*range(37), *range(100, 116)]
+    nxt = _request(prompt, max_tokens=40)
+    scheduler.add_request(nxt)
+    while nxt.num_computed_tokens <= 80:
+        _step(scheduler)
+    scheduler.running.remove(nxt)
+    scheduler._preempt_request(nxt, 0.0)
+    index.check()
+    _step(scheduler)
+    assert index.reqs[nxt.request_id].num_hit == 80 > nxt.num_prompt_tokens
+    assert list(index.deprioritized) == [d]
+    assert not _demoted_on_path(index, nxt)
+    _drain(scheduler)
+    assert _hit(scheduler, [*prompt, *range(200, 216)]) == 48
+
+
+def test_aborted_turn_keeps_its_demotion():
+    """An admitted turn already shows which state the client continued from:
+    when it is aborted, the unused decode-end state stays demoted, and a retry
+    of the turn resumes on the same branch (from the state the aborted turn
+    saved at its prompt end, past `p`)."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    index = _index(scheduler)
+    _, p, d = _first_turn(scheduler)
+    prompt = [*range(37), *range(100, 116)]
+    nxt = _request(prompt, max_tokens=20)
+    scheduler.add_request(nxt)
+    _step(scheduler, abort=nxt)
+    assert list(index.deprioritized) == [d]
+    assert _hit(scheduler, prompt) == 48
+    assert index.nodes[nxt.block_hashes[2]].parent is p
+    _run(scheduler, _request(prompt))
+    assert d in index.deprioritized
+
+
+def test_admission_keeps_a_leaf_on_the_request_s_path():
+    """A repeated prompt hits below its own earlier prompt-end state (`a2`,
+    a leaf child of the hit `a1`, at the prompt's end): `a2` is on the
+    request's path and stays in LRU order while the chunked prefill gets
+    there."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    index = _index(scheduler)
+    a = list(range(48))
+    a1 = _turn(scheduler, a[:37])
+    _run(scheduler, _request(a))
+    request = _request(a, max_tokens=20)
+    a2 = index.nodes[request.block_hashes[2]]
+    assert a2.parent is a1 and not a2.children
+    scheduler.max_num_scheduled_tokens = BS // 2
+    scheduler.add_request(request)
+    _step(scheduler)
+    assert index.reqs[request.request_id].num_hit == a1.position
+    assert request.num_computed_tokens < a2.position
+    assert not index.deprioritized
+    _drain(scheduler)
+
+
 def test_fork_point_is_not_deprioritized():
     """A state two requests resumed from (a fork, `a1` -> `x2`, `y2`) is not
     deprioritized when a branch moves on (`x3`), as in block mode. It goes
@@ -881,13 +1015,14 @@ def test_two_continuing_branches_make_a_fork(branch: str):
 def test_unfinished_turn_supersedes_nothing(preempted: bool):
     """Only a finished request moves the tip chain, as in block mode: a third
     turn that is aborted or preempted after its prefill deprioritizes
-    nothing."""
+    nothing by it; its admission demoted the state below its hit (`a1`)."""
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
     index = _index(scheduler)
     a = list(range(69))
     _turn(scheduler, a[:37])
     _turn(scheduler, a[:53])
     tips = dict(index.tips)
+    a1 = index.nodes[_request(a).block_hashes[1]]
     request = _request(a, max_tokens=8)
     scheduler.add_request(request)
     _step(scheduler)
@@ -899,7 +1034,7 @@ def test_unfinished_turn_supersedes_nothing(preempted: bool):
     else:
         scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     index.check()
-    assert index.tips == tips and not index.deprioritized
+    assert index.tips == tips and list(index.deprioritized) == [a1]
     _drain(scheduler)
 
 
