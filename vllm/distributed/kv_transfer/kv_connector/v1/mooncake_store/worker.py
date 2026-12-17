@@ -2734,8 +2734,12 @@ class MooncakeStoreWorker:
         # Taken second, so a failure never reaches the scheduler after its job's
         # completion (before it is harmless).
         failed_saves = self.kv_send_thread.take_failed_saves()
-        prefix_index_off = self._prefix_index_off_unreported
-        self._prefix_index_off_unreported = False
+        prefix_index_off = False
+        if self._prefix_index_off_unreported:
+            # Set under the lock by the lookup server or the committer.
+            with self._snapshot_commit_lock:
+                prefix_index_off = self._prefix_index_off_unreported
+                self._prefix_index_off_unreported = False
         if not completed_saves and not failed_saves and not prefix_index_off:
             return None
         return MooncakeStoreWorkerMetadata(
@@ -2968,7 +2972,19 @@ class MooncakeStoreWorker:
                     self._snapshot_committing = False
                     return
                 job = self._snapshot_commit_queue.popleft()
-            self._commit_snapshots(job)
+            try:
+                self._commit_snapshots(job)
+            except Exception as e:
+                # Later commits still run: a lost commit only misses.
+                self._record_kv_connector_operation(
+                    "prefix_commit", 0.0, len(job.positions), status="error"
+                )
+                self._warn_prefix_index(
+                    "commit_raised",
+                    "Mooncake prefix index commit of %s raised %r; skipped it",
+                    job.req_id,
+                    e,
+                )
 
     def _snapshot_id(self, block_hashes: Sequence[BlockHash], m: int) -> bytes:
         """The id of the snapshot at `m` (`snapshot_id` without the

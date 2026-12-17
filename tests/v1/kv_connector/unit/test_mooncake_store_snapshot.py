@@ -2120,6 +2120,38 @@ def test_commit_queue_drops_the_oldest_when_full(monkeypatch):
     assert _stat_statuses(worker, "prefix_commit").count("dropped") == 1
 
 
+def test_a_commit_that_raises_does_not_stop_later_commits():
+    """A bug in one commit's node building costs that commit only: it is
+    counted and logged, and the committer keeps draining."""
+    worker = _snapshot_worker()
+    _attach(worker)
+    worker._capacity_only, worker.can_put = False, True
+    worker.kv_send_thread = MagicMock()
+    hashes = _hashes(16)
+    _put(worker.store, _keys(worker, hashes, [16, 32]))
+    commit = worker._commit_snapshots
+
+    def commit_or_raise(job):
+        if job.req_id == "bad":
+            raise IndexError("bad commit")
+        commit(job)
+
+    worker._commit_snapshots = commit_or_raise
+    try:
+        with patch(f"{WORKER}.logger") as log:
+            for req_id, positions in (("bad", [16]), ("good", [16, 32])):
+                meta = MooncakeStoreConnectorMetadata(set())
+                meta.snapshot_commits = [SnapshotCommit(req_id, 0, positions, hashes)]
+                worker.wait_for_save(meta)
+                worker._snapshot_committer.submit(lambda: None).result(10)
+    finally:
+        worker._snapshot_committer.shutdown(wait=True)
+    assert not worker._snapshot_committing
+    assert _resumes_at(worker, 40, hashes) == 32
+    assert _stat_statuses(worker, "prefix_commit") == ["error", "ok"]
+    assert "bad commit" in str(log.warning.call_args_list)
+
+
 def test_close_does_not_wait_for_a_hung_commit(monkeypatch):
     monkeypatch.setattr(f"{WORKER}.PREFIX_INDEX_CLOSE_TIMEOUT_S", 0.2)
     release = threading.Event()
