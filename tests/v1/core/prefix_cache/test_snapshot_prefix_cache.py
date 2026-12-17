@@ -638,8 +638,10 @@ def test_request_ending_inside_the_tree_refreshes_its_prefix(mode: str):
 def test_hybrid_state_is_ranked_by_its_own_uses():
     """Victim order vector (hybrid): a state is touched only when a request
     lets go of it, as block mode refreshes only the state blocks a request
-    held. The system prompt state `s`, used once and then only passed through by later
-    turns, goes first; each session's states follow by their own last use."""
+    held. Each session's states go by their own last use. The system prompt
+    state `s`, used once and then only passed through by later turns, is a
+    fork (three sessions resume from it): it is not a candidate until one
+    session is left, and then goes last."""
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
     index = _index(scheduler)
     system = list(range(32))
@@ -654,9 +656,9 @@ def test_hybrid_state_is_ranked_by_its_own_uses():
     (s,) = (n for n in index.nodes.values() if n.parent is None)
     assert s.position == 32 and len(s.children) == 3
     labels[s] = "s"
-    assert [labels[n] for n in index.lru] == ["s", "a1", "a2", "b1", "b2", "c1", "c2"]
+    assert [labels[n] for n in index.lru] == ["a1", "a2", "b1", "b2", "c1", "c2"]
     order = _eviction_order(scheduler, labels)
-    assert order == ["s", "a1", "a2", "b1", "b2", "c1", "c2"]
+    assert order == ["a1", "a2", "b1", "b2", "c1", "c2", "s"]
 
 
 def _eviction_order(scheduler: Scheduler, labels: dict[SnapshotNode, str]) -> list[str]:
@@ -717,8 +719,9 @@ def test_superseded_turn_goes_first(layout: str):
 
 
 def test_fork_point_is_not_deprioritized():
-    """A state two requests resumed from (a fork, `a1` -> `x2`, `y2`) stays in
-    LRU order when a branch moves on (`x3`), as in block mode."""
+    """A state two requests resumed from (a fork, `a1` -> `x2`, `y2`) is not
+    deprioritized when a branch moves on (`x3`), as in block mode. It goes
+    after its branch `y2`, as the most recent candidate."""
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
     index = _index(scheduler)
     a = list(range(32))
@@ -729,7 +732,149 @@ def test_fork_point_is_not_deprioritized():
     labels[_turn(scheduler, a + [2] * 21)] = "y2"
     labels[_turn(scheduler, x)] = "x3"
     assert not index.deprioritized
-    assert _eviction_order(scheduler, labels) == ["b", "a1", "y2", "x2", "x3"]
+    assert _eviction_order(scheduler, labels) == ["b", "y2", "x2", "x3", "a1"]
+
+
+def _fork_with_branches(
+    scheduler: Scheduler, num_branches: int
+) -> tuple[SnapshotNode, list[SnapshotNode]]:
+    """A state at 32 (`f`) and `num_branches` turns resumed from it, each
+    with its own state at 48."""
+    a = list(range(32))
+    f = _turn(scheduler, a + [1] * 5)
+    branches = [_turn(scheduler, a + [100 + i] * 21) for i in range(num_branches)]
+    assert all(n.parent is f for n in branches) and f.position == 32
+    return f, branches
+
+
+def test_fork_outlives_its_branches():
+    """A fork (`f` -> `x`, `y`, `z`) is not a candidate while two branches
+    are left: `f`, used before all three, keeps its state while `z` and `x`
+    are evicted."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    f, (x, y, z) = _fork_with_branches(scheduler, 3)
+    a = list(range(32))
+    assert _turn(scheduler, a + [100] * 21) is x
+    assert _turn(scheduler, a + [101] * 21) is y
+    labels = {f: "f", x: "x", y: "y", z: "z"}
+    assert _eviction_order(scheduler, labels) == ["z", "x", "y", "f"]
+
+
+def test_fork_left_with_one_branch_is_most_recent():
+    """A fork that drops to one branch becomes a candidate again as the most
+    recent one: after `x` is evicted, `f` goes after `b`, a session used
+    after every use of `f`."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    pool = scheduler.kv_cache_manager.block_pool
+    index = _index(scheduler)
+    f, (x, y) = _fork_with_branches(scheduler, 2)
+    b = _turn(scheduler, list(range(5000, 5037)))
+    assert f.last_use < b.last_use
+    held = _pop_uncached(scheduler)
+    while x.alive:
+        held += pool.get_new_blocks(1)
+        index.check()
+    assert f.state is not None and list(index.lru) == [y, b, f]
+    pool.free_blocks(held)
+    index.check(quiescent=True)
+
+
+def test_fork_is_reclaimed_when_nothing_else_frees_a_block():
+    """When only forks are idle (here `f`: running requests hold its
+    branches `x` and `y`), the index still makes room by dropping their
+    states, least recently used first, as it does without forks."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    pool = scheduler.kv_cache_manager.block_pool
+    index = _index(scheduler)
+    f, branches = _fork_with_branches(scheduler, 2)
+    a = list(range(32))
+    for i in range(2):
+        scheduler.add_request(_request(a + [100 + i] * 21 + [9], max_tokens=20))
+    _step(scheduler)
+    assert all(n.pins for n in branches) and not f.pins
+    assert f in index.forks and not (index.lru or index.deprioritized)
+    num_free = pool.get_num_free_blocks()
+    index.make_room(num_free)
+    index.check()
+    assert pool.get_num_uncached_free_blocks(num_free) == num_free
+    assert f.state is None and all(n.state is not None for n in branches)
+    _drain(scheduler)
+
+
+def test_fork_with_a_running_branch_is_not_deprioritized():
+    """Block mode's superseded rule evicts first the state two turns behind
+    a finished turn (`p` for `r`), unless the tip chains saw it shared. `c`,
+    still running, resumed from `p` too: `p` is a fork in the index and is
+    not deprioritized, so `c`'s next turn can resume there."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    index = _index(scheduler)
+    a = list(range(69))
+    p = _turn(scheduler, a[:37])
+    q = _turn(scheduler, a[:53])
+    c = _request(a[:32] + [5] * 21, max_tokens=30)
+    scheduler.add_request(c)
+    _step(scheduler)
+    assert len(p.children) == 2 and q.parent is p
+    r = _request(a)
+    scheduler.add_request(r)
+    while r.request_id in scheduler.requests:
+        _step(scheduler)
+    assert c.request_id in scheduler.requests
+    assert p not in index.deprioritized and p.state is not None
+    _drain(scheduler)
+
+
+def _turn_with_decode_state(
+    scheduler: Scheduler,
+) -> tuple[list[int], SnapshotNode, SnapshotNode, SnapshotNode]:
+    """Turn 1 decodes past a block: its prompt-end state `p` (32) gets a
+    decode-crossed state `d` (48). Turn 2 drops the output and resumes from
+    `p` with a new message, saving `n` (48), as agentic replays do."""
+    index = _index(scheduler)
+    a = list(range(37))
+    request = _request(a, max_tokens=20)
+    _run(scheduler, request)
+    p = index.nodes[request.block_hashes[1]]
+    (d,) = [index.nodes[key] for key in p.children]
+    n = _turn(scheduler, a + list(range(9000, 9020)))
+    assert d.position == n.position == 48 and n.parent is p
+    assert d.provisional and not n.provisional
+    return a, p, d, n
+
+
+def test_decode_state_does_not_make_a_fork():
+    """A prompt-end state `p` with its turn's decode-crossed state `d` (no
+    request continued it) and the next turn `n` has one continuing branch:
+    it is no fork, so it goes in LRU order, before a newer session `b`."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    index = _index(scheduler)
+    _, p, d, n = _turn_with_decode_state(scheduler)
+    b = _turn(scheduler, list(range(5000, 5037)))
+    assert p not in index.forks and index.eligible(p)
+    labels = {p: "p", d: "d", n: "n", b: "b"}
+    assert _eviction_order(scheduler, labels) == ["d", "p", "n", "b"]
+
+
+@pytest.mark.parametrize("branch", ["prompt", "decode"])
+def test_two_continuing_branches_make_a_fork(branch: str):
+    """The prompt-end state `p` becomes a fork once a second branch
+    continues it: another turn `m` resumed from it, or a turn `m` that kept
+    the output and continued the decode-crossed state `d` (`p` is idle then,
+    and leaves `lru`). It then goes last."""
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    index = _index(scheduler)
+    a, p, d, n = _turn_with_decode_state(scheduler)
+    if branch == "prompt":
+        tokens = a + list(range(9100, 9120))
+    else:
+        tokens = a + [7] * 11 + list(range(9100, 9120))
+    m = _turn(scheduler, tokens)
+    assert m.parent is (p if branch == "prompt" else d)
+    assert d.provisional == (branch == "prompt") and p in index.forks
+    b = _turn(scheduler, list(range(5000, 5037)))
+    labels = {p: "p", d: "d", n: "n", m: "m", b: "b"}
+    order = ["d", "n", "m"] if branch == "prompt" else ["n", "d", "m"]
+    assert _eviction_order(scheduler, labels) == [*order, "b", "p"]
 
 
 @pytest.mark.parametrize("preempted", [False, True])
