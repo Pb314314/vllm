@@ -68,3 +68,16 @@ It builds the request the frontend would send, passes it through the engine's ow
 - Importing the module loads vLLM's engine code once, at router startup. Per request, the cost grows with the prompt and is mostly encoding the tokens of each block, which the engine also does. A router written in another language hashes natively against the test vectors below.
 
 Routers not written in Python reproduce the same hashes from the shared test vectors in `rust/src/engine-core-client/src/tests/prompt_block_hash_vectors.json`: `cases` for text with LoRA and `cache_salt`, and `mm_cases` for multimodal requests in the render format. Prefer `--prefix-caching-hash-algo sha256_cbor` for such routers: `sha256` hashes Python pickles, whose bytes depend on which equal strings in a block are the same object.
+
+## 3. What a key names, and when it goes stale
+
+The key of the prefix that ends at token `m` (a multiple of `hash_block_size`) is `block_hashes[m // hash_block_size - 1]`. It is chained, so it names every token before `m` plus `cache_salt`, LoRA and multimodal inputs; with `lookahead` `L > 0` it also names tokens `[m, m + L)`. A key is meaningful only within its `namespace`: a router or a store keeps keys of different namespaces apart, e.g. by prefixing them with it.
+
+A key names token content, not weights or cache state. The engine checks every hit against its own cache, so a stale key in a router costs a misrouted request, never a wrong output. A KV store returns whatever KV it holds under a key, so it must not keep KV across a change of weights.
+
+| Event | Namespace and keys | Router | KV store |
+| --- | --- | --- | --- |
+| Other model, revision, quantization, dtype, parallel sizes, KV cache groups or hash parameters | New namespace | Groups the engine with others of the same namespace | Keys of other namespaces are never matched |
+| Restart with the same settings | Same namespace and keys (with a private `PYTHONHASHSEED`, only if the seed is the same) | Keeps its keys | Keeps its KV |
+| `reset_prefix_cache` | Unchanged | Predicted hits on that engine may miss until the router refreshes what it knows | Kept unless `reset_connector=True` |
+| Weights updated in place (RL), or a LoRA adapter reloaded under the same name and path | Unchanged: block hashes do not cover weights, as in [async RL](../training/async_rl.md) | As for `reset_prefix_cache` | Must be cleared (`pause_generation(clear_cache=True)`, or `reset_prefix_cache(reset_connector=True)`), or requests use a `cache_salt` per weight version, which gives new keys |
