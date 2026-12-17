@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import msgspec
@@ -183,7 +184,8 @@ def _scheduler(*, snapshot=True, hit=0, full_attention=False, kv_unit=2048):
         "req-0", 0, ([], []), prefill_end_tokens=70
     )
     if snapshot:
-        scheduler.client.match.return_value = hit
+        client: Any = scheduler.client
+        client.match.return_value = hit
         assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
     return scheduler
 
@@ -357,6 +359,7 @@ def test_the_store_answers_the_pass_from_its_match_until_discarded():
     hashes = request.block_hashes
     keys = KVKeys((0, 1), (16, 16), ([16, 32, 48], [16, 32, 48]), hashes, 16)
     answers = store.lookup("req-0", keys)
+    assert answers is not None
     assert [r.name for r in answers] == [
         "HIT", "HIT", "MISS", "MISS", "HIT", "MISS"
     ]  # fmt: skip
@@ -933,7 +936,7 @@ def test_a_drafter_layout_looks_up_per_key():
         scheduler = create_scheduler(
             config, num_blocks=60, kv_cache_config=kv_cache_config
         )
-    connector = scheduler.connector
+    connector: Any = scheduler.connector
     assert not connector.connector_scheduler.snapshot_mode
     assert connector.store_load_backend._scheduler is None
     params = SamplingParams(max_tokens=1)
@@ -950,6 +953,7 @@ def test_a_drafter_layout_looks_up_per_key():
     )
     meta = scheduler.schedule().kv_connector_metadata
     assert client.lookup.called and not client.match.called
+    assert isinstance(meta, MooncakeStoreConnectorMetadata)
     assert not meta.snapshot_commits
 
 
@@ -1889,7 +1893,7 @@ def _assert_per_key(worker, log, reason):
     ],
 )
 def test_startup_falls_back_to_the_per_key_lookup(case, reason):
-    store = _DictStore() if case == "old-client" else FakePrefixStore()
+    store: Any = _DictStore() if case == "old-client" else FakePrefixStore()
     worker = _snapshot_worker(store)
     if case == "old-master":
         store.supported = False

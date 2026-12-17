@@ -237,7 +237,7 @@ def resume_masks(
     blocks_per_group, _, _ = find_prefix_cache_hit(
         groups.lookups,
         [pool] * num_groups,
-        block_hashes,  # type: ignore[arg-type]
+        block_hashes,  # ty: ignore[invalid-argument-type]
         m,
         alignment_tokens=groups.hit_alignment,
         # Block sizes are DCP-resolved.
@@ -318,7 +318,7 @@ def _window_blocks(
         if group.role != "tail" or group.state:
             continue
         hit_blocks, _ = lookup.manager_cls.find_longest_cache_hit(
-            block_hashes=block_hashes,  # type: ignore[arg-type]
+            block_hashes=block_hashes,  # ty: ignore[invalid-argument-type]
             max_length=m,
             kv_cache_group_ids=lookup.group_ids,
             block_pool=pool,
