@@ -10,7 +10,7 @@ state) needs only its window ending at `p`. The index keeps one node per
 snapshot, holding the prefix blocks it adds to its parent and its windows.
 A node is keyed by the request's block hash at its position, so a request
 matches the deepest node among its own block hashes. Eviction is by
-snapshot: LRU over nodes, leaves first; a hybrid state two or more branches
+snapshot: LRU over nodes, leaves first; a Mamba state two or more branches
 continue (a fork) goes only when nothing else frees a block. Nodes hold no
 block references; idle snapshot blocks stay free at `ref_cnt == 0`, and a
 victim's blocks are uncached and moved to the head of the free queue right
@@ -375,14 +375,24 @@ class SnapshotIndex:
             node.state is not None or bool(node.children) or node.pins > 0
         )
 
+    def _branches(self, node: SnapshotNode) -> int:
+        """How many children continue `node`'s chain (`_deeper`), up to 2."""
+        nodes = self.nodes
+        n = 0
+        for key in node.children:
+            if self._deeper(nodes[key]):
+                n += 1
+                if n == 2:
+                    break
+        return n
+
     def _superseded(self, node: SnapshotNode) -> bool:
         """A recurrent state is superseded when exactly one child continues
         its chain. A tip (none), a fork (two or more) and a shared-prefix
         junction are not superseded."""
         if not self.pending_group_ids or node.state is None or node.junction:
             return False
-        nodes = self.nodes
-        return sum(self._deeper(nodes[key]) for key in node.children) == 1
+        return self._branches(node) == 1
 
     def _continued(self, node: SnapshotNode, num_prompt_tokens: int) -> None:
         """A request committed `node`: the provisional snapshots on its
@@ -428,16 +438,14 @@ class SnapshotIndex:
             self._insert_lru(node, self.lru)
 
     def _fork(self, node: SnapshotNode) -> bool:
-        """An idle recurrent state two or more children continue
-        (`_deeper`; `_superseded` is one): it leaves the candidates until one
-        branch is left."""
-        nodes = self.nodes
+        """An idle recurrent state two or more children continue: it is
+        not a candidate until one branch is left."""
         return (
             bool(self.pending_group_ids)
             and not node.pins
             and node.state is not None
             and len(node.children) > 1
-            and sum(self._deeper(nodes[key]) for key in node.children) > 1
+            and self._branches(node) > 1
         )
 
     def _resumable(self, node: SnapshotNode | None) -> bool:
@@ -648,9 +656,6 @@ class SnapshotIndex:
         node.pins += 1
         self._pop_candidate(node)
         rs.tip = node
-        if node.parent is not None:
-            # A KV-only tail a request pins now continues its parent.
-            self._refile(node.parent)
         if old is not None:
             self._unpin(old)
 
