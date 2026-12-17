@@ -52,6 +52,7 @@ const UNIMPLEMENTED_SCALE_OUT_ROUTES: &[(&str, MethodFilter)] = &[
     ("/v1/chat/completions/derender", MethodFilter::POST),
     ("/v1/completions/derender", MethodFilter::POST),
     ("/inference/v1/snapshot/layout", MethodFilter::GET),
+    ("/inference/v1/snapshot/keys", MethodFilter::GET),
 ];
 
 async fn disabled_scale_out() -> (StatusCode, Json<ErrorResponse>) {

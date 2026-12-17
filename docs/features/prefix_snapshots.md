@@ -100,7 +100,7 @@ The keys (hex) are those the engine can resume from now. A key leaves the set wh
 | `full` | `true` when the response is the whole set: the engine was not in `since`, or its version is outside the change log, which also happens after `reset_prefix_cache` or an engine restart. Replace the set. Otherwise apply `removed`, then `added`. |
 | `added`, `removed` | Keys that became resumable or stopped being resumable after `since`. A key that changed back and forth appears once, with its last state. |
 
-It is served next to `/inference/v1/generate`: with `--enable-scale-out` (or `--tokens-only`), behind `--api-key`. It returns 404 when no engine's prefix cache reports its resumable keys, and, like the layout, with `xxhash` or `xxhash_cbor`. The Rust frontend does not serve it yet. Pass `since` on every pull after the first: each engine builds a full response on its scheduling loop, so it delays that engine's next step by a time that grows with the number of keys.
+It is served next to `/inference/v1/generate`: with `--enable-scale-out` (or `--tokens-only`), behind `--api-key`. It returns 404 when no engine's prefix cache reports its resumable keys, and, like the layout, with `xxhash` or `xxhash_cbor`. The Rust frontend does not serve it yet and answers 501; set `VLLM_USE_RUST_FRONTEND=0` to use the Python frontend. Pass `since` on every pull after the first: each engine builds a full response on its scheduling loop, so it delays that engine's next step by a time that grows with the number of keys.
 
 Per request, the prefix an instance holds is its deepest prompt key, because keys are chained:
 
