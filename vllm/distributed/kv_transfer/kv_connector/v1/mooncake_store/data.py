@@ -346,8 +346,9 @@ def get_store_snapshot_layout(
     The master matches snapshots by the layout's namespace, so the store keys a
     snapshot names must follow from that namespace alone. `cache_prefix`
     changes the keys but not the namespace: deployments with different
-    prefixes on one master would match each other's snapshots and then fail
-    to load them. The store as the P/D transport (`kv_producer` /
+    prefixes on one master would share one index name, and all but the first
+    would get `CONFLICT` (its compat token names the key prefixes) and run
+    without the index. The store as the P/D transport (`kv_producer` /
     `kv_consumer`) is not supported: a decode instance's lookups would wait
     for the prefill instance's commits instead of finding its stored keys.
     """

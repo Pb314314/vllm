@@ -471,7 +471,8 @@ reset waits at most 60 seconds.
 With `enable_prefix_index`, worker rank 0 commits the prefixes the normal saves
 make resumable to a Mooncake prefix index (see Mooncake's
 `docs/source/design/store/prefix-index.md`; link TBD) and answers each lookup
-with one match over the prompt's snapshot ids (`vllm/distributed/kv_transfer/kv_connector/store/snapshots.py`),
+with one match over the prompt's snapshot ids (see
+[Prefix Snapshots](prefix_snapshots.md#3-what-a-key-names-and-when-it-goes-stale)),
 which leases the deepest snapshot it finds for the load. The scheduler then
 loads exactly what a resume there reads. What is saved and when is unchanged,
 but every put is marked pending: the master keeps it from eviction until rank 0
@@ -517,10 +518,9 @@ commits it or `--prefix_index_pending_ttl_ms` (default 10 s) passes.
   are admitted. With `"lookup_async": true` and a positive
   `lookup_prefetch_limit` (e.g. `64`), each request is matched when it is added
   and matched again, renewing the lease, if that result is older than
-  `lookup_prefetch_ttl_s` when the scheduler reaches it. On PD 1P1D agentic
-  traffic this raised the hit rate by 0.014 (GLM-5.3-Flash, C=160) and 0.043
-  (MiniMax-M3.1-Flash without the hybrid KV cache manager, C=40), with no
-  change when requests did not queue. Both options stay off by default.
+  `lookup_prefetch_ttl_s` when the scheduler reaches it. A match leases its
+  snapshot for the master's `--default_kv_lease_ttl`, so keep
+  `lookup_prefetch_ttl_s` below it. Both options stay off by default.
 - **Router ids:** the index is named by the snapshot `namespace`, and a
   snapshot's id in it is the raw block hash: for `snapshot_id`
   `<namespace>/<hex>`, query index `<namespace>` with id `bytes.fromhex(<hex>)`.

@@ -5,7 +5,8 @@
 Worker tests run the real adapter against `FakePrefixStore`, an in-memory
 Mooncake store with its prefix index. The `real_store` tests need a Mooncake master at
 `VLLM_TEST_MC_MASTER=host:port` (TCP) and its Python package on `PYTHONPATH`;
-with a master without the prefix index they check the per-key fallback.
+with a master without the prefix index they check the per-key fallback. The
+eviction tests assume `--eviction_high_watermark_ratio=0.9`.
 """
 
 import contextlib
@@ -866,8 +867,8 @@ def test_an_async_match_is_prefetched_once_and_reused():
 def test_a_stale_async_match_is_asked_again(monkeypatch):
     """An async match is reused while it is fresh. Once it is older than
     `lookup_prefetch_ttl_s`, the next pass sends a new match, which leases the
-    snapshot again, so a request that waits past the store's lease does not
-    load from a lapsed one."""
+    snapshot again (the lease stays held only with a TTL below the master's
+    `--default_kv_lease_ttl`; the docs say so)."""
     client, sent = _rank0_socket_client(
         encode_match(32), lookup_async=True, lookup_prefetch_ttl_s=2.0
     )
