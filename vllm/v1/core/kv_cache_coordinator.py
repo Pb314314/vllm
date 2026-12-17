@@ -564,6 +564,7 @@ class KVCacheCoordinator:
             )
             if node is None:
                 return
+            node.shared_prefix = pos == round_down(request.shared_prefix_boundary, step)
             cache.insert(key, node, request.num_prompt_tokens)
         elif pos <= request.num_prompt_tokens:
             cache.prompt_reached(key, request.num_prompt_tokens)

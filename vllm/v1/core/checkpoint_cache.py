@@ -24,7 +24,7 @@ class CheckpointEvictionPolicy(Enum):
 
     LRU = ("lru", "none")  # Oldest first.
     TAIL_FIRST = ("tail_first", "none")  # Leaves only, newly exposed tail first.
-    PREFER_LAST = ("lru", "superseded")  # Superseded decode first, then LRU.
+    PREFER_LAST = ("lru", "superseded")  # Superseded first, then LRU.
     PREFER_PROMPT = ("lru", "all")  # All decode first, then LRU.
 
     def __init__(
@@ -50,6 +50,8 @@ class CheckpointNode:
     decode: bool = False
     # Children that are not decode checkpoints.
     branches: int = 0
+    # Saved at a request's shared-prefix boundary: never superseded.
+    shared_prefix: bool = False
 
     def inherited_block_range(
         self, gid: int, size: int, first_block: int
@@ -70,7 +72,7 @@ class CheckpointCache:
         self.hash_block_size = hash_block_size
         self.eviction_policy = CheckpointEvictionPolicy.LRU
         # With Mamba, a decode branch no later prompt reached does not make a
-        # branch point.
+        # branch point, and a checkpoint one branch continues is superseded.
         self.continuing_branches = False
         self.nodes: dict[BlockHash, CheckpointNode] = {}
         # Only required groups have a fixed range. Optional blocks follow
@@ -172,8 +174,10 @@ class CheckpointCache:
         return released
 
     def touch(self, key: BlockHash | int) -> None:
-        """Refresh only the matched checkpoint or standalone block."""
-        if key in self.eviction_order:
+        """Refresh only the matched checkpoint or standalone block. A
+        superseded checkpoint stays first."""
+        node = self.nodes.get(key) if not isinstance(key, int) else None
+        if key in self.eviction_order and not (node and self._superseded(node)):
             self.eviction_order.move_to_end(key)
 
     def insert(
@@ -202,6 +206,8 @@ class CheckpointCache:
         # between checkpoints, but keep branch points while children share them.
         if policy.tail_first or self._is_branch_point(parent):
             self.eviction_order.pop(node.parent, None)
+        elif self._superseded(parent):
+            self.eviction_order.move_to_end(node.parent, last=False)
         elif decode and parent.num_tokens <= num_prompt_tokens:
             self.touch(node.parent)
         elif decode and policy.evict_superseded_decode_first:
@@ -221,11 +227,18 @@ class CheckpointCache:
             node.branches += 1
             if self._is_branch_point(node):
                 self.eviction_order.pop(key, None)
+            elif self._superseded(node):
+                self.eviction_order.move_to_end(key, last=False)
 
     def _is_branch_point(self, node: CheckpointNode) -> bool:
         if not self.continuing_branches:
             return len(node.children) > 1
         return node.branches > 1
+
+    def _superseded(self, node: CheckpointNode) -> bool:
+        return (
+            self.continuing_branches and not node.shared_prefix and node.branches == 1
+        )
 
     def move_tail(
         self,
@@ -383,8 +396,8 @@ class CheckpointCache:
                 self.eviction_order.pop(node.parent, None)
             else:
                 self.eviction_order[node.parent] = None
-                if tail_first:
-                    # Evict the newly exposed tail next.
+                if tail_first or self._superseded(parent):
+                    # Evict the newly exposed tail or the superseded state next.
                     self.eviction_order.move_to_end(node.parent, last=False)
 
         # Transfer existing references to one child. Each other child

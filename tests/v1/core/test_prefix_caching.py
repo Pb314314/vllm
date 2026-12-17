@@ -8011,6 +8011,62 @@ def test_decode_branch_counts_once_a_prompt_reaches_it(continued):
     assert manager.get_computed_blocks(probe)[1] == (0 if continued else 32)
 
 
+def test_mamba_states_a_later_turn_continues_go_first():
+    """A state one branch continues goes before an older session's tip."""
+    manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
+    older = make_request("older", [9] * 32, 16, sha256)
+    assert _run_finished_request(manager, older, [32]) == 0
+    turn1 = make_request("t1", [1] * 32, 16, sha256)
+    assert _run_finished_request(manager, turn1, [32]) == 0
+    turn1.status = RequestStatus.RUNNING
+    for tok in range(100, 117):
+        turn1.append_output_token_ids([tok])
+        manager.new_step_starts()
+        assert manager.allocate_slots(turn1, 1) is not None
+        turn1.num_computed_tokens += 1
+        manager.coordinator.cache_checkpoints(turn1)
+    turn1.status = RequestStatus.FINISHED_STOPPED
+    manager.free(turn1)
+    turn2 = make_request("t2", [1] * 32 + list(range(100, 132)), 16, sha256)
+    assert _run_finished_request(manager, turn2, [64]) == 48
+
+    prompt1 = make_request("p1", [1] * 32 + [5], 16, sha256)
+    probe = make_request("probe", [9] * 32 + [5], 16, sha256)
+    while (
+        manager.get_computed_blocks(prompt1)[1]
+        and manager.get_computed_blocks(probe)[1]
+    ):
+        _evict_one_prefix(manager.block_pool)
+    assert manager.get_computed_blocks(prompt1)[1] == 0
+    assert manager.get_computed_blocks(probe)[1] == 32
+    turn3 = make_request("t3", list(turn2.all_token_ids) + [5], 16, sha256)
+    assert manager.get_computed_blocks(turn3)[1] == 64
+
+
+def test_mamba_shared_prefix_state_is_never_superseded():
+    """A state saved at a shared-prefix boundary outlives an older tip."""
+    manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
+    older = make_request("older", [9] * 32, 16, sha256)
+    assert _run_finished_request(manager, older, [32]) == 0
+    shared = [7] * 32
+    primer = make_request("p", shared + [50] * 32, 16, sha256)
+    assert _run_finished_request(manager, primer, [64]) == 0
+    writer = make_request("w1", shared + [60] * 8, 16, sha256)
+    assert _run_finished_request(manager, writer, [32, 40]) == 0
+    turn2 = make_request("w2", shared + [60] * 8 + [61] * 24, 16, sha256)
+    assert _run_finished_request(manager, turn2, [64]) == 32
+
+    junction = make_request("j", shared + [5], 16, sha256)
+    probe = make_request("probe", [9] * 32 + [5], 16, sha256)
+    while (
+        manager.get_computed_blocks(junction)[1]
+        and manager.get_computed_blocks(probe)[1]
+    ):
+        _evict_one_prefix(manager.block_pool)
+    assert manager.get_computed_blocks(junction)[1] == 32
+    assert manager.get_computed_blocks(probe)[1] == 0
+
+
 def test_decode_refreshes_shared_prompt_after_one_reader_finishes():
     manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
     pool = manager.block_pool
