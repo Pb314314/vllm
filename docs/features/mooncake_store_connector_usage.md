@@ -471,7 +471,7 @@ reset waits at most 60 seconds.
 With `enable_prefix_index`, worker rank 0 commits the prefixes the normal saves
 make resumable to a Mooncake prefix index (see Mooncake's
 `docs/source/design/store/prefix-index.md`; link TBD) and answers each lookup
-with one match over the prompt's [snapshot ids](prefix_snapshots.md#snapshot-ids),
+with one match over the prompt's snapshot ids (`vllm/distributed/kv_transfer/kv_connector/store/snapshots.py`),
 which leases the deepest snapshot it finds for the load. The scheduler then
 loads exactly what a resume there reads. What is saved and when is unchanged,
 but every put is marked pending: the master keeps it from eviction until rank 0
