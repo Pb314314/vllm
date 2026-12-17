@@ -278,13 +278,6 @@ class MooncakeStoreScheduler:
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
         self._kv_cache_manager = kv_cache_manager
 
-    def _lookup_align(self) -> int:
-        # Fine-grained hits may land on a hash boundary inside a block; without
-        # partial hits, prefixes shorter than one physical block are skipped.
-        return (
-            self._hash_block_size if self.enable_partial_hash_hits else self._block_size
-        )
-
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
@@ -296,12 +289,13 @@ class MooncakeStoreScheduler:
         while an async match is in flight."""
         if not self.snapshot_mode:
             return 0, False
+        assert self._store_coord is not None
         request_id = request.request_id
         self.snapshot_matches.pop(request_id, None)
         if (
             not self.enable_lookup
             or request.skip_reading_external_kv
-            or request.num_tokens < self._lookup_align()
+            or request.num_tokens < self._store_coord.hit_alignment_tokens
         ):
             return 0, False
         block_hashes = request.block_hashes

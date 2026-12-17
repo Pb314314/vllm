@@ -162,18 +162,6 @@ def snapshot_top(
     return min(top, hashed // layout.granularity * layout.granularity)
 
 
-def snapshot_candidates(
-    block_hashes: Sequence[BlockHash], num_tokens: int, layout: StoreSnapshotLayout
-) -> list[tuple[int, str]]:
-    """Every `(position, snapshot id)` a request can resume at, shallowest
-    first: positions `g, 2g, ...` up to `snapshot_top`."""
-    g = layout.granularity
-    return [
-        (m, snapshot_id(layout.namespace, block_hashes, m, layout.hash_block_size))
-        for m in range(g, snapshot_top(num_tokens, len(block_hashes), layout) + 1, g)
-    ]
-
-
 def snapshot_groups(
     kv_cache_groups: Sequence[KVCacheGroup],
     scheduler_block_size: int,
