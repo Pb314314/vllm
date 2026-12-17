@@ -10,7 +10,7 @@ state) needs only its window ending at `p`. The index keeps one node per
 snapshot, holding the prefix blocks it adds to its parent and its windows.
 A node is keyed by the request's block hash at its position, so a request
 matches the deepest node among its own block hashes. Eviction is by
-snapshot: LRU over nodes, leaves first; a hybrid state two or more branches
+snapshot: LRU over nodes, leaves first; a Mamba state two or more branches
 continue (a fork) goes only when nothing else frees a block. Nodes hold no
 block references; idle snapshot blocks stay free at `ref_cnt == 0`, and a
 victim's blocks are uncached and moved to the head of the free queue right
@@ -176,7 +176,7 @@ class _ReqState:
         self.committing = committing
         # Tokens of the request's local prefix-cache hit.
         self.num_hit = num_hit
-        # A hit pinned at admission whose unused branch is not demoted yet.
+        # Admitted, and the branch its hit did not use not demoted yet.
         self.new_hit = False
 
 
@@ -378,15 +378,17 @@ class SnapshotIndex:
     def _fork(self, node: SnapshotNode) -> bool:
         """An idle recurrent state two or more children continue (a decode
         state no request continued and a finished request's tail do not): it
-        leaves `lru` until one branch is left."""
-        nodes = self.nodes
-        return (
-            bool(self.pending_group_ids)
+        is not a candidate until one branch is left."""
+        if not (
+            self.pending_group_ids
             and not node.pins
             and node.state is not None
             and len(node.children) > 1
-            and sum(self._deeper(nodes[key]) for key in node.children) > 1
-        )
+        ):
+            return False
+        nodes = self.nodes
+        deeper = (key for key in node.children if self._deeper(nodes[key]))
+        return next(deeper, None) is not None and next(deeper, None) is not None
 
     def _continued(self, node: SnapshotNode, num_prompt_tokens: int) -> None:
         """A request committed `node`: the provisional snapshots on its
@@ -626,9 +628,6 @@ class SnapshotIndex:
         node.pins += 1
         self._pop_candidate(node)
         rs.tip = node
-        if node.parent is not None:
-            # A pin can make a child continue its parent (`_deeper`).
-            self._refile(node.parent)
         if old is not None:
             self._unpin(old)
 
@@ -1013,7 +1012,7 @@ class SnapshotIndex:
         hit = self.nodes.get(self._key(request.block_hashes, rs.num_hit))
         if hit is None:
             return
-        # Resumed from a decode-end state: the prompt-end state below it.
+        # The nearest state below the hit, if it has no other branch.
         below = hit.parent
         while below is not None and below.state is None:
             below = below.parent
