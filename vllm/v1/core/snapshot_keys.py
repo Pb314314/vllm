@@ -11,7 +11,7 @@ model's prefix without its state). A router keeps the version it last got and
 asks for the changes after it.
 """
 
-import time
+import secrets
 from collections import deque
 from typing import Any
 
@@ -23,14 +23,19 @@ class SnapshotKeys:
 
     def __init__(self, max_changes: int):
         self._keys: dict[BlockHash, None] = {}
-        # One version per change, starting at the wall clock in microseconds:
-        # a version from before a restart is then below `_floor` (unless the
-        # earlier process changed keys faster than once per microsecond), so a
-        # router that kept it gets the full set.
-        self.version = time.time_ns() // 1000
-        # Every change after this version is in `_changes`.
-        self._floor = self.version
+        # Versions are `<instance>.<count>`, with a random instance per
+        # process: a version from another process (a restart, or another engine
+        # at the same address) never matches, so a router that kept one gets
+        # the full set.
+        self._instance = secrets.token_hex(8)
+        self._count = 0
+        # Every change after this count is in `_changes`.
+        self._floor = 0
         self._changes: deque[tuple[int, bool, BlockHash]] = deque(maxlen=max_changes)
+
+    @property
+    def version(self) -> str:
+        return f"{self._instance}.{self._count}"
 
     def add(self, key: BlockHash) -> None:
         if key in self._keys:
@@ -49,19 +54,25 @@ class SnapshotKeys:
         to the empty set."""
         self._keys.clear()
         self._changes.clear()
-        self.version += 1
-        self._floor = self.version
+        self._count += 1
+        self._floor = self._count
 
     def _log(self, added: bool, key: BlockHash) -> None:
         if len(self._changes) == self._changes.maxlen:
             self._floor = self._changes[0][0]
-        self.version += 1
-        self._changes.append((self.version, added, key))
+        self._count += 1
+        self._changes.append((self._count, added, key))
 
-    def since(self, version: int) -> dict[str, Any]:
+    def since(self, version: str | None) -> dict[str, Any]:
         """The keys (hex) added and removed after `version`, or the whole set
-        (`full`) if `version` is negative or outside the change log."""
-        if not self._floor <= version <= self.version:
+        (`full`) if `version` is None, from another process or outside the
+        change log."""
+        instance, _, count = (version or "").partition(".")
+        if not (
+            instance == self._instance
+            and count.isdigit()
+            and self._floor <= int(count) <= self._count
+        ):
             return {
                 "version": self.version,
                 "full": True,
@@ -70,7 +81,7 @@ class SnapshotKeys:
             }
         last: dict[BlockHash, bool] = {}
         for changed, added, key in reversed(self._changes):
-            if changed <= version:
+            if changed <= int(count):
                 break
             last.setdefault(key, added)
         return {

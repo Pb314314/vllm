@@ -144,7 +144,7 @@ def test_router_mirror_follows_adds_removals_and_reactivation():
     """Removal covers both eviction and keeping only part of a snapshot (e.g.
     a hybrid prefix's KV without its state); a later resume reactivates it."""
     log = SnapshotKeys(max_changes=64)
-    mirror = _apply(set(), log.since(-1))
+    mirror = _apply(set(), log.since(None))
     seen = log.version
     log.add(K[0])
     log.add(K[1])
@@ -154,7 +154,7 @@ def test_router_mirror_follows_adds_removals_and_reactivation():
     delta = log.since(seen)
     assert not delta["full"]
     mirror = _apply(mirror, delta)
-    assert mirror == {K[0].hex()} == set(log.since(-1)["added"])
+    assert mirror == {K[0].hex()} == set(log.since(None)["added"])
     assert log.since(log.version) == {
         "version": log.version,
         "full": False,
@@ -172,23 +172,29 @@ def test_repeated_add_or_remove_is_not_a_change():
     assert log.version == version
 
 
-@pytest.mark.parametrize("since", [-1, "overflowed", "future"])
+@pytest.mark.parametrize("since", [None, "overflowed", "future", "malformed"])
 def test_full_set_when_the_log_cannot_answer(since):
     log = SnapshotKeys(max_changes=2)
     start = log.version
     for key in K[:4]:
         log.add(key)
-    since = {"overflowed": start, "future": log.version + 1}.get(since, since)
+    instance = log.version.split(".")[0]
+    since = {
+        "overflowed": start,
+        "future": f"{instance}.99",
+        "malformed": f"{instance}.x",
+    }.get(since, since)
     delta = log.since(since)
     assert delta["full"] and set(delta["added"]) == {k.hex() for k in K[:4]}
 
 
 def test_restart_resyncs_a_router_that_kept_an_old_version():
+    """Whatever the clocks do: the new process may reach the same count."""
     old = SnapshotKeys(max_changes=64)
+    new = SnapshotKeys(max_changes=64)
     for key in K:
         old.add(key)
-    new = SnapshotKeys(max_changes=64)
-    assert new.version > old.version
+        new.add(key)
     assert new.since(old.version)["full"]
 
 
@@ -207,4 +213,4 @@ def test_prefix_cache_reset_resyncs_routers_to_the_empty_set():
 
 
 def test_no_keys_without_a_producer():
-    assert create_scheduler(enable_prefix_caching=True).get_snapshot_keys(-1) is None
+    assert create_scheduler(enable_prefix_caching=True).get_snapshot_keys(None) is None

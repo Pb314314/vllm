@@ -90,22 +90,16 @@ async def generate(request: GenerateRequest, raw_request: Request):
     return StreamingResponse(content=generator, media_type="text/event-stream")
 
 
-def _parse_since(since: str | None) -> dict[int, int]:
+def _parse_since(since: str | None) -> dict[int, str]:
     """`since` is `dp_rank:version,...`; a rank not in it gets all its keys."""
-    if not since:
-        return {}
-    try:
-        versions = {
-            int(rank): int(version)
-            for rank, version in (item.split(":") for item in since.split(","))
-        }
-    except ValueError:
-        versions = None
-    # msgpack carries int64.
-    if versions is None or not all(-(2**63) <= v < 2**63 for v in versions.values()):
-        raise VLLMValidationError(
-            "since must be a list of `dp_rank:version`", parameter="since"
-        )
+    versions: dict[int, str] = {}
+    for item in since.split(",") if since else ():
+        rank, _, version = item.partition(":")
+        if not rank.isdigit() or not version or ":" in version:
+            raise VLLMValidationError(
+                "since must be a list of `dp_rank:version`", parameter="since"
+            )
+        versions[int(rank)] = version
     return versions
 
 

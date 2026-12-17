@@ -524,7 +524,7 @@ class EngineCore:
     def get_snapshot_layout(self) -> dict[str, Any] | None:
         return self.scheduler.get_snapshot_layout()
 
-    def get_snapshot_keys(self, since: int) -> dict[str, Any] | None:
+    def get_snapshot_keys(self, since: str | None) -> dict[str, Any] | None:
         return self.scheduler.get_snapshot_keys(since)
 
     def get_kv_cache_group_metadata(self) -> list[dict[str, int | str | None]]:

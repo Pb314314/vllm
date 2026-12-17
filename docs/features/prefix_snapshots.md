@@ -87,16 +87,16 @@ A key names token content, not weights or cache state. The engine checks every h
 
 ```console
 $ curl -H "Authorization: Bearer $VLLM_API_KEY" \
-    "http://localhost:8000/inference/v1/snapshot/keys?since=0:1041"
-{"0": {"version": 1057, "full": false, "added": ["9a3e…", "51c0…"], "removed": ["e77b…"]}}
+    "http://localhost:8000/inference/v1/snapshot/keys?since=0:5d41a2c3e8f0b917.1041"
+{"0": {"version": "5d41a2c3e8f0b917.1057", "full": false, "added": ["9a3e…", "51c0…"], "removed": ["e77b…"]}}
 ```
 
-The keys (hex) are those the engine can resume from now. A key leaves the set when the engine can no longer resume there: its KV was evicted, or the engine kept only part of what a resume needs (e.g. a hybrid model's KV without the recurrent state). It returns when a request saves that prefix again. Each engine keeps its own version counter and a bounded change log, so `since` names a version per data-parallel rank: `since=0:1041,1:977`.
+The keys (hex) are those the engine can resume from now. A key leaves the set when the engine can no longer resume there: its KV was evicted, or the engine kept only part of what a resume needs (e.g. a hybrid model's KV without the recurrent state). It returns when a request saves that prefix again. Each engine keeps its own versions and a bounded change log, so `since` names a version per data-parallel rank: `since=0:<version>,1:<version>`.
 
 | Field | Meaning |
 | --- | --- |
 | top-level key | The engine's data-parallel rank. An engine that does not report keys maps to `null`. |
-| `version` | Send it back for this rank on the next pull. |
+| `version` | An opaque string; send it back for this rank on the next pull. |
 | `full` | `true` when the response is the whole set: the rank was not in `since`, or its version is outside the change log, which also happens after `reset_prefix_cache` or an engine restart. Replace the set. Otherwise apply `removed`, then `added`. |
 | `added`, `removed` | Keys that became resumable or stopped being resumable after `since`. A key that changed back and forth appears once, with its last state. |
 

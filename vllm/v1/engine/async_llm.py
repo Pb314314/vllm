@@ -446,7 +446,7 @@ class AsyncLLM(EngineClient):
         return await self.engine_core.get_snapshot_layout_async()
 
     async def get_snapshot_keys(
-        self, since: dict[int, int]
+        self, since: dict[int, str]
     ) -> dict[int, dict[str, Any] | None]:
         return await self.engine_core.get_snapshot_keys_async(since)
 

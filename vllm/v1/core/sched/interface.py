@@ -299,7 +299,7 @@ class SchedulerInterface(ABC):
         snapshots (see `get_snapshot_layout` in `vllm.v1.core.prefix_snapshot`)."""
         return None
 
-    def get_snapshot_keys(self, since: int) -> dict[str, Any] | None:
-        """This engine's part of `EngineClient.get_snapshot_keys`; a negative
-        `since` asks for the whole set."""
+    def get_snapshot_keys(self, since: str | None) -> dict[str, Any] | None:
+        """This engine's part of `EngineClient.get_snapshot_keys`; `since`
+        None asks for the whole set."""
         return None

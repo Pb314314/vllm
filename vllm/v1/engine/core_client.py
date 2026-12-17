@@ -319,7 +319,7 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
     async def get_snapshot_keys_async(
-        self, since: dict[int, int]
+        self, since: dict[int, str]
     ) -> dict[int, dict[str, Any] | None]:
         raise NotImplementedError
 
@@ -1418,13 +1418,13 @@ class AsyncMPClient(MPClient):
         return await self.call_utility_async("get_snapshot_layout")
 
     async def get_snapshot_keys_async(
-        self, since: dict[int, int]
+        self, since: dict[int, str]
     ) -> dict[int, dict[str, Any] | None]:
         ranks = self.get_engine_ranks()
         results = await asyncio.gather(
             *[
                 self._call_utility_async(
-                    "get_snapshot_keys", since.get(rank, -1), engine=engine
+                    "get_snapshot_keys", since.get(rank), engine=engine
                 )
                 for rank, engine in zip(ranks, self.core_engines)
             ]

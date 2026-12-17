@@ -3972,7 +3972,7 @@ class Scheduler(SchedulerInterface):
             return None
         return self.snapshot_layout.to_json()
 
-    def get_snapshot_keys(self, since: int) -> dict[str, Any] | None:
+    def get_snapshot_keys(self, since: str | None) -> dict[str, Any] | None:
         if self.snapshot_keys is None:
             return None
         return self.snapshot_keys.since(since)
