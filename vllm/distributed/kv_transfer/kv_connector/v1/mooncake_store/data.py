@@ -7,11 +7,15 @@
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
 from vllm.distributed.kv_transfer.kv_connector.store.interface import StoreLoadJob
+from vllm.distributed.kv_transfer.kv_connector.store.snapshot_layout import (
+    StoreSnapshotLayout,
+    get_snapshot_store_layout,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorWorkerMetadata,
@@ -24,6 +28,9 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.kv_cache_interface import KVCacheConfig
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
 logger = init_logger(__name__)
 
@@ -270,6 +277,10 @@ class MooncakeStoreWorkerMetadata(KVConnectorWorkerMetadata):
     """Maps `ReqMeta.store_job_id` to the number of ranks done with that job."""
 
     completed_saves: dict[int, int] = field(default_factory=dict)
+    # Jobs a rank finished without storing all of their keys.
+    failed_saves: set[int] = field(default_factory=set)
+    # Worker rank 0 turned the prefix index off (reported once).
+    prefix_index_off: bool = False
 
     def aggregate(
         self, other: "KVConnectorWorkerMetadata"
@@ -279,6 +290,8 @@ class MooncakeStoreWorkerMetadata(KVConnectorWorkerMetadata):
             self.completed_saves[store_job_id] = (
                 self.completed_saves.get(store_job_id, 0) + count
             )
+        self.failed_saves |= other.failed_saves
+        self.prefix_index_off |= other.prefix_index_off
         return self
 
 
@@ -289,6 +302,73 @@ class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
         self.requests: list[ReqMeta] = []
         self.loads: list[StoreLoadJob] = []
         self.preempted_req_ids = preempted_req_ids
+        # Snapshot mode: chains of stored positions for worker rank 0 to commit.
+        self.snapshot_commits: list[SnapshotCommit] = []
+        # No snapshot commits (snapshot mode off, or worker rank 0 turned the
+        # prefix index off): every rank puts as main does.
+        self.prefix_index_off = False
 
     def add_request(self, req_meta: ReqMeta) -> None:
         self.requests.append(req_meta)
+
+
+@dataclass
+class SnapshotCommit:
+    """The records `snapshot_infos` declared, as their ends, kinds and parent
+    (the metadata reaches every worker; rank 0 rebuilds the records with
+    `snapshot_chain` and translates them to nodes). The master still checks
+    that the keys exist (a commit is fail-closed): a key can be evicted
+    since."""
+
+    req_id: str
+    # The declared parent's end (0: a root); None: a first declaration,
+    # whose parent the store resolves.
+    parent: int | None
+    positions: list[int]
+    # The prefix up to the last position, which only worker rank 0 reads (a
+    # chain whose parent is gone is retried on the deepest one still there).
+    # The metadata reaches every worker; each save job's `ReqMeta` already
+    # carries the request's full hashes, and a chain follows a finished job.
+    block_hashes: Sequence[BlockHash]
+    # Positions committed as checkpoints (shared-prefix junctions); the
+    # others are tips.
+    checkpoints: list[int] = field(default_factory=list)
+    # A first declaration's first guess at its parent: the store hit.
+    store_hit: int = 0
+
+
+def get_store_snapshot_layout(
+    vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+) -> StoreSnapshotLayout:
+    """The engine's snapshot layout, which names the snapshots it commits.
+
+    The master matches snapshots by the layout's namespace, so the store keys a
+    snapshot names must follow from that namespace alone. `cache_prefix`
+    changes the keys but not the namespace: deployments with different
+    prefixes on one master would match each other's snapshots and then fail
+    to load them. The store as the P/D transport (`kv_producer` /
+    `kv_consumer`) is not supported: a decode instance's lookups would wait
+    for the prefill instance's commits instead of finding its stored keys.
+    """
+    layout = get_snapshot_store_layout(vllm_config, kv_cache_config)
+    if layout is None:
+        raise ValueError(
+            "enable_prefix_index needs a prefix-cacheable KV cache group and a "
+            "cryptographic prefix_caching_hash_algo (sha256 or sha256_cbor)"
+        )
+    assert vllm_config.kv_transfer_config is not None
+    kv_role = vllm_config.kv_transfer_config.kv_role
+    if kv_role != "kv_both":
+        raise ValueError(
+            f"enable_prefix_index needs kv_role kv_both, not {kv_role}. For "
+            "disaggregated prefill, run the store as kv_both next to the "
+            "transfer connector on the prefill instance (MultiConnector), or "
+            "use the store as the transfer without enable_prefix_index"
+        )
+    extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+    if extra_config.get("cache_prefix"):
+        raise ValueError(
+            "enable_prefix_index does not support cache_prefix: snapshot ids do not "
+            "include the store key prefix"
+        )
+    return layout

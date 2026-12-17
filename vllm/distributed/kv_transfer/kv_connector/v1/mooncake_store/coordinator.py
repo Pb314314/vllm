@@ -2,11 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Which blocks MooncakeStoreConnector saves."""
 
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_coordinator import replay_boundaries
+from vllm.distributed.kv_transfer.kv_connector.store.snapshot_layout import (
+    StoreSnapshotLayout,
+    kept_masks,
+    snapshot_groups,
+)
+from vllm.utils.math_utils import round_up
 from vllm.v1.core.kv_cache_utils import is_mamba_group, resolve_dcp_kv_block_size
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
@@ -25,6 +30,7 @@ class MooncakeStoreCoordinator:
         retention_interval: int | None = None,
         enable_partial_hash_hits: bool = False,
         num_hash_lookahead_tokens: int = 0,
+        group_ids: Sequence[int] | None = None,
     ) -> None:
         # Match core's alignment requirements for prefix-cacheable groups.
         assert all(
@@ -54,6 +60,14 @@ class MooncakeStoreCoordinator:
         self.enable_partial_hash_hits = enable_partial_hash_hits
         # Mirror vLLM core's KVCacheCoordinator.retention_interval.
         self.retention_interval = retention_interval
+        # Roles and joint cache-hit lookups of the groups.
+        self.snapshot_groups = snapshot_groups(
+            kv_cache_groups,
+            scheduler_block_size,
+            self.hit_alignment_tokens,
+            retention_interval,
+            group_ids,
+        )
 
     @classmethod
     def from_kv_cache_config(
@@ -87,6 +101,34 @@ class MooncakeStoreCoordinator:
             enable_partial_hash_hits=(
                 alignment is not None and alignment < scheduler_block_size
             ),
+            group_ids=kv_cache_config.prefix_cacheable_group_ids,
+        )
+
+    def snapshot_layout(
+        self, layout: StoreSnapshotLayout, node_unit: int | None = None
+    ) -> StoreSnapshotLayout:
+        """`layout` with this store's groups and, for `kv_prefix`, the tokens
+        between declared records (default: the first multiple of the
+        granularity from 2048)."""
+        granularity = layout.granularity
+        if layout.resume != "kv_prefix":
+            node_unit = 0
+        elif node_unit is None:
+            node_unit = round_up(2048, granularity)
+        elif node_unit <= 0 or node_unit % granularity:
+            raise ValueError(
+                f"prefix_index_kv_unit_tokens={node_unit} must be a positive "
+                f"multiple of the snapshot granularity {granularity}"
+            )
+        return replace(layout, groups=self.snapshot_groups, node_unit=node_unit)
+
+    @property
+    def hit_alignment_tokens(self) -> int:
+        """The alignment of hits and of `store_mask` lengths."""
+        return (
+            self.hash_block_size
+            if self.enable_partial_hash_hits
+            else self.lcm_block_size
         )
 
     def store_mask(
@@ -107,42 +149,10 @@ class MooncakeStoreCoordinator:
         Mamba groups are all-False; checkpoint block IDs arrive through
         `SchedulerOutput.kv_connector_block_state.boundary_state_offloads`.
         """
-        mask_alignment = (
-            self.hash_block_size
-            if self.enable_partial_hash_hits
-            else self.lcm_block_size
+        return kept_masks(
+            self.snapshot_groups,
+            aligned_token_len,
+            start=start_token,
+            prefill_end=num_prompt_tokens,
+            lookahead=self.num_hash_lookahead_tokens,
         )
-        assert aligned_token_len % mask_alignment == 0, (
-            f"aligned_token_len ({aligned_token_len}) must be a multiple of "
-            f"{mask_alignment}"
-        )
-        reachable_boundaries = (
-            ()
-            if num_prompt_tokens is None
-            else replay_boundaries(
-                num_prompt_tokens,
-                num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
-            )
-        )
-        masks: list[list[bool] | None] = []
-        for g_idx, g in enumerate(self.kv_cache_groups):
-            end_block = aligned_token_len // g.block_size
-            start_block = min(end_block, max(0, cdiv(start_token, g.block_size)))
-            if g_idx in self.mamba_group_ids:
-                masks.append([False] * (end_block - start_block))
-                continue
-            mask = g.manager_cls.reachable_block_mask(
-                start_block=start_block,
-                end_block=end_block,
-                alignment_tokens=self.lcm_block_size,
-                block_size=g.block_size,
-                manager_config=g.manager_config,
-                retention_interval=self.retention_interval,
-                reachable_boundaries=reachable_boundaries,
-                # Worker initialization has already resolved DCP in this block size.
-                dcp_world_size=1,
-            )
-            if mask is not None:
-                assert len(mask) == end_block - start_block
-            masks.append(mask)
-        return tuple(masks)
