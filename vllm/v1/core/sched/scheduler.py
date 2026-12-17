@@ -67,6 +67,7 @@ from vllm.v1.core.sched.request_queue import (
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.snapshot_keys import SnapshotKeys
 from vllm.v1.engine import (
     EngineCoreEventType,
     EngineCoreOutput,
@@ -423,6 +424,8 @@ class Scheduler(SchedulerInterface):
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
         self.snapshot_layout = get_snapshot_layout(vllm_config, kv_cache_config)
+        # Set by a prefix cache that reports its resumable snapshot keys.
+        self.snapshot_keys: SnapshotKeys | None = None
         self.kv_checksum = KVChecksumScheduler.create(
             self.vllm_config, self.kv_cache_manager, self.connector
         )
@@ -3818,6 +3821,8 @@ class Scheduler(SchedulerInterface):
                 "the presence of running requests waiting for remote KV transfer, "
                 "which is not supported yet."
             )
+        if reset_successful and self.snapshot_keys is not None:
+            self.snapshot_keys.clear()
 
         if reset_connector:
             reset_successful = self.reset_connector_cache() and reset_successful
@@ -3966,6 +3971,11 @@ class Scheduler(SchedulerInterface):
         if self.snapshot_layout is None:
             return None
         return self.snapshot_layout.to_json()
+
+    def get_snapshot_keys(self, since: int) -> dict[str, Any] | None:
+        if self.snapshot_keys is None:
+            return None
+        return self.snapshot_keys.since(since)
 
     def _connector_finished(
         self, request: Request

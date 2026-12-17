@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Snapshot layout."""
+"""Snapshot layout and the resumable keys routers pull."""
 
 import pytest
 import torch
@@ -9,6 +9,7 @@ import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from vllm.config import LoRAConfig
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
     init_none_hash,
     resolve_cache_hit_alignment_tokens,
     resolve_kv_cache_block_sizes,
@@ -19,6 +20,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SlidingWindowManager,
 )
+from vllm.v1.core.snapshot_keys import SnapshotKeys
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 from .utils import create_scheduler, new_mamba_spec
@@ -126,3 +128,83 @@ def test_tower_connector_lora_is_published_and_separates_namespaces():
     assert not plain.to_json()["enable_tower_connector_lora"]
     assert tower.to_json()["enable_tower_connector_lora"]
     assert tower.namespace != plain.namespace
+
+
+K = [BlockHash(bytes([i]) * 32) for i in range(8)]
+
+
+def _apply(keys: set[str], delta: dict) -> set[str]:
+    """What a router holds after a `GET /inference/v1/snapshot/keys` delta."""
+    if delta["full"]:
+        keys = set()
+    return (keys - set(delta["removed"])) | set(delta["added"])
+
+
+def test_router_mirror_follows_adds_removals_and_reactivation():
+    """Removal covers both eviction and keeping only part of a snapshot (e.g.
+    a hybrid prefix's KV without its state); a later resume reactivates it."""
+    log = SnapshotKeys(max_changes=64)
+    mirror = _apply(set(), log.since(-1))
+    seen = log.version
+    log.add(K[0])
+    log.add(K[1])
+    log.remove(K[0])
+    log.add(K[0])
+    log.remove(K[1])
+    delta = log.since(seen)
+    assert not delta["full"]
+    mirror = _apply(mirror, delta)
+    assert mirror == {K[0].hex()} == set(log.since(-1)["added"])
+    assert log.since(log.version) == {
+        "version": log.version,
+        "full": False,
+        "added": [],
+        "removed": [],
+    }
+
+
+def test_repeated_add_or_remove_is_not_a_change():
+    log = SnapshotKeys(max_changes=64)
+    log.add(K[0])
+    version = log.version
+    log.add(K[0])
+    log.remove(K[1])
+    assert log.version == version
+
+
+@pytest.mark.parametrize("since", [-1, "overflowed", "future"])
+def test_full_set_when_the_log_cannot_answer(since):
+    log = SnapshotKeys(max_changes=2)
+    start = log.version
+    for key in K[:4]:
+        log.add(key)
+    since = {"overflowed": start, "future": log.version + 1}.get(since, since)
+    delta = log.since(since)
+    assert delta["full"] and set(delta["added"]) == {k.hex() for k in K[:4]}
+
+
+def test_restart_resyncs_a_router_that_kept_an_old_version():
+    old = SnapshotKeys(max_changes=64)
+    for key in K:
+        old.add(key)
+    new = SnapshotKeys(max_changes=64)
+    assert new.version > old.version
+    assert new.since(old.version)["full"]
+
+
+def test_prefix_cache_reset_resyncs_routers_to_the_empty_set():
+    scheduler = create_scheduler(enable_prefix_caching=True)
+    scheduler.snapshot_keys = log = SnapshotKeys(max_changes=64)
+    log.add(K[0])
+    seen = log.version
+    assert scheduler.reset_prefix_cache()
+    assert scheduler.get_snapshot_keys(seen) == {
+        "version": log.version,
+        "full": True,
+        "added": [],
+        "removed": [],
+    }
+
+
+def test_no_keys_without_a_producer():
+    assert create_scheduler(enable_prefix_caching=True).get_snapshot_keys(-1) is None
