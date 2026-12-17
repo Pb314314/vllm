@@ -428,3 +428,36 @@ def test_a_store_answering_the_read_set_gives_cores_hit(case):
     writer, reader = spans_by_length
     assert all(reader[m] == spans for m, spans in writer.items())
 
+
+def test_a_partial_tail_is_loaded_only_by_its_own_resume():
+    """Kimi's tail rule on the V2 planner: DCP-sharded attention blocks (32
+    tokens) above the snapshot granularity (16) with a state group. The
+    snapshot at 48 ends inside an attention block, so its partial last block
+    (keyed at 48) is in its tail, which only a resume at exactly 48 reads.
+    Core's plan for that resume loads the partial key, and a deeper resume (at
+    64) loads the full block instead."""
+    store, planner, layout = _planner_layout("dcp_2_sub_block_mamba")
+    assert layout.groups is not None
+    attention = next(g for g in layout.groups.groups if g.role == "prefix")
+    assert attention.block_size == 32 and layout.granularity == 16
+    request = create_request(num_tokens=101, block_size=layout.hash_block_size)
+    hashes = request.block_hashes
+    lookup = planner._lookup(request)
+    partial = KVKey(attention.group_id, 32, 48, hashes[48 // 16 - 1])
+    full = KVKey(attention.group_id, 32, 64, hashes[64 // 16 - 1])
+    prefix_keys, tail_keys = snapshot_members(layout, hashes, None, 48)
+    assert partial in tail_keys and partial not in prefix_keys
+
+    reads = read_set(lookup.keys, layout, 48)
+    assert partial in reads and full not in reads
+    store.held = reads
+    results = store.lookup(request.request_id, lookup.keys)
+    hit, planned, _ = planner._plan(request, lookup, 0, lookup.keys, results)
+    assert hit == 48 and partial in set(planned)
+
+    deeper = read_set(lookup.keys, layout, 64)
+    assert full in deeper and partial not in deeper
+    store.held = deeper
+    results = store.lookup(request.request_id, lookup.keys)
+    hit, planned, _ = planner._plan(request, lookup, 0, lookup.keys, results)
+    assert hit == 64 and full in set(planned) and partial not in set(planned)

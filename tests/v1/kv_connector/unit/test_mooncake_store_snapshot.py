@@ -863,6 +863,35 @@ def test_an_async_match_is_prefetched_once_and_reused():
     assert max(loaded) == 32
 
 
+def test_a_stale_async_match_is_asked_again(monkeypatch):
+    """An async match is reused while it is fresh. Once it is older than
+    `lookup_prefetch_ttl_s`, the next pass sends a new match, which leases the
+    snapshot again, so a request that waits past the store's lease does not
+    load from a lapsed one."""
+    client, sent = _rank0_socket_client(
+        encode_match(32), lookup_async=True, lookup_prefetch_ttl_s=2.0
+    )
+    now = [100.0]
+    monkeypatch.setattr(f"{WORKER}.time.monotonic", lambda: now[0])
+    hashes = [bytes([i]) * 32 for i in range(4)]
+
+    def match():
+        while (m := client.match("r", 64, hashes, non_block=True)) is None:
+            time.sleep(0.001)
+        return m
+
+    try:
+        assert match() == 32
+        now[0] += 1.5
+        assert match() == 32
+        assert len(sent) == 1
+        now[0] += 1.0
+        assert match() == 32
+    finally:
+        client.close()
+    assert sent == [(MATCH_MSG, (64).to_bytes(4, "big"))] * 2
+
+
 def _drafter_kv_cache_config():
     """Full attention and a DFlash drafter, whose hits read only a window
     before the request's last token (a `per_key` group)."""
