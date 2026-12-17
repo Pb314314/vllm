@@ -1,0 +1,70 @@
+# Prefix Snapshots for Routers
+
+A router that sends a request to the instance that already holds most of its prompt saves prefill, and a KV store shared by several instances needs a name for each prompt prefix it keeps. vLLM lets both compute the engine's own names for prompt prefixes from the request's token ids and the hash function. They do not need to know the model architecture.
+
+A snapshot is a prompt prefix the engine can resume from without recomputing it. Its key is the prompt's block hash at that position, so the engine, a router and a store name the same prefix the same way. Snapshots build on [automatic prefix caching](automatic_prefix_caching.md) and on KV connectors. They are not related to [initialized snapshots](initialized_snapshots.md).
+
+1. Read the hash parameters and the namespace from `GET /inference/v1/snapshot/layout`, once per engine.
+2. Compute the request's block hashes from its `/render` output.
+
+## 1. Hash parameters: `GET /inference/v1/snapshot/layout`
+
+```console
+$ curl -H "Authorization: Bearer $VLLM_API_KEY" \
+    http://localhost:8000/inference/v1/snapshot/layout
+{
+  "namespace": "vllm-5f1c0d2a9e8b7c6d5e4f3a2b",
+  "hash_block_size": 16,
+  "hash_algo": "sha256",
+  "none_hash": "066b1e8987e027138e98701c46128929378935f9b6cd1549105ae6b4f0d71198",
+  "lookahead": 0,
+  "enable_tower_connector_lora": false
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `hash_block_size`, `hash_algo`, `none_hash`, `lookahead` | What a router needs to reproduce the engine's prompt block hashes: tokens per hash, the `--prefix-caching-hash-algo`, the parent hash of the first block (hex), and the tokens after each block that its hash also covers (MTP drafters). |
+| `enable_tower_connector_lora` | With `--enable-tower-connector-lora`, multimodal items hash with a LoRA prefix, so the router must know it. |
+| `namespace` | Changes with the model, its revision, quantization and dtype, the parallel sizes, the KV cache groups and the hash parameters. Engines with equal namespaces name the same prefix with the same key. It takes `--model` as given and does not cover every setting that changes the KV (e.g. `--hf-overrides`), so run the engines a router groups by namespace with the same settings. |
+
+It is served next to `/inference/v1/generate`: with `--enable-scale-out` (or `--tokens-only`), behind `--api-key`. With `sha256` and `sha256_cbor`, `none_hash` is a public constant unless the operator sets a private `PYTHONHASHSEED`; then the layout also publishes the `none_hash` derived from it. The server returns 404 when the engine has no snapshots: prefix caching is off and no KV connector is configured, no KV cache group is prefix cacheable, or the hash algorithm is `xxhash` or `xxhash_cbor`, whose `none_hash` must stay secret. The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) does not serve it yet.
+
+## 2. Block hashes from a `/render` request
+
+`/v1/chat/completions/render` turns a chat request into token ids and multimodal features without running the model. `prompt_block_hashes` computes the engine's block hashes from that output:
+
+```python
+import requests
+
+from vllm.entrypoints.scale_out.token_in_token_out.block_hashes import (
+    prompt_block_hashes,
+)
+from vllm.entrypoints.scale_out.token_in_token_out.protocol import GenerateRequest
+from vllm.v1.engine import PrefixHashConfig
+
+auth = {"Authorization": f"Bearer {api_key}"}
+layout = requests.get(f"{url}/inference/v1/snapshot/layout", headers=auth).json()
+config = PrefixHashConfig(
+    hash_algo=layout["hash_algo"],
+    hash_block_size=layout["hash_block_size"],
+    none_hash=bytes.fromhex(layout["none_hash"]),
+    num_lookahead_tokens=layout["lookahead"],
+)
+rendered = requests.post(f"{url}/v1/chat/completions/render", json=chat).json()
+block_hashes = prompt_block_hashes(
+    GenerateRequest.model_validate(rendered),
+    config,
+    enable_tower_connector_lora=layout["enable_tower_connector_lora"],
+)
+```
+
+It builds the request the frontend would send, passes it through the engine's own transport and runs the engine's own block hasher, so the hashes are the engine's by construction: tokens, `cache_salt`, LoRA, and images, video and audio at any position. The router never runs the tokenizer or the multimodal processor.
+
+- Keep the `features` of the render output as they are. The order of their modality keys decides how items that share an offset are hashed (e.g. a video and its audio track).
+- Pass `lora_request` with the adapter the serving path resolves for the request: the one named by `model`, whose path `/v1/models` lists as `root`. `/v1/chat/completions` also applies a `--default-mm-loras` adapter when the messages contain that modality; `/render` followed by generate does not.
+- Requests with `content_parts` (media the server expands itself) cannot be hashed outside the engine; the function raises.
+- The hashes are for matching only. Never send them to the engine as `EngineCoreRequest.block_hashes`.
+- Importing the module loads vLLM's engine code once, at router startup. Per request, the cost grows with the prompt and is mostly encoding the tokens of each block, which the engine also does. A router written in another language hashes natively against the test vectors below.
+
+Routers not written in Python reproduce the same hashes from the shared test vectors in `rust/src/engine-core-client/src/tests/prompt_block_hash_vectors.json`: `cases` for text with LoRA and `cache_salt`, and `mm_cases` for multimodal requests in the render format. Prefer `--prefix-caching-hash-algo sha256_cbor` for such routers: `sha256` hashes Python pickles, whose bytes depend on which equal strings in a block are the same object.

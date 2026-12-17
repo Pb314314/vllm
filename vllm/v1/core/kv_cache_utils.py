@@ -1013,6 +1013,7 @@ def get_request_block_hasher(
     hash_block_size: int,
     caching_hash_fn: Callable[[Any], bytes],
     num_hash_lookahead_tokens: int = 0,
+    none_hash: BlockHash | None = None,
 ) -> Callable[[Request], list[BlockHash]]:
     """Returns a function which computes the list of un-computed block hashes
     of a request.
@@ -1027,6 +1028,10 @@ def get_request_block_hasher(
     depends on, so it is emitted only once those tokens exist. The block tokens
     stay the hashed tokens; the extra keys become `(E, *tokens)`, where `E`
     covers the block and those tokens.
+
+    `none_hash`, if given, is the parent of the first block instead of this
+    process's `NONE_HASH`, so a process can hash for an engine with another
+    seed.
     """
 
     def request_block_hasher(request: Request) -> list[BlockHash]:
@@ -1049,7 +1054,7 @@ def get_request_block_hasher(
                 )
 
         prev_block_hash_value = (
-            request.block_hashes[-1] if request.block_hashes else None
+            request.block_hashes[-1] if request.block_hashes else none_hash
         )
         new_block_hashes: list[BlockHash] = []
         while True:

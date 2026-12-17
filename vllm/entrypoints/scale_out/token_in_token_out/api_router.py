@@ -19,6 +19,7 @@ from vllm.entrypoints.serve.utils.api_utils import (
     validate_json_request,
     with_cancellation,
 )
+from vllm.exceptions import VLLMNotFoundError
 
 from ...serve.engine.protocol import ErrorResponse
 from .protocol import (
@@ -87,6 +88,18 @@ async def generate(request: GenerateRequest, raw_request: Request):
         return JSONResponse(content=generator.model_dump())
 
     return StreamingResponse(content=generator, media_type="text/event-stream")
+
+
+@router.get("/inference/v1/snapshot/layout")
+async def snapshot_layout(raw_request: Request):
+    """What a router needs to compute this engine's snapshot ids."""
+    layout = await engine_client(raw_request).get_snapshot_layout()
+    if layout is None:
+        raise VLLMNotFoundError(
+            "This server has no snapshots: they need prefix caching or a KV "
+            "connector, and a cryptographic --prefix-caching-hash-algo."
+        )
+    return layout
 
 
 abort_router = APIRouter()
