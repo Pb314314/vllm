@@ -78,6 +78,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     ReqMeta,
     SnapshotCommit,
     get_store_snapshot_layout,
+    per_key_group_ids,
     store_group_index,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (  # noqa: E501
@@ -102,6 +103,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.prefix_index im
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
     LEASE_MODE,
+    MATCH_MSG,
     PRESENCE_MODES,
     PRESENCE_MSG,
     PROBE_MODE,
@@ -109,8 +111,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import
     RESP_ERR,
     RESP_OK,
     decode_keys,
+    decode_match,
     decode_presence,
     encode_keys,
+    encode_match,
     encode_presence,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service import (
@@ -1881,6 +1885,12 @@ class MooncakeStoreWorker:
         self._prefix_index_enabled = (
             extra_config.get("enable_prefix_index", False) and not self._capacity_only
         )
+        # So does a layout with `per_key` groups: lookups stay per key.
+        per_key = (
+            per_key_group_ids(kv_cache_config) if self._prefix_index_enabled else []
+        )
+        if per_key:
+            self._prefix_index_enabled = False
         # Every rank's puts wait for worker rank 0 to commit them.
         if self._prefix_index_enabled:
             set_pending_protection(self.store_replicate_config, True)
@@ -2011,6 +2021,23 @@ class MooncakeStoreWorker:
         self._init_lookup_key_prefixes()
         if self._prefix_index_enabled and parallel_config.rank == 0:
             self._init_prefix_index(vllm_config)
+        elif per_key and parallel_config.rank == 0:
+            logger.warning(
+                "Mooncake prefix index off: KV cache groups %s read blocks a "
+                "snapshot cannot name (%s); lookups stay per key",
+                per_key,
+                ", ".join(
+                    sorted(
+                        {
+                            kv_cache_config.kv_cache_groups[i].manager_cls.__name__
+                            for i in per_key
+                        }
+                    )
+                ),
+            )
+            self._record_kv_connector_operation(
+                "prefix_index", 0.0, len(per_key), status="declined"
+            )
         if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE and not callable(
             getattr(self.store, "batch_probe_key", None)
         ):
@@ -2807,9 +2834,9 @@ class MooncakeStoreWorker:
         return False
 
     def _warn_prefix_index(self, kind: str, msg: str, *args: Any) -> None:
-        """Log at most once a minute per `kind`. The committer and the thread
-        that queues its commits both call this; a lost race only repeats a
-        warning."""
+        """Log at most once a minute per `kind`. The lookup server, the
+        committer and the thread that queues its commits all call this; a lost
+        race only repeats a warning."""
         now = time.monotonic()
         if now - self._prefix_index_warned_at.get(kind, -math.inf) >= (
             PREFIX_INDEX_WARNING_INTERVAL_S
@@ -2842,15 +2869,17 @@ class MooncakeStoreWorker:
         index: MooncakePrefixIndex,
         candidates: bytes,
         id_len: int,
+        lease: bool,
     ) -> PrefixIndexReply | None:
-        """`index.match` without a lease, None once the index is off."""
+        """`index.match`, None once the index is off. Lookups lease the
+        match (`prefix_match`); commit probes do not (`prefix_probe`)."""
         start = time.perf_counter()
-        reply = index.match(candidates, id_len, False)
+        reply = index.match(candidates, id_len, lease)
         if not reply.ok and self._prefix_index_retry(index, reply):
-            reply = index.match(candidates, id_len, False)
+            reply = index.match(candidates, id_len, lease)
         num_candidates = len(candidates) // id_len
         self._record_kv_connector_operation(
-            "prefix_probe",
+            "prefix_match" if lease else "prefix_probe",
             time.perf_counter() - start,
             num_candidates,
             status="ok" if reply.ok else "error",
@@ -2861,11 +2890,28 @@ class MooncakeStoreWorker:
         if not reply.ok:
             self._warn_prefix_index(
                 "match",
-                "Mooncake prefix_match on %s failed: %s; probed as a miss",
+                "Mooncake prefix_match on %s failed: %s; a failed lookup is a miss",
                 index.name,
                 reply.describe(),
             )
         return reply
+
+    def snapshot_match(self, top: int, block_hashes: Sequence[BlockHash]) -> int | None:
+        """The deepest snapshot up to `top` this engine can resume the request
+        at, leased for its load (0: none); None once the prefix index is
+        off."""
+        index = self._prefix_index
+        if index is None:
+            return None
+        positions, candidates = self._prefix_candidates(index, block_hashes, top)
+        if not positions:
+            return 0
+        reply = self._prefix_match(index, candidates, len(block_hashes[0]), lease=True)
+        if reply is None:
+            return None
+        if not reply.ok or reply.deepest_index < 0:
+            return 0
+        return positions[reply.deepest_index]
 
     def _start_snapshot_committer(self) -> None:
         self._snapshot_commit_queue: collections.deque[SnapshotCommit] = (
@@ -3115,7 +3161,7 @@ class MooncakeStoreWorker:
         without a lease: the commit references it, nobody loads it."""
         hashes = job.block_hashes
         positions, ids = self._prefix_candidates(index, hashes, job.positions[-1])
-        reply = self._prefix_match(index, ids, len(hashes[0]))
+        reply = self._prefix_match(index, ids, len(hashes[0]), lease=False)
         if reply is None or not reply.ok or reply.deepest_index < 0:
             return 0
         return positions[reply.deepest_index]
@@ -3300,8 +3346,10 @@ class MooncakeStoreWorker:
 class LookupKeyServer:
     """ZMQ server on worker rank 0 for the LookupKey admin channel.
 
-    Handles two request types, tagged at frame 0:
+    Handles three request types, tagged at frame 0:
     - `PRESENCE_MSG`: which store keys exist, one answer per key.
+    - `MATCH_MSG`: the deepest snapshot of the prefix index (prefix index
+      mode), leased.
     - `RESET_MSG`: drains the send thread queue, then runs
       `store.remove_all(force=True)`. Caller must have paused the
       scheduler first.
@@ -3349,6 +3397,20 @@ class LookupKeyServer:
                         )
                     except Exception:
                         logger.exception("Mooncake prefix lookup failed")
+                        self.socket.send(RESP_ERR)
+
+                elif msg_type == MATCH_MSG:
+                    top = int.from_bytes(all_frames[1], byteorder="big")
+                    hash_len = int.from_bytes(all_frames[2], byteorder="big")
+                    block_hashes = BlobBlockHashes(all_frames[3].buffer, hash_len)
+                    try:
+                        self.socket.send(
+                            encode_match(
+                                self.store_worker.snapshot_match(top, block_hashes)
+                            )
+                        )
+                    except Exception:
+                        logger.exception("Mooncake prefix match failed")
                         self.socket.send(RESP_ERR)
 
                 elif msg_type == RESET_MSG:
@@ -3404,14 +3466,14 @@ RESET_TIMEOUT_S = 60.0
 
 @dataclasses.dataclass(slots=True)
 class LookupState:
-    future: Future[list[LookupResult]]
-    # The keys asked, as `_query` identifies them.
-    signature: tuple[int, KVKey | None] | KVKeys
+    future: Future[Any]
+    # What was asked, as `_query` identifies it.
+    signature: Any
     deadline: float
     # Freshness runs from when the RPC returned, not when it was queued.
     completed_at: float | None = None
     # Repeated reads of a cached outcome must not update the breaker again.
-    result: list[LookupResult] | None = None
+    result: Any = None
 
     def __post_init__(self) -> None:
         self.future.add_done_callback(self._mark_completed)
@@ -3424,6 +3486,11 @@ def _lookup_signature(keys: KVKeys) -> tuple[int, KVKey | None]:
     # A lookup asks every candidate key of the request, in the order of its
     # chained hashes: the last one identifies them.
     return len(keys), keys[-1] if keys else None
+
+
+def _match_signature(top: int, block_hashes: Sequence[BlockHash]) -> tuple:
+    # Block hashes form a cumulative chain; its last hash identifies it.
+    return top, len(block_hashes), bytes(block_hashes[-1]) if block_hashes else b""
 
 
 class LookupKeyClient:
@@ -3475,6 +3542,7 @@ class LookupKeyClient:
         )
         self._lookups: dict[str, LookupState] = {}
         self._leases: dict[str, LookupState] = {}
+        self._matches: dict[str, LookupState] = {}
         prefetch_limit = extra_config.get("lookup_prefetch_limit", 0)
         self._prefetch_slots = (
             threading.BoundedSemaphore(prefetch_limit) if prefetch_limit > 0 else None
@@ -3510,30 +3578,42 @@ class LookupKeyClient:
             encode_keys(keys),
         )
 
+    @staticmethod
+    def _match_frames(top: int, block_hashes: Sequence[BlockHash]) -> tuple[bytes, ...]:
+        hash_len = len(block_hashes[0]) if block_hashes else 0
+        return (
+            MATCH_MSG,
+            top.to_bytes(4, byteorder="big"),
+            hash_len.to_bytes(2, byteorder="big"),
+            b"".join(block_hashes),
+        )
+
     def _lookup(
         self,
         frames: tuple[bytes, ...],
-        num_keys: int,
+        decode: Callable[[bytes], Any],
         deadline: float,
-    ) -> list[LookupResult]:
+    ) -> Any:
         if time.monotonic() >= deadline:
             raise self._LookupExpired("Mooncake lookup expired while queued")
-        return decode_presence(self._request(frames, deadline), num_keys)
+        return decode(self._request(frames, deadline))
 
     def _query(
         self,
         states: dict[str, LookupState],
         req_id: str,
-        keys: KVKeys,
-        mode: bytes,
+        signature: Any,
+        frames: Callable[[], tuple[bytes, ...]],
+        decode: Callable[[bytes], Any],
+        failed: Any,
         non_block: bool,
+        lease: bool = False,
         deadline: float | None = None,
-    ) -> list[LookupResult] | None:
+    ) -> Any:
+        """Ask rank 0 (`frames()`, answered as `decode` reads it), or reuse
+        the request's async answer. `failed` answers a failed or expired
+        call; None while an async call is in flight."""
         now = time.monotonic()
-        lease = mode == LEASE_MODE
-        # A lease asks for the keys of one planned load; two plans may share
-        # their count and last key, so only all of them identify it.
-        signature = keys if lease else _lookup_signature(keys)
         breaker = self.lease_breaker if lease else self.circuit_breaker
         state = states.get(req_id)
         # A blocking call asks rank 0 again; an async answer is reused until
@@ -3551,16 +3631,11 @@ class LookupKeyClient:
         if state is None:
             # Only new lookups are gated; pending ones are bounded by deadline.
             if not (breaker.allow() if lease else self._lookup_allowed()):
-                return [LookupResult.MISS] * len(keys)
+                return failed
             if deadline is None:
                 deadline = now + self._lookup_timeout_s
             state = LookupState(
-                future=self.executor.submit(
-                    self._lookup,
-                    self._frames(keys, mode),
-                    len(keys),
-                    deadline,
-                ),
+                future=self.executor.submit(self._lookup, frames(), decode, deadline),
                 signature=signature,
                 deadline=deadline,
             )
@@ -3580,7 +3655,7 @@ class LookupKeyClient:
                 else:
                     breaker.record_failure()
                     logger.error("Mooncake lookup failed for %s: %s", req_id, e)
-                state.result = [LookupResult.MISS] * len(keys)
+                state.result = failed
         return state.result
 
     def _lookup_allowed(self) -> bool:
@@ -3600,7 +3675,15 @@ class LookupKeyClient:
         every call asks rank 0 again; with it, None until the answer arrives,
         which is then returned again until it expires, the keys change, or
         `discard()`. A failed or expired lookup answers MISS for every key."""
-        return self._query(self._lookups, req_id, keys, mode, non_block)
+        return self._query(
+            self._lookups,
+            req_id,
+            _lookup_signature(keys),
+            lambda: self._frames(keys, mode),
+            functools.partial(decode_presence, num_keys=len(keys)),
+            [LookupResult.MISS] * len(keys),
+            non_block,
+        )
 
     def lease(
         self, req_id: str, keys: KVKeys, non_block: bool = False
@@ -3611,13 +3694,39 @@ class LookupKeyClient:
         together."""
         lookup = self._lookups.get(req_id)
         deadline = None if non_block or lookup is None else lookup.deadline
+        # A lease asks for the keys of one planned load; two plans may share
+        # their count and last key, so only all of them identify it.
         return self._query(
             self._leases,
             req_id,
             keys,
-            LEASE_MODE,
+            lambda: self._frames(keys, LEASE_MODE),
+            functools.partial(decode_presence, num_keys=len(keys)),
+            [LookupResult.MISS] * len(keys),
             non_block,
-            deadline,
+            lease=True,
+            deadline=deadline,
+        )
+
+    def match(
+        self,
+        req_id: str,
+        top: int,
+        block_hashes: Sequence[BlockHash],
+        non_block: bool = False,
+    ) -> int | None:
+        """The deepest snapshot at or below `top` that the prefix index can
+        resume the request at, leased for its load: 0 for none, INDEX_OFF
+        once rank 0's index is off. Asked and reused as `lookup`; a failed or
+        expired match is 0."""
+        return self._query(
+            self._matches,
+            req_id,
+            _match_signature(top, block_hashes),
+            lambda: self._match_frames(top, block_hashes),
+            decode_match,
+            0,
+            non_block,
         )
 
     def prefetch(self, req_id: str, keys: Callable[[], KVKeys], mode: bytes) -> bool:
@@ -3625,7 +3734,46 @@ class LookupKeyClient:
         lookup(req_id) reuses it. At most `lookup_prefetch_limit` prefetches are
         in flight, and none while a breaker is open; otherwise returns False
         without building the keys, and the scheduler looks up as usual."""
-        assert req_id not in self._lookups
+
+        def query():
+            if not (lookup_keys := keys()):
+                return None
+            return (
+                _lookup_signature(lookup_keys),
+                self._frames(lookup_keys, mode),
+                functools.partial(decode_presence, num_keys=len(lookup_keys)),
+            )
+
+        return self._prefetch(self._lookups, req_id, query)
+
+    def prefetch_match(
+        self,
+        req_id: str,
+        target: Callable[[], tuple[int, Sequence[BlockHash]]],
+    ) -> bool:
+        """Start a match up to `top` over `block_hashes`, as `target()` builds
+        them, for a newly added request, as `prefetch` starts a lookup; a later
+        match(req_id) reuses it."""
+
+        def query():
+            match_top, block_hashes = target()
+            if not match_top:
+                return None
+            return (
+                _match_signature(match_top, block_hashes),
+                self._match_frames(match_top, block_hashes),
+                decode_match,
+            )
+
+        return self._prefetch(self._matches, req_id, query)
+
+    def _prefetch(
+        self,
+        states: dict[str, LookupState],
+        req_id: str,
+        query: Callable[[], tuple[tuple, tuple[bytes, ...], Callable] | None],
+    ) -> bool:
+        assert req_id not in states
         slots = self._prefetch_slots
         if (
             slots is None
@@ -3634,27 +3782,21 @@ class LookupKeyClient:
             or not slots.acquire(blocking=False)
         ):
             return False
-        # Keys first: `allow()` takes the half-open probe, which a request
-        # without keys must not.
-        if not (lookup_keys := keys()) or not self._lookup_allowed():
+        # The query first: `allow()` takes the half-open probe, which a
+        # request without one must not.
+        if (built := query()) is None or not self._lookup_allowed():
             slots.release()
             return False
+        signature, frames, decode = built
         try:
             deadline = time.monotonic() + self._lookup_timeout_s
-            future = self.executor.submit(
-                self._lookup,
-                self._frames(lookup_keys, mode),
-                len(lookup_keys),
-                deadline,
-            )
+            future = self.executor.submit(self._lookup, frames, decode, deadline)
         except RuntimeError:  # executor shut down
             slots.release()
             return False
         future.add_done_callback(lambda _: slots.release())
-        self._lookups[req_id] = LookupState(
-            future=future,
-            signature=_lookup_signature(lookup_keys),
-            deadline=deadline,
+        states[req_id] = LookupState(
+            future=future, signature=signature, deadline=deadline
         )
         return True
 
@@ -3665,10 +3807,11 @@ class LookupKeyClient:
             state.future.cancel()
 
     def discard(self, req_id: str) -> None:
-        """Drop any cached/in-flight lookup or lease for `req_id` (e.g. on
-        abort)."""
+        """Drop any cached/in-flight lookup, lease or match for `req_id`
+        (e.g. on abort)."""
         self._drop(self._lookups, req_id)
         self._drop(self._leases, req_id)
+        self._drop(self._matches, req_id)
 
     def _reset(self) -> bool:
         """Trigger `store.remove_all(force=True)` on worker rank 0.
@@ -3688,12 +3831,12 @@ class LookupKeyClient:
     def reset(self) -> bool:
         success = self.executor.submit(self._reset).result()
         if success:
-            for req_id in list(self._lookups) + list(self._leases):
+            for req_id in {*self._lookups, *self._leases, *self._matches}:
                 self.discard(req_id)
         return success
 
     def close(self):
-        for req_id in list(self._lookups) + list(self._leases):
+        for req_id in {*self._lookups, *self._leases, *self._matches}:
             self.discard(req_id)
         self.executor.shutdown(wait=False, cancel_futures=True)
         self.socket.close(linger=0)

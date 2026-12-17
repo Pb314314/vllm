@@ -27,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
 if TYPE_CHECKING:
@@ -372,3 +373,18 @@ def get_store_snapshot_layout(
             "include the store key prefix"
         )
     return layout
+
+
+def per_key_group_ids(kv_cache_config: KVCacheConfig) -> list[int]:
+    """The store's KV cache groups that a snapshot cannot name (design
+    `per_key`): their manager overrides `num_null_hit_blocks` (e.g. a DFlash
+    drafter, which reads only a window before the request's last token), so
+    which of their blocks a hit reads depends on the request. Prefix index
+    mode is declined for a layout with one: lookups stay per key."""
+    base = SingleTypeKVCacheManager.num_null_hit_blocks.__func__
+    groups = kv_cache_config.kv_cache_groups
+    return [
+        group_id
+        for group_id in kv_cache_config.prefix_cacheable_group_ids
+        if groups[group_id].manager_cls.num_null_hit_blocks.__func__ is not base
+    ]

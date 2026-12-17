@@ -3,6 +3,7 @@
 """Scheduler side of Mooncake Store as a KV store."""
 
 from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
@@ -12,6 +13,10 @@ from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     StoreLoadBackend,
     StoreLoadJob,
 )
+from vllm.distributed.kv_transfer.kv_connector.store.snapshot_layout import (
+    read_set,
+    snapshot_top_from_keys,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
     LOOKUP_MODE,
     PROBE_MODE,
@@ -19,6 +24,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
     LookupKeyClient,
 )
+from vllm.v1.core.kv_cache_utils import BlockHash
+
+if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (  # noqa: E501
+        MooncakeStoreScheduler,
+    )
 
 
 class MooncakeKVStore(StoreLoadBackend):
@@ -30,13 +41,19 @@ class MooncakeKVStore(StoreLoadBackend):
     `prepare_load` leases only the keys a load reads. Without `lookup_async`
     (the default), `lookup` and the selective `prepare_load` calls after it
     wait for rank 0's answers for up to `lookup_timeout_s` together.
+
+    In snapshot mode (`scheduler`, given in prefix index mode) a lookup pass is
+    answered from the scheduler's match of the pass (`m*`, leased by the
+    match): HIT for the keys a resume at `m*` reads (`read_set`), MISS for
+    the others, and every planned key kept. Selective leases do not apply
+    there; they do when rank 0's index is off and lookups are per key.
     """
 
     def __init__(
         self,
         vllm_config: VllmConfig,
         client: LookupKeyClient,
-        on_load: Callable[[StoreLoadJob], None] | None = None,
+        scheduler: "MooncakeStoreScheduler | None" = None,
     ):
         assert vllm_config.kv_transfer_config is not None
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
@@ -46,30 +63,59 @@ class MooncakeKVStore(StoreLoadBackend):
             PROBE_MODE if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE else LOOKUP_MODE
         )
         self._loads: list[StoreLoadJob] = []
-        # Told of each load as it is queued (snapshot mode's store hit).
-        self._on_load = on_load
+        self._scheduler = scheduler
+        # Snapshot mode: per request, the last pass's keys, `m*` and answers,
+        # reused for the same keys list (the planner keeps it until the
+        # request changes) and `m*`.
+        self._snapshot_answers: dict[str, tuple[KVKeys, int, list[LookupResult]]] = {}
 
     def prefetch(self, request_id: str, keys: Callable[[], KVKeys]) -> bool:
-        return self._non_block and self._client.prefetch(
-            request_id, keys, self._lookup_mode
-        )
+        if not self._non_block:
+            return False
+        scheduler = self._scheduler
+        if scheduler is not None and scheduler.snapshot_mode:
+            layout = scheduler._snapshot_layout
+
+            def target() -> tuple[int, Sequence[BlockHash]]:
+                request_keys = keys()
+                top = snapshot_top_from_keys(request_keys, layout)[0]
+                return top, request_keys.block_hashes
+
+            self._client.prefetch_match(request_id, target)
+            # A match, not a key lookup: core asks only past the local hit.
+            return False
+        return self._client.prefetch(request_id, keys, self._lookup_mode)
 
     def lookup(self, request_id: str, keys: KVKeys) -> Sequence[LookupResult] | None:
+        scheduler = self._scheduler
+        if scheduler is not None and (
+            (m := scheduler.snapshot_matches.get(request_id)) is not None
+        ):
+            cached = self._snapshot_answers.get(request_id)
+            if cached is not None and cached[0] is keys and cached[1] == m:
+                return cached[2]
+            hits = read_set(keys, scheduler._snapshot_layout, m)
+            answers = [
+                LookupResult.HIT if k in hits else LookupResult.MISS for k in keys
+            ]
+            self._snapshot_answers[request_id] = (keys, m, answers)
+            return answers
         return self._client.lookup(
             request_id, keys, self._lookup_mode, non_block=self._non_block
         )
 
     def prepare_load(self, request_id: str, keys: KVKeys) -> Sequence[bool] | None:
-        if self._lookup_mode == LOOKUP_MODE:
-            # The lookup already leased the keys.
+        scheduler = self._scheduler
+        if self._lookup_mode == LOOKUP_MODE or (
+            scheduler is not None and request_id in scheduler.snapshot_matches
+        ):
+            # The lookup (or the pass's match) already leased the keys.
             return [True] * len(keys)
         kept = self._client.lease(request_id, keys, non_block=self._non_block)
         return None if kept is None else [r is LookupResult.HIT for r in kept]
 
     def load(self, job: StoreLoadJob) -> None:
         self._loads.append(job)
-        if self._on_load is not None:
-            self._on_load(job)
 
     def take_loads(self) -> list[StoreLoadJob]:
         """Loads to send to the workers with this step."""
@@ -77,4 +123,8 @@ class MooncakeKVStore(StoreLoadBackend):
         return loads
 
     def discard_lookup(self, request_id: str) -> None:
+        # Only the answers: the request's chain keeps its store hit.
+        if self._scheduler is not None:
+            self._scheduler.snapshot_matches.pop(request_id, None)
+            self._snapshot_answers.pop(request_id, None)
         self._client.discard(request_id)

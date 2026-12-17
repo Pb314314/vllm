@@ -431,6 +431,9 @@ the keys a load reads are leased in a second call. Without `lookup_async`, the
 probe and the lease wait at most `lookup_timeout_s` together. Failed leases open
 their own breaker with the same threshold and cooldown; a load needs its lease,
 so while that breaker is open, lookups and arrival-time lookups are skipped too.
+With `enable_prefix_index` it does not apply: a lookup is one match that leases
+the snapshot it finds, and a load sends no lease. It applies again whenever
+lookups are per key (see [Prefix index mode](#prefix-index-mode)).
 
 This bounds the scheduler's wait for prefix lookup. It does not cancel a master
 RPC already running inside the worker or apply to KV loads and saves. Store
@@ -454,8 +457,8 @@ reset waits at most 60 seconds.
 - `store_pp_size` (int | list[int]): Layer ranges of Store objects for sharing
   one Store across PP sizes, as a PP size or per-range layer counts. See
   [Sharing one Store across PP sizes](#sharing-one-store-across-pp-sizes). Unset by default.
-- `enable_prefix_index` (bool): Commit the prefixes the store saves to a
-  Mooncake prefix index; lookups still check every block key. See
+- `enable_prefix_index` (bool): Answer prefix lookups from a Mooncake prefix
+  index instead of checking every block key. See
   [Prefix index mode](#prefix-index-mode). Ignored on a capacity-only
   `kv_consumer`. Default: `false`.
 - `prefix_index_kv_unit_tokens` (int): With `enable_prefix_index` on a
@@ -467,11 +470,12 @@ reset waits at most 60 seconds.
 
 With `enable_prefix_index`, worker rank 0 commits the prefixes the normal saves
 make resumable to a Mooncake prefix index (see Mooncake's
-`docs/source/design/store/prefix-index.md`; link TBD), named by their
-[snapshot ids](prefix_snapshots.md#snapshot-ids). Lookups still check every
-block key. What is saved and when is unchanged, but every put is marked
-pending: the master keeps it from eviction until rank 0 commits it or
-`--prefix_index_pending_ttl_ms` (default 10 s) passes.
+`docs/source/design/store/prefix-index.md`; link TBD) and answers each lookup
+with one match over the prompt's [snapshot ids](prefix_snapshots.md#snapshot-ids),
+which leases the deepest snapshot it finds for the load. The scheduler then
+loads exactly what a resume there reads. What is saved and when is unchanged,
+but every put is marked pending: the master keeps it from eviction until rank 0
+commits it or `--prefix_index_pending_ttl_ms` (default 10 s) passes.
 
 - **Requirements:** Mooncake with the prefix index API (PR link TBD), for both the
   Python package and the master; a master started with `--enable_prefix_index`,
@@ -510,8 +514,8 @@ pending: the master keeps it from eviction until rank 0 commits it or
 - **Router ids:** the index is named by the snapshot `namespace`, and a
   snapshot's id in it is the raw block hash: for `snapshot_id`
   `<namespace>/<hex>`, query index `<namespace>` with id `bytes.fromhex(<hex>)`.
-- **When the index is unavailable:** the engine falls back to main's save
-  path, with one warning naming the reason: rank 0 stops
+- **When the index is unavailable:** the engine falls back to main's per-key
+  lookup and save path, with one warning naming the reason: rank 0 stops
   committing, and every rank stops marking puts pending. This happens at startup
   for a Mooncake package or master without the prefix index, a master started
   without `--enable_prefix_index`, an index of the same name created by an
@@ -528,13 +532,19 @@ pending: the master keeps it from eviction until rank 0 commits it or
   other instances sharing the tenant create theirs again on their next call. The
   index has no weight version: after a weight update, reset with
   `reset_external=true`.
+- **Layouts it declines:** a KV cache group whose hits read a window that
+  depends on the request's length (a DFlash drafter with the hybrid KV cache
+  manager) cannot be named by a snapshot. With one, the engine runs main's
+  per-key lookup and save path from startup; rank 0 logs a warning and counts
+  `operation="prefix_index"` with `status="declined"`.
 - **Unsupported, refused at startup:** `xxhash` and `xxhash_cbor`, a
   `cache_prefix`, `kv_role` `kv_producer` or `kv_consumer` (for disaggregated
   prefill, run the store as `kv_both` next to the transfer connector on the
   prefill instance, e.g. in a `MultiConnector` with `NixlConnector`).
 - **Metrics:** `vllm:mooncake_store_operation_total` with
-  `operation="prefix_probe"` (the commit path's lease-free probe for a live
-  parent; `status` `ok` or `error`) and `operation="prefix_commit"` (`ok`;
+  `operation="prefix_match"` (lookups; `status` `ok` or `error`, an error is a
+  miss), `operation="prefix_probe"` (the commit path's lease-free probe for a
+  live parent) and `operation="prefix_commit"` (`ok`;
   `rejected` when the master refused a node whose objects are gone, or the
   tenant holds as many nodes as the master allows (2^20; the index stays on
   and grows again once eviction frees room); `error`; `dropped` for commits

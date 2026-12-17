@@ -80,6 +80,7 @@ def _make_bare_scheduler(
     scheduler.save_decode_cache = save_decode_cache
     scheduler.enable_kv_events = False
     scheduler.client = MagicMock()
+    scheduler.lookup_async = False
     scheduler.enable_lookup = True
     scheduler._capacity_only = False
     scheduler._block_size = 16
