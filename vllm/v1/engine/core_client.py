@@ -1420,16 +1420,16 @@ class AsyncMPClient(MPClient):
     async def get_snapshot_keys_async(
         self, since: dict[int, str]
     ) -> dict[int, dict[str, Any] | None]:
-        ranks = self.get_engine_ranks()
+        # Keyed by engine index, the value `X-data-parallel-rank` takes.
         results = await asyncio.gather(
             *[
                 self._call_utility_async(
-                    "get_snapshot_keys", since.get(rank), engine=engine
+                    "get_snapshot_keys", since.get(index), engine=engine
                 )
-                for rank, engine in zip(ranks, self.core_engines)
+                for index, engine in enumerate(self.core_engines)
             ]
         )
-        return dict(zip(ranks, results))
+        return dict(enumerate(results))
 
     async def add_request_async(self, request: EngineCoreRequest) -> None:
         request.client_index = self.client_index

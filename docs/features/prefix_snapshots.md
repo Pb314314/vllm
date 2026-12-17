@@ -79,7 +79,7 @@ A key names token content, not weights or cache state. The engine checks every h
 | Event | Namespace and keys | Router | KV store |
 | --- | --- | --- | --- |
 | Other model, revision, quantization, dtype, parallel sizes, KV cache groups or hash parameters | New namespace | Groups the engine with others of the same namespace | Keys of other namespaces are never matched |
-| Restart with the same settings | Same namespace and keys (with a private `PYTHONHASHSEED`, only if the seed is the same) | Keeps its keys | Keeps its KV |
+| Restart with the same settings | Same namespace and keys (with a private `PYTHONHASHSEED`, only if the seed is the same; pin `--revision`, or the model may change under the same name) | Keeps its keys | Keeps its KV |
 | `reset_prefix_cache` | Unchanged | Predicted hits on that engine may miss until the router refreshes what it knows; `/inference/v1/snapshot/keys` sends the full (empty) set | Kept unless `reset_connector=True` |
 | Weights updated in place (RL), or a LoRA adapter reloaded under the same name and path | Unchanged: block hashes do not cover weights, as in [async RL](../training/async_rl.md) | As for `reset_prefix_cache` | Must be cleared (`pause_generation(clear_cache=True)`, or `reset_prefix_cache(reset_connector=True)`), or requests use a `cache_salt` per weight version, which gives new keys |
 
@@ -91,16 +91,16 @@ $ curl -H "Authorization: Bearer $VLLM_API_KEY" \
 {"0": {"version": "5d41a2c3e8f0b917.1057", "full": false, "added": ["9a3e…", "51c0…"], "removed": ["e77b…"]}}
 ```
 
-The keys (hex) are those the engine can resume from now. A key leaves the set when the engine can no longer resume there: its KV was evicted, or the engine kept only part of what a resume needs (e.g. a hybrid model's KV without the recurrent state). It returns when a request saves that prefix again. Each engine keeps its own versions and a bounded change log, so `since` names a version per data-parallel rank: `since=0:<version>,1:<version>`.
+The keys (hex) are those the engine can resume from now. A key leaves the set when the engine can no longer resume there: its KV was evicted, or the engine kept only part of what a resume needs (e.g. a hybrid model's KV without the recurrent state). It returns when a request saves that prefix again. Each engine keeps its own versions and a bounded change log, so `since` names a version per engine: `since=0:<version>,1:<version>`.
 
 | Field | Meaning |
 | --- | --- |
-| top-level key | The engine's data-parallel rank. An engine that does not report keys maps to `null`. |
-| `version` | An opaque string; send it back for this rank on the next pull. |
-| `full` | `true` when the response is the whole set: the rank was not in `since`, or its version is outside the change log, which also happens after `reset_prefix_cache` or an engine restart. Replace the set. Otherwise apply `removed`, then `added`. |
+| top-level key | The engine's index behind this API server, the value `X-data-parallel-rank` takes (its data-parallel rank minus `--data-parallel-start-rank`). An engine that does not report keys maps to `null`. |
+| `version` | An opaque string; send it back for this engine on the next pull. |
+| `full` | `true` when the response is the whole set: the engine was not in `since`, or its version is outside the change log, which also happens after `reset_prefix_cache` or an engine restart. Replace the set. Otherwise apply `removed`, then `added`. |
 | `added`, `removed` | Keys that became resumable or stopped being resumable after `since`. A key that changed back and forth appears once, with its last state. |
 
-It is served next to `/inference/v1/generate`: with `--enable-scale-out` (or `--tokens-only`), behind `--api-key`. It returns 404 when no engine's prefix cache reports its resumable keys. Pass `since` on every pull after the first: a full response lists every key.
+It is served next to `/inference/v1/generate`: with `--enable-scale-out` (or `--tokens-only`), behind `--api-key`. It returns 404 when no engine's prefix cache reports its resumable keys, and, like the layout, with `xxhash` or `xxhash_cbor`. The Rust frontend does not serve it yet. Pass `since` on every pull after the first: each engine builds a full response on its scheduling loop, so it delays that engine's next step by a time that grows with the number of keys.
 
 Per request, the prefix an instance holds is its deepest prompt key, because keys are chained:
 
@@ -111,6 +111,6 @@ ids = [bytes(h).hex() for h in block_hashes][: (num_prompt_tokens - 1) // block_
 held = next(((i + 1) * block_size for i in reversed(range(len(ids))) if ids[i] in keys), 0)
 ```
 
-The set is at most one pull interval old, so a key can look held after it left or be missed after it arrived. Both cost a routing decision, never correctness: the engine matches every request against its own cache. With data parallelism behind one API server, the sets are per rank; send `X-data-parallel-rank: <rank>` with the request to use a rank's hit.
+The set is at most one pull interval old, so a key can look held after it left or be missed after it arrived. Both cost a routing decision, never correctness: the engine matches every request against its own cache. With data parallelism behind one API server, the sets are per engine; send `X-data-parallel-rank: <index>` with the request to use an engine's hit.
 
 The keys tell their holder which prompts are cached: with the layout's hash parameters, anyone who can read them can test whether a known prompt is cached. Let only the router reach the `/inference/*` endpoints, and give each tenant its own secret `cache_salt`, so that one tenant's keys cannot be computed without its salt.

@@ -345,11 +345,12 @@ class EngineClient(ABC):
         self, since: dict[int, str]
     ) -> dict[int, dict[str, Any] | None]:
         """Each engine's resumable snapshot keys (hex block hashes) added and
-        removed after the version `since` gives for its DP rank, keyed by DP
-        rank, as `{version, full, added, removed}`; None for an engine without
-        snapshot keys. With `full`, `added` is the whole set: for a rank not in
-        `since`, or a version from another engine process or outside its change
-        log."""
+        removed after the version `since` gives for it, as
+        `{version, full, added, removed}`, keyed by the engine index requests
+        select with `data_parallel_rank`; None for an engine without snapshot
+        keys. With `full`, `added` is the whole set: for an engine not in
+        `since`, or a version from another engine process or outside its
+        change log."""
         return {}
 
     async def init_weight_transfer_engine(

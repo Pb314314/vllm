@@ -200,6 +200,7 @@ def test_restart_resyncs_a_router_that_kept_an_old_version():
 
 def test_prefix_cache_reset_resyncs_routers_to_the_empty_set():
     scheduler = create_scheduler(enable_prefix_caching=True)
+    assert _resolve(scheduler) is not None
     scheduler.snapshot_keys = log = SnapshotKeys(max_changes=64)
     log.add(K[0])
     seen = log.version
@@ -214,3 +215,13 @@ def test_prefix_cache_reset_resyncs_routers_to_the_empty_set():
 
 def test_no_keys_without_a_producer():
     assert create_scheduler(enable_prefix_caching=True).get_snapshot_keys(None) is None
+
+
+def test_no_keys_when_the_hash_seed_is_secret():
+    """Xxhash keeps its NONE_HASH secret; its chain hashes would let a caller
+    search for colliding blocks."""
+    scheduler = create_scheduler(enable_prefix_caching=True)
+    scheduler.snapshot_layout = None
+    scheduler.snapshot_keys = log = SnapshotKeys(max_changes=64)
+    log.add(K[0])
+    assert scheduler.get_snapshot_keys(None) is None

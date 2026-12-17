@@ -22,6 +22,7 @@ class SnapshotKeys:
     """The set of resumable snapshot keys, with a bounded log of its changes."""
 
     def __init__(self, max_changes: int):
+        assert max_changes > 0
         self._keys: dict[BlockHash, None] = {}
         # Versions are `<instance>.<count>`, with a random instance per
         # process: a version from another process (a restart, or another engine

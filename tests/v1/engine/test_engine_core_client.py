@@ -253,13 +253,15 @@ def test_dplb_weight_checksums_gather_every_engine():
 
 
 def test_dplb_snapshot_keys_ask_each_engine_since_its_own_version():
-    """The snapshot keys route keeps one change log per engine, so each DP rank is
-    asked from the version given for it, and a rank without one from scratch."""
+    """One change log per engine, keyed by the engine index that
+    `X-data-parallel-rank` selects, also when this node's engines start at a
+    global DP rank above 0 (hybrid or external load balancing)."""
     client = _make_dplb_client(num_engines=3)
+    client.core_engines = [bytes([4 + i, 0]) for i in range(3)]
 
     async def call_utility(method, *args, engine):
         assert method == "get_snapshot_keys"
-        return {"rank": engine[0], "since": args[0]}
+        return {"rank": engine[0] - 4, "since": args[0]}
 
     client._call_utility_async = call_utility  # type: ignore[method-assign]
     assert asyncio.run(client.get_snapshot_keys_async({0: "a.7", 2: "c.3"})) == {
