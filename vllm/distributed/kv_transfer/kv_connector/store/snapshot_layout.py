@@ -13,7 +13,7 @@ import bisect
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, cast, overload
+from typing import TYPE_CHECKING, Literal, overload
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
@@ -22,27 +22,26 @@ from vllm.distributed.kv_transfer.kv_connector.store.snapshots import (
     SnapshotKind,
 )
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_coordinator import replay_boundaries
+from vllm.v1.core.block_pool import CachedBlockLookup
+from vllm.v1.core.kv_cache_coordinator import find_prefix_cache_hit, replay_boundaries
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
     is_mamba_group,
 )
 from vllm.v1.core.prefix_snapshot import get_snapshot_layout
-from vllm.v1.core.single_type_kv_cache_manager import (
-    FullAttentionManager,
-    SlidingWindowManager,
-)
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     ManagerConfig,
+    PrefixLookupGroup,
     get_reusable_prefix_length,
     prefix_lookup_groups,
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.core.block_pool import BlockPool
+    pass
 
 SnapshotResume = Literal["state", "kv_prefix"]
 
@@ -62,7 +61,7 @@ class SnapshotGroup:
     state: bool
     # DCP-resolved: the tokens of one block-table entry.
     block_size: int
-    # With the window an external hit restores (`coverage_manager_config`).
+    # With the window an external hit restores (`external_hit_config`).
     manager_config: ManagerConfig
 
 
@@ -71,8 +70,9 @@ class SnapshotGroups:
     """A store's groups and the hit search over them."""
 
     groups: tuple[SnapshotGroup, ...]
-    # Group ids of each joint cache-hit lookup, full attention first.
-    lookups: tuple[tuple[int, ...], ...]
+    # Joint cache-hit lookups (`prefix_lookup_groups`), each with its groups'
+    # `manager_config`.
+    lookups: tuple[PrefixLookupGroup, ...]
     scheduler_block_size: int
     # The alignment of hits: the hash block with partial hash hits, else the
     # scheduler block.
@@ -174,25 +174,6 @@ def snapshot_candidates(
     ]
 
 
-def coverage_manager_config(config: ManagerConfig) -> ManagerConfig:
-    """The config whose window covers every block an external hit restores.
-
-    An external SWA hit allocates the MTP re-prefill tail
-    (`extra_retained_tokens`) below the window, so lookup, load and store
-    must cover it too, as the offloading connector does.
-    """
-    if (
-        isinstance(config.params, SlidingWindowManager.Params)
-        and config.params.extra_retained_tokens
-    ):
-        return config.replace_params(
-            sliding_window=config.params.sliding_window
-            + config.params.extra_retained_tokens,
-            extra_retained_tokens=0,
-        )
-    return config
-
-
 def snapshot_groups(
     kv_cache_groups: Sequence[KVCacheGroup],
     scheduler_block_size: int,
@@ -205,10 +186,6 @@ def snapshot_groups(
     indices)."""
     if group_ids is None:
         group_ids = range(len(kv_cache_groups))
-    lookups = sorted(
-        prefix_lookup_groups(kv_cache_groups),
-        key=lambda g: not issubclass(g.manager_cls, FullAttentionManager),
-    )
     return SnapshotGroups(
         groups=tuple(
             SnapshotGroup(
@@ -218,19 +195,26 @@ def snapshot_groups(
                 else "tail",
                 state=is_mamba_group(g),
                 block_size=g.block_size,
-                manager_config=coverage_manager_config(g.manager_config),
+                manager_config=g.manager_cls.external_hit_config(g.manager_config),
             )
             for group_id, g in zip(group_ids, kv_cache_groups, strict=True)
         ),
-        lookups=tuple(tuple(lookup.group_ids) for lookup in lookups),
+        lookups=tuple(
+            lookup._replace(
+                manager_config=lookup.manager_cls.external_hit_config(
+                    lookup.manager_config
+                )
+            )
+            for lookup in prefix_lookup_groups(kv_cache_groups)
+        ),
         scheduler_block_size=scheduler_block_size,
         hit_alignment=hit_alignment,
         retention_interval=retention_interval,
     )
 
 
-class _HeldPool:
-    """A block pool that holds every block (duck-typed `BlockPool`)."""
+class _HeldPool(CachedBlockLookup):
+    """A block pool that holds every block."""
 
     def __init__(self, hash_block_size: int):
         self.hash_block_size = hash_block_size
@@ -238,87 +222,12 @@ class _HeldPool:
         self._block = KVCacheBlock(block_id=1)
 
     def get_cached_block(
-        self, block_hash: BlockHash, group_ids: list[int]
+        self, block_hash: BlockHash, kv_cache_group_ids: list[int]
     ) -> list[KVCacheBlock]:
-        return [self._block] * len(group_ids)
+        return [self._block] * len(kv_cache_group_ids)
 
-
-def snapshot_hit_blocks(
-    groups: SnapshotGroups,
-    block_hashes: Sequence[BlockHash],
-    max_length: int,
-    block_pool: Any,
-) -> tuple[tuple[list[KVCacheBlock], ...], int]:
-    """Each group's hit blocks and the hit length over `block_pool` (any
-    object with `BlockPool.get_cached_block`, `null_block` and
-    `hash_block_size`), converged as `HybridKVCacheCoordinator` does."""
-    pool = cast("BlockPool", block_pool)
-    alignment_tokens = groups.hit_alignment
-    num_groups = len(groups.groups)
-    lookups = [
-        (groups.groups[ids[0]].manager_config, groups.groups[ids[0]].block_size, ids)
-        for ids in groups.lookups
-    ]
-    if len(lookups) == 1:
-        manager_config, block_size, group_ids = lookups[0]
-        hit_blocks, hit_length = manager_config.manager_cls.find_longest_cache_hit(
-            block_hashes=block_hashes,  # type: ignore[arg-type]
-            max_length=max_length,
-            kv_cache_group_ids=list(group_ids),
-            block_pool=pool,
-            block_size=block_size,
-            manager_config=manager_config,
-            alignment_tokens=alignment_tokens,
-        )
-        blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
-        for gid, blocks in zip(group_ids, hit_blocks, strict=True):
-            blocks_by_group[gid] = blocks
-        return tuple(blocks_by_group), hit_length
-
-    hit_length = max_length
-    hit_blocks_by_group: list[list[KVCacheBlock] | None] = [None] * num_groups
-    is_simple_hybrid = len(lookups) == 2 and issubclass(
-        lookups[0][0].manager_cls, FullAttentionManager
-    )
-    while True:
-        curr_hit_length = hit_length
-        for manager_config, block_size, group_ids in lookups:
-            manager_cls = manager_config.manager_cls
-            if (
-                issubclass(manager_cls, FullAttentionManager)
-                and hit_blocks_by_group[group_ids[0]] is not None
-            ):
-                continue
-            hit_blocks, curr_hit_length = manager_cls.find_longest_cache_hit(
-                block_hashes=block_hashes,  # type: ignore[arg-type]
-                max_length=curr_hit_length,
-                kv_cache_group_ids=list(group_ids),
-                block_pool=pool,
-                block_size=block_size,
-                manager_config=manager_config,
-                alignment_tokens=alignment_tokens,
-            )
-            for gid, blocks in zip(group_ids, hit_blocks, strict=True):
-                hit_blocks_by_group[gid] = blocks
-        if curr_hit_length >= hit_length:
-            break
-        hit_length = curr_hit_length
-        if is_simple_hybrid:
-            break
-
-    # Truncate full-attention hits to the converged length; other managers
-    # trim themselves. cdiv keeps a partial tail block.
-    for manager_config, block_size, group_ids in lookups:
-        if not issubclass(manager_config.manager_cls, FullAttentionManager):
-            continue
-        for gid in group_ids:
-            full_blocks = hit_blocks_by_group[gid]
-            assert full_blocks is not None
-            del full_blocks[cdiv(hit_length, block_size) :]
-    return (
-        tuple(blocks or [] for blocks in hit_blocks_by_group),
-        hit_length,
-    )
+    def is_block_unmaterialized(self, block: KVCacheBlock) -> bool:
+        return False
 
 
 def resume_masks(
@@ -328,9 +237,24 @@ def resume_masks(
     m: int,
 ) -> tuple[list[bool], ...]:
     """Per group, whether a resume at `m` loads each block (e.g. only the
-    window of a sliding-window group, only the last block of Mamba)."""
+    window of a sliding-window group, only the last block of Mamba). `m` is
+    a multiple of `groups.hit_alignment`."""
+    assert m % groups.hit_alignment == 0, (
+        f"m ({m}) must be a multiple of {groups.hit_alignment}"
+    )
     pool = _HeldPool(hash_block_size)
-    blocks_per_group, _ = snapshot_hit_blocks(groups, block_hashes, m, pool)
+    num_groups = len(groups.groups)
+    blocks_per_group, _, _ = find_prefix_cache_hit(
+        groups.lookups,
+        [pool] * num_groups,
+        block_hashes,  # type: ignore[arg-type]
+        m,
+        alignment_tokens=groups.hit_alignment,
+        # Block sizes are DCP-resolved.
+        dcp_world_sizes=[1] * num_groups,
+        # A drafter's window ends at `m`, as in `_window_blocks`.
+        num_request_tokens=m,
+    )
     return tuple(
         [block is not pool.null_block for block in blocks]
         for blocks in blocks_per_group
@@ -399,21 +323,21 @@ def _window_blocks(
     `m` loads."""
     pool = _HeldPool(hash_block_size)
     blocks = []
-    for ids in groups.lookups:
-        group = groups.groups[ids[0]]
+    for lookup in groups.lookups:
+        group = groups.groups[lookup.group_ids[0]]
         if group.role != "tail" or group.state:
             continue
-        hit_blocks, _ = group.manager_config.manager_cls.find_longest_cache_hit(
+        hit_blocks, _ = lookup.manager_cls.find_longest_cache_hit(
             block_hashes=block_hashes,  # type: ignore[arg-type]
             max_length=m,
-            kv_cache_group_ids=list(ids),
-            block_pool=cast("BlockPool", pool),
-            block_size=group.block_size,
-            manager_config=group.manager_config,
+            kv_cache_group_ids=lookup.group_ids,
+            block_pool=pool,
+            block_size=lookup.block_size,
+            manager_config=lookup.manager_config,
             alignment_tokens=groups.hit_alignment,
         )
         null = pool.null_block
-        for gid, group_blocks in zip(ids, hit_blocks, strict=True):
+        for gid, group_blocks in zip(lookup.group_ids, hit_blocks, strict=True):
             # Usually a suffix after the skipped blocks: found in C loops.
             start = group_blocks.count(null)
             if null in group_blocks[start:]:
