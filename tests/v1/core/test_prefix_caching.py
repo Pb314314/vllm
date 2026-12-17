@@ -7977,6 +7977,40 @@ def test_decode_tail_checkpoint_keeps_lru_and_survives_sibling_branch():
     assert manager.get_computed_blocks(replay_a)[1] == 48
 
 
+@pytest.mark.parametrize("continued", [False, True])
+def test_decode_branch_counts_once_a_prompt_reaches_it(continued):
+    """A decode branch no later prompt reached does not make a branch point."""
+    manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
+    rollout_a = make_request("a", [1] * 32, 16, sha256)
+    assert _run_finished_request(manager, rollout_a, [32]) == 0
+    rollout_a.status = RequestStatus.RUNNING
+    for tok in range(100, 117):
+        rollout_a.append_output_token_ids([tok])
+        manager.new_step_starts()
+        assert manager.allocate_slots(rollout_a, 1) is not None
+        rollout_a.num_computed_tokens += 1
+        manager.coordinator.cache_checkpoints(rollout_a)
+    rollout_a.status = RequestStatus.FINISHED_STOPPED
+    manager.free(rollout_a)
+    rollout_b = make_request("b", [1] * 32 + [200] * 16, 16, sha256)
+    assert _run_finished_request(manager, rollout_b, [48]) == 32
+    if continued:
+        turn2 = make_request("a2", [1] * 32 + list(range(100, 132)), 16, sha256)
+        assert _run_finished_request(manager, turn2, [64]) == 48
+    newer = make_request("newer", [8] * 32, 16, sha256)
+    assert _run_finished_request(manager, newer, [32]) == 0
+
+    prompt = make_request("prompt", [1] * 32 + [5], 16, sha256)
+    probe = make_request("probe", [8] * 32 + [5], 16, sha256)
+    while (
+        manager.get_computed_blocks(prompt)[1] and manager.get_computed_blocks(probe)[1]
+    ):
+        _evict_one_prefix(manager.block_pool)
+    # The shared prompt outlives newer prefixes only as a branch point.
+    assert manager.get_computed_blocks(prompt)[1] == (32 if continued else 0)
+    assert manager.get_computed_blocks(probe)[1] == (0 if continued else 32)
+
+
 def test_decode_refreshes_shared_prompt_after_one_reader_finishes():
     manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
     pool = manager.block_pool

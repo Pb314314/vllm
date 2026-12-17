@@ -46,6 +46,10 @@ class CheckpointNode:
     first_block: list[int]
     blocks: list[list[KVCacheBlock]]
     children: set[BlockHash] = field(default_factory=set)
+    # Past its request's prompt, until a later prompt reaches it.
+    decode: bool = False
+    # Children that are not decode checkpoints.
+    branches: int = 0
 
     def inherited_block_range(
         self, gid: int, size: int, first_block: int
@@ -65,6 +69,9 @@ class CheckpointCache:
     def __init__(self, hash_block_size: int) -> None:
         self.hash_block_size = hash_block_size
         self.eviction_policy = CheckpointEvictionPolicy.LRU
+        # With Mamba, a decode branch no later prompt reached does not make a
+        # branch point.
+        self.continuing_branches = False
         self.nodes: dict[BlockHash, CheckpointNode] = {}
         # Only required groups have a fixed range. Optional blocks follow
         # their owner through eviction and are looked up by hash.
@@ -180,7 +187,7 @@ class CheckpointCache:
             block.cache_ref_cnt += 1
 
         policy = self.eviction_policy
-        decode = node.num_tokens > num_prompt_tokens
+        decode = node.decode = node.num_tokens > num_prompt_tokens
         self.eviction_order[prefix_hash] = None
         if decode and policy.evict_latest_decode_first:
             self.eviction_order.move_to_end(prefix_hash, last=False)
@@ -189,15 +196,36 @@ class CheckpointCache:
 
         parent = self.nodes[node.parent]
         parent.children.add(prefix_hash)
+        parent.branches += not decode
+        self.prompt_reached(node.parent, num_prompt_tokens)
         # Full context needs every ancestor. Other groups can release state
         # between checkpoints, but keep branch points while children share them.
-        if policy.tail_first or len(parent.children) > 1:
+        if policy.tail_first or self._is_branch_point(parent):
             self.eviction_order.pop(node.parent, None)
         elif decode and parent.num_tokens <= num_prompt_tokens:
             self.touch(node.parent)
         elif decode and policy.evict_superseded_decode_first:
             # Move the superseded checkpoint ahead of the new one.
             self.eviction_order.move_to_end(node.parent, last=False)
+
+    def prompt_reached(self, prefix_hash: BlockHash, num_prompt_tokens: int) -> None:
+        """A prompt covers this checkpoint: the decode checkpoints on its path
+        now continue their parents."""
+        node = self.nodes.get(prefix_hash)
+        while node and node.decode and node.num_tokens <= num_prompt_tokens:
+            node.decode = False
+            if node.parent is None:
+                return
+            key = node.parent
+            node = self.nodes[key]
+            node.branches += 1
+            if self._is_branch_point(node):
+                self.eviction_order.pop(key, None)
+
+    def _is_branch_point(self, node: CheckpointNode) -> bool:
+        if not self.continuing_branches:
+            return len(node.children) > 1
+        return node.branches > 1
 
     def move_tail(
         self,
@@ -247,9 +275,12 @@ class CheckpointCache:
             node = self.nodes[key]
             if node.children and key not in pending_parents:
                 pending_parents.add(key)
-                # Branch points are outside the eviction queue.
-                (child,) = node.children
-                yield from self._iter_released_blocks(node, self.nodes[child])
+                # Branch points are outside the eviction queue. Decode
+                # branches inherit no more than the shortest child.
+                child = min(
+                    (self.nodes[c] for c in node.children), key=lambda c: c.num_tokens
+                )
+                yield from self._iter_released_blocks(node, child)
                 continue
 
             # A leaf can release history inherited from earlier victims.
@@ -259,6 +290,7 @@ class CheckpointCache:
                 if (
                     not self.eviction_policy.tail_first
                     and node.parent not in pending_parents
+                    and len(self.nodes[node.parent].children) == 1
                 ):
                     # When this parent comes up, its child is already gone.
                     pending_parents.add(node.parent)
@@ -345,8 +377,9 @@ class CheckpointCache:
             parent = self.nodes[node.parent]
             parent.children.remove(prefix_hash)
             parent.children.update(node.children)
+            parent.branches += node.branches - (not node.decode)
             tail_first = self.eviction_policy.tail_first
-            if parent.children and (tail_first or len(parent.children) > 1):
+            if parent.children and (tail_first or self._is_branch_point(parent)):
                 self.eviction_order.pop(node.parent, None)
             else:
                 self.eviction_order[node.parent] = None

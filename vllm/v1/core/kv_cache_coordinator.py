@@ -247,6 +247,9 @@ class KVCacheCoordinator:
             policy = CheckpointEvictionPolicy.PREFER_LAST
 
         self.checkpoint_cache.eviction_policy = policy
+        self.checkpoint_cache.continuing_branches = any(
+            issubclass(g.manager_cls, MambaManager) for g in self.target_windows
+        )
         self.checkpoint_cache.block_sizes = {
             i: g.block_size for g in (*self.target_windows, *full) for i in g.group_ids
         }
@@ -562,6 +565,8 @@ class KVCacheCoordinator:
             if node is None:
                 return
             cache.insert(key, node, request.num_prompt_tokens)
+        elif pos <= request.num_prompt_tokens:
+            cache.prompt_reached(key, request.num_prompt_tokens)
 
         for group in self.draft_groups:
             start = cache.nodes[node.parent].num_tokens if node.parent else 0
