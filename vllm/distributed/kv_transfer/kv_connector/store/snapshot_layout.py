@@ -13,7 +13,7 @@ import bisect
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, overload
+from typing import Literal, overload
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
@@ -23,9 +23,14 @@ from vllm.distributed.kv_transfer.kv_connector.store.snapshots import (
 )
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import CachedBlockLookup
-from vllm.v1.core.kv_cache_coordinator import find_prefix_cache_hit, replay_boundaries
+from vllm.v1.core.kv_cache_coordinator import (
+    find_prefix_cache_hit,
+    ordered_prefix_lookup_groups,
+    replay_boundaries,
+)
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    BlockHashList,
     KVCacheBlock,
     is_mamba_group,
 )
@@ -37,11 +42,7 @@ from vllm.v1.kv_cache_interface import (
     ManagerConfig,
     PrefixLookupGroup,
     get_reusable_prefix_length,
-    prefix_lookup_groups,
 )
-
-if TYPE_CHECKING:
-    pass
 
 SnapshotResume = Literal["state", "kv_prefix"]
 
@@ -61,7 +62,6 @@ class SnapshotGroup:
     state: bool
     # DCP-resolved: the tokens of one block-table entry.
     block_size: int
-    # With the window an external hit restores (`external_hit_config`).
     manager_config: ManagerConfig
 
 
@@ -70,8 +70,8 @@ class SnapshotGroups:
     """A store's groups and the hit search over them."""
 
     groups: tuple[SnapshotGroup, ...]
-    # Joint cache-hit lookups (`prefix_lookup_groups`), each with its groups'
-    # `manager_config`.
+    # Joint cache-hit lookups (`ordered_prefix_lookup_groups`), each with
+    # its groups' `manager_config`.
     lookups: tuple[PrefixLookupGroup, ...]
     scheduler_block_size: int
     # The alignment of hits: the hash block with partial hash hits, else the
@@ -195,18 +195,11 @@ def snapshot_groups(
                 else "tail",
                 state=is_mamba_group(g),
                 block_size=g.block_size,
-                manager_config=g.manager_cls.external_hit_config(g.manager_config),
+                manager_config=g.manager_config,
             )
             for group_id, g in zip(group_ids, kv_cache_groups, strict=True)
         ),
-        lookups=tuple(
-            lookup._replace(
-                manager_config=lookup.manager_cls.external_hit_config(
-                    lookup.manager_config
-                )
-            )
-            for lookup in prefix_lookup_groups(kv_cache_groups)
-        ),
+        lookups=tuple(ordered_prefix_lookup_groups(kv_cache_groups)),
         scheduler_block_size=scheduler_block_size,
         hit_alignment=hit_alignment,
         retention_interval=retention_interval,
@@ -225,6 +218,15 @@ class _HeldPool(CachedBlockLookup):
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
     ) -> list[KVCacheBlock]:
         return [self._block] * len(kv_cache_group_ids)
+
+    def get_cached_prefix(
+        self,
+        block_hashes: BlockHashList,
+        num_blocks: int,
+        kv_cache_group_ids: list[int],
+    ) -> tuple[list[KVCacheBlock], ...]:
+        num_blocks = min(num_blocks, len(block_hashes))
+        return tuple([self._block] * num_blocks for _ in kv_cache_group_ids)
 
     def is_block_unmaterialized(self, block: KVCacheBlock) -> bool:
         return False

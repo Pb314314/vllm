@@ -21,6 +21,7 @@ import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import msgspec
 import pytest
 import torch
 
@@ -58,7 +59,10 @@ from tests.v1.kv_connector.unit.utils import (
     set_mtp_config,
 )
 from vllm.config import DeviceConfig, KVTransferConfig, VllmConfig
-from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
+from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+    KVKeys,
+    LookupResult,
+)
 from vllm.distributed.kv_transfer.kv_connector.store.snapshot_layout import (
     SnapshotChain,
     SnapshotSaves,
@@ -350,10 +354,8 @@ def test_the_store_answers_the_pass_from_its_match_until_discarded():
     store = MooncakeKVStore(_engine_config(), client, scheduler)
     request = scheduler._unfinished_requests["req-0"]
     hashes = request.block_hashes
-    keys = [KVKey(0, n - 16, n, hashes[n // 16 - 1]) for n in (16, 32, 48)] + [
-        KVKey(1, n - 16, n, hashes[n // 16 - 1]) for n in (16, 32, 48)
-    ]
-    answers = store.lookup("req-0", keys, hashes)
+    keys = KVKeys((0, 1), (16, 16), ([16, 32, 48], [16, 32, 48]), hashes, 16)
+    answers = store.lookup("req-0", keys)
     assert [r.name for r in answers] == [
         "HIT", "HIT", "MISS", "MISS", "HIT", "MISS"
     ]  # fmt: skip
@@ -361,9 +363,10 @@ def test_the_store_answers_the_pass_from_its_match_until_discarded():
     with patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.kv_store.read_set"
     ) as read_set:
-        assert store.lookup("req-0", keys, hashes) is answers
+        assert store.lookup("req-0", keys) is answers
     read_set.assert_not_called()
-    assert store.prepare_load("req-0", keys[:2] + keys[4:5], hashes) == [True] * 3
+    planned = KVKeys((0, 1), (16, 16), ([16, 32], [32]), hashes, 16)
+    assert store.prepare_load("req-0", planned) == [True] * 3
     assert not client.lookup.called and not client.lease.called
     store.discard_lookup("req-0")
     assert scheduler.snapshot_matches == {}
@@ -502,14 +505,14 @@ def _engine_config(**extra_config):
 class _MissLookupClient:
     """A `LookupKeyClient` whose store holds no keys."""
 
-    def lookup(self, req_id, keys, block_hashes, mode, non_block=False):
-        return [False] * len(keys)
+    def lookup(self, req_id, keys, mode, non_block=False):
+        return [LookupResult.MISS] * len(keys)
 
     def match(self, req_id, top, block_hashes, non_block=False):
         return 0
 
-    def lease(self, req_id, keys, block_hashes, non_block=False):
-        return [False] * len(keys)
+    def lease(self, req_id, keys, non_block=False):
+        return [LookupResult.MISS] * len(keys)
 
     def discard(self, req_id):
         pass
@@ -800,7 +803,7 @@ def _rank0_socket_client(match_reply: bytes, **extra_config):
         sent.append((frames[0], frames[1]))
         if frames[0] == MATCH_MSG:
             return match_reply
-        num_keys = len(frames[4]) // 12
+        num_keys = sum(len(ends) for _, _, ends in msgspec.msgpack.decode(frames[4]))
         return encode_presence([True] * num_keys)
 
     sock.recv.side_effect = recv
@@ -902,7 +905,7 @@ def test_a_drafter_layout_looks_up_per_key():
         )
     connector = scheduler.connector
     assert not connector.connector_scheduler.snapshot_mode
-    assert connector.store_connector._scheduler is None
+    assert connector.store_load_backend._scheduler is None
     params = SamplingParams(max_tokens=1)
     params.update_from_generation_config({}, EOS_TOKEN_ID)
     init_none_hash(sha256)
@@ -1302,8 +1305,9 @@ def _per_key_hit(worker, hashes, end):
     """Whether the per-key lookup (`key_presence`) finds every attention
     block up to `end`."""
     block_size = worker._kv_cache_groups[0].block_size
-    rows = [(0, start, start + block_size) for start in range(0, end, block_size)]
-    present = worker.key_presence(rows, hashes, LOOKUP_MODE)
+    ends = list(range(block_size, end + 1, block_size))
+    keys = KVKeys((0,), (block_size,), (ends,), hashes, worker.coord.hash_block_size)
+    present = worker.key_presence(keys, LOOKUP_MODE)
     return present is not None and all(present)
 
 
@@ -2170,9 +2174,9 @@ class _WorkerLookupClient(_KeysLookupClient):
         self.hits: dict[str, int] = {}
         self.block_hashes: dict[str, list[bytes]] = {}
 
-    def lookup(self, req_id, keys, block_hashes, mode, non_block=False):
-        self.block_hashes[req_id] = list(block_hashes)
-        return super().lookup(req_id, keys, block_hashes, mode, non_block)
+    def lookup(self, req_id, keys, mode, non_block=False):
+        self.block_hashes[req_id] = list(keys.block_hashes)
+        return super().lookup(req_id, keys, mode, non_block)
 
     def match(self, req_id, top, block_hashes, non_block=False):
         hit = self.worker.snapshot_match(top, block_hashes)

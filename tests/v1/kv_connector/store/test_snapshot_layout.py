@@ -22,8 +22,8 @@ from tests.v1.core.utils import (
 from tests.v1.kv_connector.unit.utils import create_request, create_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     KVKey,
-    KVStoreConnector,
     LookupResult,
+    StoreLoadBackend,
 )
 from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
 from vllm.distributed.kv_transfer.kv_connector.store.snapshot_layout import (
@@ -302,18 +302,18 @@ def test_a_window_may_reuse_the_parents_window():
     assert snapshot_infos(saves, layout, _first()) == []
 
 
-class _HeldStore(KVStoreConnector):
+class _HeldStore(StoreLoadBackend):
     """A store holding exactly the keys of `held`."""
 
     def __init__(self):
         self.held: set[KVKey] = set()
 
-    def lookup(self, request_id, keys, block_hashes):
+    def lookup(self, request_id, keys):
         return [
             LookupResult.HIT if key in self.held else LookupResult.MISS for key in keys
         ]
 
-    def prepare_load(self, request_id, keys, block_hashes):
+    def prepare_load(self, request_id, keys):
         return [True] * len(keys)
 
     def load(self, job):
@@ -388,8 +388,8 @@ def _hit(
 ) -> int:
     """Core's hit when the store holds `held` past a local hit."""
     store.held = held
-    results = store.lookup(request.request_id, lookup.keys, request.block_hashes)
-    return planner._plan(request, lookup, num_local_tokens, results)[0]
+    results = store.lookup(request.request_id, lookup.keys)
+    return planner._plan(request, lookup, num_local_tokens, lookup.keys, results)[0]
 
 
 @pytest.mark.parametrize("case", list(_PLANNER_CASES))
@@ -427,3 +427,4 @@ def test_a_store_answering_the_read_set_gives_cores_hit(case):
             spans_by_length[-1][m] = {(k.group_id, k.start, k.end) for k in reads}
     writer, reader = spans_by_length
     assert all(reader[m] == spans for m, spans in writer.items())
+
