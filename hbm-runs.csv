@@ -1,0 +1,41 @@
+model,sessions,variant,revision,experiment,repeat,output_tokens_per_s,prefix_hit_fraction,ttft_p50_s,ttft_p90_s,ttft_p99_s,preemptions,requests
+GLM-5.3-Flash,32,main,4151f474b7,paired,1,1330,0.944,0.12,0.41,1.66,0,1522
+GLM-5.3-Flash,32,main,4151f474b7,paired,2,1337,0.945,0.12,0.38,1.92,0,1532
+GLM-5.3-Flash,32,snapshot,6d4e3694c8,paired,1,1335,0.945,0.12,0.41,1.93,0,1525
+GLM-5.3-Flash,32,snapshot,6d4e3694c8,paired,2,1341,0.945,0.12,0.39,2.05,0,1532
+GLM-5.3-Flash,64,main,4151f474b7,paired,1,1680,0.889,0.15,2.25,6.78,0,2017
+GLM-5.3-Flash,64,main,4151f474b7,paired,2,1681,0.89,0.15,2.24,7.9,0,2019
+GLM-5.3-Flash,64,main + #72826,4151f474b7 + 959206da11,paired,1,1831,0.913,0.14,1.57,6.55,0,2132
+GLM-5.3-Flash,64,main + #72826,4151f474b7 + 959206da11,paired,2,1836,0.915,0.15,1.59,6.34,0,2141
+GLM-5.3-Flash,64,snapshot,6d4e3694c8,paired,1,1828,0.914,0.14,1.54,7.74,0,2130
+GLM-5.3-Flash,64,snapshot,6d4e3694c8,paired,2,1830,0.914,0.14,1.5,7.73,0,2132
+GLM-5.3-Flash,80,main,4151f474b7,paired,1,925,0.653,0.42,16.08,85.9,0,1381
+GLM-5.3-Flash,80,main,4151f474b7,paired,2,959,0.66,0.42,12.59,77.56,0,1404
+GLM-5.3-Flash,80,main + #72826,4151f474b7 + 959206da11,paired,1,1751,0.851,0.2,2.65,70.9,0,2289
+GLM-5.3-Flash,80,main + #72826,4151f474b7 + 959206da11,paired,2,1745,0.85,0.19,2.34,77.15,0,2278
+GLM-5.3-Flash,80,snapshot,6d4e3694c8,paired,1,1758,0.851,0.21,2.35,61.66,0,2296
+GLM-5.3-Flash,80,snapshot,6d4e3694c8,paired,2,1750,0.85,0.21,2.74,74.77,0,2285
+GLM-5.3-Flash,96,main,4151f474b7,paired,1,760,0.521,0.46,23.92,105.96,1,1049
+GLM-5.3-Flash,96,main,4151f474b7,paired,2,749,0.518,0.36,23.29,106.72,0,1040
+GLM-5.3-Flash,96,snapshot,6d4e3694c8,paired,1,834,0.566,0.62,16.05,110.83,5,1157
+GLM-5.3-Flash,96,snapshot,6d4e3694c8,paired,2,851,0.563,0.67,15.57,108.22,0,1158
+GLM-5.3-Flash,128,main,4151f474b7,paired,1,834,0.49,0.51,98.64,153.41,6,1207
+GLM-5.3-Flash,128,main,4151f474b7,paired,2,836,0.484,0.56,91.31,152.08,4,1210
+GLM-5.3-Flash,128,snapshot,6d4e3694c8,paired,1,833,0.49,0.53,87.48,155.94,2,1214
+GLM-5.3-Flash,128,snapshot,6d4e3694c8,paired,2,836,0.488,0.51,90.69,151.67,5,1206
+MiMo-V2.6-Flash,96,main,4151f474b7,exploratory,1,2044,0.933,0.14,0.5,2.97,0,2609
+MiMo-V2.6-Flash,96,snapshot,ef2b2a11b2,exploratory,1,2056,0.936,0.15,0.45,2.86,0,2621
+MiMo-V2.6-Flash,128,main,4151f474b7,exploratory,1,2223,0.884,0.19,1.56,10.53,0,3095
+MiMo-V2.6-Flash,128,main,4151f474b7,paired,1,2215,0.883,0.2,1.59,11.21,0,3086
+MiMo-V2.6-Flash,128,main,4151f474b7,paired,2,2221,0.884,0.2,1.52,11.51,0,3080
+MiMo-V2.6-Flash,128,snapshot,ef2b2a11b2,exploratory,1,2388,0.906,0.19,1.0,10.68,0,3256
+MiMo-V2.6-Flash,128,snapshot,ef2b2a11b2,paired,1,2357,0.906,0.19,1.04,10.88,0,3247
+MiMo-V2.6-Flash,128,snapshot,ef2b2a11b2,paired,2,2361,0.906,0.19,1.06,10.91,0,3251
+MiMo-V2.6-Flash,160,main,4151f474b7,paired,1,1371,0.718,0.3,17.29,82.23,0,2278
+MiMo-V2.6-Flash,160,main,4151f474b7,paired,2,1337,0.716,0.27,16.27,95.56,0,2238
+MiMo-V2.6-Flash,160,main + #72826,4151f474b7 + 959206da11,paired,1,1345,0.711,0.31,17.41,102.1,0,2233
+MiMo-V2.6-Flash,160,main + #72826,4151f474b7 + 959206da11,paired,2,1347,0.712,0.27,13.85,90.25,0,2242
+MiMo-V2.6-Flash,160,snapshot,ef2b2a11b2,paired,1,1920,0.837,0.22,3.06,113.81,0,2974
+MiMo-V2.6-Flash,160,snapshot,ef2b2a11b2,paired,2,1938,0.84,0.22,3.14,108.16,0,3001
+MiMo-V2.6-Flash,192,main,4151f474b7,exploratory,1,968,0.542,0.38,84.4,156.87,0,1625
+MiMo-V2.6-Flash,192,snapshot,ef2b2a11b2,exploratory,1,1080,0.622,0.39,75.12,169.63,0,1864
