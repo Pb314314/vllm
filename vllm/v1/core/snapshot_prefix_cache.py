@@ -44,7 +44,7 @@ from vllm.utils.gc_utils import gc_untrack, untracked_list
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import Released
 from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
-from vllm.v1.core.kv_cache_manager import SnapshotHit
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, SnapshotHit
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -760,18 +760,22 @@ class SnapshotCache:
 
     # Request lifecycle.
 
-    def acquire(self, request_id: str, hit: SnapshotHit) -> None:
+    def acquire(
+        self, request_id: str, hit: KVCacheBlocks | None, num_tokens: int
+    ) -> None:
         """Only the hit accepted by the scheduler gets a pin."""
         if request_id in self.reqs:
             return
-        rs = self.reqs[request_id] = _ReqState(hit.num_tokens)
+        rs = self.reqs[request_id] = _ReqState(num_tokens)
+        if not isinstance(hit, SnapshotHit):
+            return
         node = hit.snapshot
         if node is None or not node.alive:
             return
-        if node.position > hit.num_tokens:
+        if node.position > num_tokens:
             if not hit.composed:
                 rs.cut = node
-            while node is not None and node.position > hit.num_tokens:
+            while node is not None and node.position > num_tokens:
                 node = node.parent
         elif hit.composed:
             # The probe borrowed the window. Do not resurrect a lost hold.
@@ -1025,16 +1029,20 @@ class SnapshotCache:
         return self._take_released()
 
     def on_uncached(
-        self, block: KVCacheBlock, key: BlockHashWithGroupId
+        self, lost: Mapping[int, tuple[KVCacheBlock, BlockHashWithGroupId]]
     ) -> list[list[KVCacheBlock]]:
-        """Repair or invalidate snapshots after an external block loss."""
-        self._invalidate({block.block_id: (block, key)})
+        """Repair or invalidate snapshots after external block losses."""
+        self._invalidate(lost, ordered=True)
         return self._take_released()
 
     def _invalidate(
-        self, lost: dict[int, tuple[KVCacheBlock, BlockHashWithGroupId]]
+        self,
+        lost: Mapping[int, tuple[KVCacheBlock, BlockHashWithGroupId]],
+        ordered: bool = False,
     ) -> None:
-        """Only forced eviction needs to find owners. Scan once for the batch."""
+        """Only forced eviction needs to find owners. Scan once for the batch.
+        `ordered` handles the losses in the order of `lost`, as if each came
+        alone."""
         affected: dict[tuple[int, BlockHashWithGroupId], list[Snapshot]] = {}
         for node in self.nodes.values():
             for block in node.all_blocks():
@@ -1046,7 +1054,11 @@ class SnapshotCache:
                     key = make_block_hash_with_group_id(node.key, gid)
                 affected.setdefault((block.block_id, key), []).append(node)
 
-        for (block_id, key), nodes in affected.items():
+        items = list(affected.items())
+        if ordered:
+            rank = {block_id: i for i, block_id in enumerate(lost)}
+            items.sort(key=lambda item: rank[item[0][0]])
+        for (block_id, key), nodes in items:
             gid = get_group_id(key)
             # An earlier loss can already have invalidated the whole branch.
             nodes = [
@@ -1304,7 +1316,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         rid = request.request_id
-        self._cache_group_blocks(request, num_computed_tokens)
+        super().cache_blocks(request, num_computed_tokens)
         if not self.layout.pending_group_ids or rid in self._checkpoints:
             self._commit_snapshots(request, self.get_blocks(rid))
 

@@ -6,6 +6,7 @@ consistent with the block pool on every path that uncaches a block.
 
 Every scenario checks the cache invariants after each step."""
 
+import dataclasses
 import gc
 import random
 from collections import Counter
@@ -831,6 +832,23 @@ def test_unfinished_turn_supersedes_nothing(preempted: bool):
     _drain(scheduler)
 
 
+def test_preempted_prefill_resumes_from_its_state():
+    """A request preempted between prefill chunks keeps its state at the
+    chunk boundary, so it resumes there instead of recomputing the prompt."""
+    prompt = list(range(100))
+    scheduler = _load_scheduler(
+        True, "snapshot", num_blocks=64, max_num_batched_tokens=48
+    )
+    request = _request(prompt, max_tokens=4)
+    scheduler.add_request(request)
+    _step(scheduler)
+    assert request.num_computed_tokens == 48
+    scheduler.running.remove(request)
+    scheduler._preempt_request(request, 0.0)
+    check_cache(_cache(scheduler))
+    assert _hit(scheduler, prompt) == 48
+
+
 # Matches equal block mode's finder on the same pool.
 
 
@@ -899,10 +917,22 @@ SPEC_LAYOUTS = {
     ],
 }
 
+# A DFlash drafter that DCP does not shard (main's hybrid DCP check allows it).
+DCP_LAYOUTS = {
+    "dflash_replicated": lambda: [
+        _fa_group(),
+        dataclasses.replace(_dflash_group(), dcp_sharded=False),
+    ],
+}
+
 
 @pytest.mark.parametrize(
     ("layout", "dcp", "pmu"),
-    [*CASES, *((layout, 1, None) for layout in SPEC_LAYOUTS)],
+    [
+        *CASES,
+        *((layout, 1, None) for layout in SPEC_LAYOUTS),
+        ("dflash_replicated", 2, None),
+    ],
 )
 @pytest.mark.parametrize("seed", [0, 1])
 def test_match_equals_block_mode_finder(
@@ -913,7 +943,7 @@ def test_match_equals_block_mode_finder(
     decoding, every decode step rejects a draft."""
     rng = random.Random(seed)
     spec = layout in SPEC_LAYOUTS
-    groups = (SPEC_LAYOUTS if spec else LAYOUTS)[layout]()
+    groups = {**LAYOUTS, **SPEC_LAYOUTS, **DCP_LAYOUTS}[layout]()
     scheduler = _scheduler(
         groups,
         num_blocks=48 * len(groups) * dcp,
@@ -1010,7 +1040,7 @@ def test_exact_snapshot_hit_uses_held_blocks(layout: str, unit: int, monkeypatch
     assert [b.block_id for b in blocks[1] if not b.is_null] == [
         b.block_id for b in node.state
     ]
-    cache.acquire(request.request_id, hit)
+    cache.acquire(request.request_id, hit, hit.num_tokens)
     assert cache.reqs[request.request_id].current_snapshot is node and node.pins == 1
     scheduler.kv_cache_manager.block_pool.release_cache_held(
         cache.finish_request(request)
@@ -1213,7 +1243,12 @@ def test_window_probe_borrows_until_allocation():
     assert hit.snapshot and hit.snapshot.key not in cache.nodes
     assert list(cache.eviction.lru) == before
     check_cache(cache, quiescent=True)
-    assert manager.allocate_slots(request, 1, new_computed_blocks=hit) is not None
+    assert (
+        manager.allocate_slots(
+            request, 1, num_new_computed_tokens=length, new_computed_blocks=hit
+        )
+        is not None
+    )
     node = cache.nodes[hit.snapshot.key]
     assert node.pins == 1 and node.state is not None
     assert [b.block_hash_num_tokens for b in node.state] == [16, 32, 48]
@@ -1448,7 +1483,12 @@ def test_allocate_from_snapshot_hit():
     assert isinstance(hit, SnapshotHit) and hit.snapshot is not None
     assert length == 64 and not hit.snapshot.pins
 
-    assert manager.allocate_slots(request, 2, new_computed_blocks=hit) is not None
+    assert (
+        manager.allocate_slots(
+            request, 2, num_new_computed_tokens=length, new_computed_blocks=hit
+        )
+        is not None
+    )
     assert cache.reqs[request.request_id].current_snapshot is hit.snapshot
     assert hit.snapshot.pins == 1
     request.num_computed_tokens = request.num_tokens
@@ -1618,6 +1658,37 @@ def test_connector_evicts_both_copies_of_a_key(
         check_cache(cache)
     _drain(scheduler)
     assert _hit(scheduler, prompt + [1]) == position - BS
+
+
+def test_connector_loss_of_many_held_blocks_scans_the_index_once(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A connector reports a request's last eight held blocks as lost, last
+    first, so that each loss drops a leaf. The index is scanned once for the
+    whole report, and hits stop before the first lost block."""
+    scheduler = _scheduler(LAYOUTS["fa2"](), num_blocks=64)
+    cache = _cache(scheduler)
+    prompt = list(range(16 * BS + 1))
+    _run(scheduler, _request(prompt))
+    calls = 0
+    invalidate = cache._invalidate
+
+    def counting_invalidate(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return invalidate(*args, **kwargs)
+
+    monkeypatch.setattr(cache, "_invalidate", counting_invalidate)
+    node = cache.nodes[max(cache.nodes, key=lambda h: cache.nodes[h].position)]
+    chain = []
+    while node is not None:
+        chain.append(node)
+        node = node.parent
+    lost = dict.fromkeys(n.blocks[0][-1].block_id for n in chain[:8]).keys()
+    scheduler.kv_cache_manager.evict_blocks(lost)  # type: ignore[arg-type]
+    check_cache(cache)
+    assert calls == 1
+    assert _hit(scheduler, prompt) == 8 * BS
 
 
 def _replay(events: list) -> Counter:

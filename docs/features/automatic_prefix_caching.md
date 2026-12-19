@@ -170,7 +170,7 @@ Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemp
 | Models without a full-attention group (e.g. Mamba-only) | no |
 | Other KV cache group types (e.g. sparse sliding window, HiSparse, `StaticSinkAttention`, R-SWA) | no |
 | Hits finer than a block: `--prefix-match-unit`, or a hash block smaller than the Mamba block (so also `--enable-mamba-shared-prefix-checkpoint`) | yes |
-| Decode context parallelism | yes, except with sliding-window or chunked local attention, including DFlash and DSpark drafters |
+| Decode context parallelism | yes, except with sliding-window or chunked local attention layers that DCP shards; replicated DFlash and DSpark drafters are supported |
 | Prefill context parallelism | no |
 
 For disaggregated prefill with NIXL pull, `auto` can use snapshots on the prefill instance and block mode on the decode instance. The prefill instance keeps blocks in use until the send completes. With `MooncakeStoreConnector`, asynchronously loaded KV becomes eligible for a local hit only after the load succeeds. The existing load failure policy applies in both modes.
