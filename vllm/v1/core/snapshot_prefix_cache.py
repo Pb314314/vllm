@@ -1025,16 +1025,20 @@ class SnapshotCache:
         return self._take_released()
 
     def on_uncached(
-        self, block: KVCacheBlock, key: BlockHashWithGroupId
+        self, lost: Mapping[int, tuple[KVCacheBlock, BlockHashWithGroupId]]
     ) -> list[list[KVCacheBlock]]:
-        """Repair or invalidate snapshots after an external block loss."""
-        self._invalidate({block.block_id: (block, key)})
+        """Repair or invalidate snapshots after external block losses."""
+        self._invalidate(lost, ordered=True)
         return self._take_released()
 
     def _invalidate(
-        self, lost: dict[int, tuple[KVCacheBlock, BlockHashWithGroupId]]
+        self,
+        lost: Mapping[int, tuple[KVCacheBlock, BlockHashWithGroupId]],
+        ordered: bool = False,
     ) -> None:
-        """Only forced eviction needs to find owners. Scan once for the batch."""
+        """Only forced eviction needs to find owners. Scan once for the batch.
+        `ordered` handles the losses in the order of `lost`, as if each came
+        alone."""
         affected: dict[tuple[int, BlockHashWithGroupId], list[Snapshot]] = {}
         for node in self.nodes.values():
             for block in node.all_blocks():
@@ -1046,7 +1050,11 @@ class SnapshotCache:
                     key = make_block_hash_with_group_id(node.key, gid)
                 affected.setdefault((block.block_id, key), []).append(node)
 
-        for (block_id, key), nodes in affected.items():
+        items = list(affected.items())
+        if ordered:
+            rank = {block_id: i for i, block_id in enumerate(lost)}
+            items.sort(key=lambda item: rank[item[0][0]])
+        for (block_id, key), nodes in items:
             gid = get_group_id(key)
             # An earlier loss can already have invalidated the whole branch.
             nodes = [

@@ -1620,6 +1620,37 @@ def test_connector_evicts_both_copies_of_a_key(
     assert _hit(scheduler, prompt + [1]) == position - BS
 
 
+def test_connector_loss_of_many_held_blocks_scans_the_index_once(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A connector reports a request's last eight held blocks as lost, last
+    first, so that each loss drops a leaf. The index is scanned once for the
+    whole report, and hits stop before the first lost block."""
+    scheduler = _scheduler(LAYOUTS["fa2"](), num_blocks=64)
+    cache = _cache(scheduler)
+    prompt = list(range(16 * BS + 1))
+    _run(scheduler, _request(prompt))
+    calls = 0
+    invalidate = cache._invalidate
+
+    def counting_invalidate(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return invalidate(*args, **kwargs)
+
+    monkeypatch.setattr(cache, "_invalidate", counting_invalidate)
+    node = cache.nodes[max(cache.nodes, key=lambda h: cache.nodes[h].position)]
+    chain = []
+    while node is not None:
+        chain.append(node)
+        node = node.parent
+    lost = dict.fromkeys(n.blocks[0][-1].block_id for n in chain[:8]).keys()
+    scheduler.kv_cache_manager.evict_blocks(lost)  # type: ignore[arg-type]
+    check_cache(cache)
+    assert calls == 1
+    assert _hit(scheduler, prompt) == 8 * BS
+
+
 def _replay(events: list) -> Counter:
     """Per key, `BlockStored` minus `BlockRemoved` events."""
     stored: Counter = Counter()
