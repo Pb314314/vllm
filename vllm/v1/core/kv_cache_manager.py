@@ -551,7 +551,7 @@ class KVCacheManager:
         self,
         request: Request,
         num_new_tokens: int,
-        num_new_computed_tokens: int | None = None,
+        num_new_computed_tokens: int = 0,
         new_computed_blocks: KVCacheBlocks | None = None,
         num_lookahead_tokens: int = 0,
         num_external_computed_tokens: int = 0,
@@ -567,8 +567,8 @@ class KVCacheManager:
         Args:
             request: The request to allocate slots.
             num_new_tokens: The number of new tokens to be allocated and computed.
-            num_new_computed_tokens: Local hit length. Defaults to the length
-                of a SnapshotHit, or zero for ordinary block tables.
+            num_new_computed_tokens: The number of new computed tokens just
+                hitting the prefix caching, excluding external tokens.
             new_computed_blocks: The cached blocks for the above new computed
                 tokens, grouped as a tuple by kv cache groups.
             num_lookahead_tokens: The number of speculative tokens to allocate.
@@ -647,13 +647,6 @@ class KVCacheManager:
             A list of new allocated blocks.
 
         """
-        if num_new_computed_tokens is None:
-            num_new_computed_tokens = (
-                new_computed_blocks.num_tokens
-                if isinstance(new_computed_blocks, SnapshotHit)
-                else 0
-            )
-
         # A step may need no slots of its own while still adopting computed
         # tokens: an async KV load, or a chunk that ends inside the replayed
         # range of a hit (SWA bounded replay).
@@ -800,19 +793,9 @@ class KVCacheManager:
             # avoid the case where the new blocks cannot be allocated.
             cache = self.snapshot_cache
             if cache is not None and num_new_computed_tokens:
-                hit = new_computed_blocks
-                if not isinstance(hit, SnapshotHit):
-                    hit = SnapshotHit(
-                        new_computed_block_list, None, num_local_computed_tokens
-                    )
-                elif hit.num_tokens != num_local_computed_tokens:
-                    hit = SnapshotHit(
-                        hit.blocks,
-                        hit.snapshot,
-                        num_local_computed_tokens,
-                        composed=hit.composed,
-                    )
-                cache.acquire(request.request_id, hit)
+                cache.acquire(
+                    request.request_id, new_computed_blocks, num_local_computed_tokens
+                )
             self.coordinator.allocate_new_computed_blocks(
                 request_id=request.request_id,
                 new_computed_blocks=new_computed_block_list,

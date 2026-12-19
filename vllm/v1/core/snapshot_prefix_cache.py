@@ -44,7 +44,7 @@ from vllm.utils.gc_utils import gc_untrack, untracked_list
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import Released
 from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
-from vllm.v1.core.kv_cache_manager import SnapshotHit
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, SnapshotHit
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -760,18 +760,22 @@ class SnapshotCache:
 
     # Request lifecycle.
 
-    def acquire(self, request_id: str, hit: SnapshotHit) -> None:
+    def acquire(
+        self, request_id: str, hit: KVCacheBlocks | None, num_tokens: int
+    ) -> None:
         """Only the hit accepted by the scheduler gets a pin."""
         if request_id in self.reqs:
             return
-        rs = self.reqs[request_id] = _ReqState(hit.num_tokens)
+        rs = self.reqs[request_id] = _ReqState(num_tokens)
+        if not isinstance(hit, SnapshotHit):
+            return
         node = hit.snapshot
         if node is None or not node.alive:
             return
-        if node.position > hit.num_tokens:
+        if node.position > num_tokens:
             if not hit.composed:
                 rs.cut = node
-            while node is not None and node.position > hit.num_tokens:
+            while node is not None and node.position > num_tokens:
                 node = node.parent
         elif hit.composed:
             # The probe borrowed the window. Do not resurrect a lost hold.
@@ -1312,7 +1316,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         rid = request.request_id
-        self._cache_group_blocks(request, num_computed_tokens)
+        super().cache_blocks(request, num_computed_tokens)
         if not self.layout.pending_group_ids or rid in self._checkpoints:
             self._commit_snapshots(request, self.get_blocks(rid))
 

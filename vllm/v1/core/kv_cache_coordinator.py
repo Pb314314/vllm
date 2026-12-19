@@ -352,10 +352,15 @@ class KVCacheCoordinator(ABC):
         return num_computed_tokens
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
-        self._cache_group_blocks(request, num_computed_tokens)
+        """Cache the blocks for the request.
 
-    def _cache_group_blocks(self, request: Request, num_computed_tokens: int) -> None:
-        """Publish group hashes and report newly computed checkpoints."""
+        Args:
+            request: The request.
+            num_computed_tokens: The total number of tokens
+                that need to be cached
+                (including tokens that are already cached).
+
+        """
         boundaries = replay_boundaries(
             request.num_prompt_tokens,
             num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,

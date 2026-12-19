@@ -1010,7 +1010,7 @@ def test_exact_snapshot_hit_uses_held_blocks(layout: str, unit: int, monkeypatch
     assert [b.block_id for b in blocks[1] if not b.is_null] == [
         b.block_id for b in node.state
     ]
-    cache.acquire(request.request_id, hit)
+    cache.acquire(request.request_id, hit, hit.num_tokens)
     assert cache.reqs[request.request_id].current_snapshot is node and node.pins == 1
     scheduler.kv_cache_manager.block_pool.release_cache_held(
         cache.finish_request(request)
@@ -1213,7 +1213,12 @@ def test_window_probe_borrows_until_allocation():
     assert hit.snapshot and hit.snapshot.key not in cache.nodes
     assert list(cache.eviction.lru) == before
     check_cache(cache, quiescent=True)
-    assert manager.allocate_slots(request, 1, new_computed_blocks=hit) is not None
+    assert (
+        manager.allocate_slots(
+            request, 1, num_new_computed_tokens=length, new_computed_blocks=hit
+        )
+        is not None
+    )
     node = cache.nodes[hit.snapshot.key]
     assert node.pins == 1 and node.state is not None
     assert [b.block_hash_num_tokens for b in node.state] == [16, 32, 48]
@@ -1448,7 +1453,12 @@ def test_allocate_from_snapshot_hit():
     assert isinstance(hit, SnapshotHit) and hit.snapshot is not None
     assert length == 64 and not hit.snapshot.pins
 
-    assert manager.allocate_slots(request, 2, new_computed_blocks=hit) is not None
+    assert (
+        manager.allocate_slots(
+            request, 2, num_new_computed_tokens=length, new_computed_blocks=hit
+        )
+        is not None
+    )
     assert cache.reqs[request.request_id].current_snapshot is hit.snapshot
     assert hit.snapshot.pins == 1
     request.num_computed_tokens = request.num_tokens
