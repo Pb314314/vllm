@@ -6,6 +6,7 @@ consistent with the block pool on every path that uncaches a block.
 
 Every scenario checks the cache invariants after each step."""
 
+import dataclasses
 import gc
 import random
 from collections import Counter
@@ -916,10 +917,22 @@ SPEC_LAYOUTS = {
     ],
 }
 
+# A DFlash drafter that DCP does not shard (main's hybrid DCP check allows it).
+DCP_LAYOUTS = {
+    "dflash_replicated": lambda: [
+        _fa_group(),
+        dataclasses.replace(_dflash_group(), dcp_sharded=False),
+    ],
+}
+
 
 @pytest.mark.parametrize(
     ("layout", "dcp", "pmu"),
-    [*CASES, *((layout, 1, None) for layout in SPEC_LAYOUTS)],
+    [
+        *CASES,
+        *((layout, 1, None) for layout in SPEC_LAYOUTS),
+        ("dflash_replicated", 2, None),
+    ],
 )
 @pytest.mark.parametrize("seed", [0, 1])
 def test_match_equals_block_mode_finder(
@@ -930,7 +943,7 @@ def test_match_equals_block_mode_finder(
     decoding, every decode step rejects a draft."""
     rng = random.Random(seed)
     spec = layout in SPEC_LAYOUTS
-    groups = (SPEC_LAYOUTS if spec else LAYOUTS)[layout]()
+    groups = {**LAYOUTS, **SPEC_LAYOUTS, **DCP_LAYOUTS}[layout]()
     scheduler = _scheduler(
         groups,
         num_blocks=48 * len(groups) * dcp,
