@@ -831,6 +831,23 @@ def test_unfinished_turn_supersedes_nothing(preempted: bool):
     _drain(scheduler)
 
 
+def test_preempted_prefill_resumes_from_its_state():
+    """A request preempted between prefill chunks keeps its state at the
+    chunk boundary, so it resumes there instead of recomputing the prompt."""
+    prompt = list(range(100))
+    scheduler = _load_scheduler(
+        True, "snapshot", num_blocks=64, max_num_batched_tokens=48
+    )
+    request = _request(prompt, max_tokens=4)
+    scheduler.add_request(request)
+    _step(scheduler)
+    assert request.num_computed_tokens == 48
+    scheduler.running.remove(request)
+    scheduler._preempt_request(request, 0.0)
+    check_cache(_cache(scheduler))
+    assert _hit(scheduler, prompt) == 48
+
+
 # Matches equal block mode's finder on the same pool.
 
 

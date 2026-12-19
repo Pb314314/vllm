@@ -2978,10 +2978,20 @@ class MambaManager(SingleTypeKVCacheManager):
         """Cache the held latest decode-crossed boundary state."""
         if self.keep_decode_resume_state:
             blocks = self.req_to_blocks.get(request.request_id, [])
+            processed = max(
+                0, request.num_computed_tokens - request.num_in_flight_tokens
+            )
+            # A preempted request resumes from its state at a boundary inside
+            # the prompt instead of recomputing the prefill.
+            preempted_at_boundary = (
+                self.on_checkpoint is not None
+                and request.status == RequestStatus.RUNNING
+                and processed % self.scheduler_block_size == 0
+            )
             idx = self._decode_resume_block_idx(
                 request.request_id,
-                max(0, request.num_computed_tokens - request.num_in_flight_tokens),
-                request.num_prompt_tokens,
+                processed,
+                0 if preempted_at_boundary else request.num_prompt_tokens,
             )
             num_hashed_tokens = (
                 len(request.block_hashes) * self.block_pool.hash_block_size
