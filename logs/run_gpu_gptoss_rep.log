@@ -1,0 +1,4 @@
+gptoss20b base native r2 exit=0
+gptoss20b cand auto r2 exit=0
+gptoss20b base native r3 exit=0
+gptoss20b cand block r3 exit=0

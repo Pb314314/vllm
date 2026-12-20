@@ -1,0 +1,49 @@
+{
+ "model": "/home/bopang/.cache/huggingface/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218/",
+ "num_blocks": 15688,
+ "hash_block_size": 64,
+ "scheduler_block_size": 64,
+ "cache_hit_alignment_tokens": 64,
+ "prefix_cache_retention_interval": 0,
+ "num_hash_lookahead_tokens": 0,
+ "cache_config": {
+  "block_size": 64,
+  "enable_prefix_caching": true,
+  "prefix_caching_mode": "auto",
+  "prefix_match_unit": null,
+  "prefix_cache_retention_interval": 0,
+  "mamba_cache_mode": null,
+  "mamba_block_size": null,
+  "enable_mamba_shared_prefix_checkpoint": false,
+  "cache_dtype": "auto"
+ },
+ "scheduler_config": {
+  "max_num_batched_tokens": 16384,
+  "max_num_seqs": 128,
+  "max_model_len": null
+ },
+ "coordinator": "UnitaryKVCacheCoordinator",
+ "groups": [
+  {
+   "manager_cls": "FullAttentionManager",
+   "params": {},
+   "spec_cls": "AttentionSpec",
+   "spec_classes": [
+    "AttentionSpec"
+   ],
+   "specs": [
+    "AttentionSpec(block_size=64, dcp_sharded=True, block_stride_alignment=MultipleOf(64), tokens_per_state=1, page_size_padded=None, max_tp_shards=None, num_kv_heads=8, head_size=128, dtype=torch.bfloat16, head_size_v=128, kv_quant_mode=<KVQuantMode.NONE: 0>, num_head_slots=None, state_content_bytes=None, kv_head_major_slots=False, cache_role=None, topk_buffer_width=None, is_index_group_leader=False)"
+   ],
+   "block_size": 64,
+   "num_layers": 36,
+   "layer_names": [
+    "model.layers.0.self_attn.attn",
+    "model.layers.1.self_attn.attn",
+    "model.layers.2.self_attn.attn",
+    "model.layers.3.self_attn.attn"
+   ],
+   "prefix_cacheable": true,
+   "dcp_sharded": true
+  }
+ ]
+}

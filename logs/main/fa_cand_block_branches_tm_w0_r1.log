@@ -1,0 +1,20 @@
+W1220 12:01:33.596000 1164786 torch/utils/cpp_extension.py:183] No CUDA runtime is found, using CUDA_HOME='/usr/local/cuda'
+Failed to import Triton kernels. Please make sure your triton version is compatible. Error: No module named 'triton_kernels.matmul'
+Optional module mooncake.ep is installed but failed to import: libcudart.so.12: cannot open shared object file: No such file or directory
+User-specified max_model_len (262144) is greater than the derived max_model_len (max_position_embeddings=2048.0 or model_max_length=None in model's config.json). VLLM_ALLOW_LONG_MAX_MODEL_LEN must be used with extreme caution. If the model uses relative position encoding (RoPE), positions exceeding derived_max_model_len lead to nan. If the model uses absolute position encoding, positions exceeding derived_max_model_len will cause a CUDA array out-of-bounds error.
+Failed to import Triton kernels. Please make sure your triton version is compatible. Error: No module named 'triton_kernels.matmul'
+Could not retrieve safetensors metadata for facebook/opt-125m (Hub fetch failed and the cached snapshot holds no weights yet).
+[12:02:10] constructed heap=16959695 rss=1810MiB nodes=None active=0 idle_cached=0 took=17.78s
+[12:02:29] B=1 heap=16980793 rss=2089MiB nodes=None active=0 idle_cached=161 took=18.44s
+[12:02:48] B=2 heap=16988774 rss=2156MiB nodes=None active=0 idle_cached=194 took=18.47s
+[12:03:06] B=4 heap=16995472 rss=2183MiB nodes=None active=0 idle_cached=260 took=18.3s
+[12:03:25] B=8 heap=17018428 rss=2164MiB nodes=None active=0 idle_cached=392 took=18.66s
+[12:03:44] B=16 heap=17045580 rss=2168MiB nodes=None active=0 idle_cached=656 took=19.19s
+[12:04:04] B=32 heap=17118484 rss=2182MiB nodes=None active=0 idle_cached=1184 took=19.5s
+[12:04:25] B=64 heap=17264284 rss=2229MiB nodes=None active=0 idle_cached=2240 took=19.93s
+[12:04:46] B=128 heap=17557412 rss=2246MiB nodes=None active=0 idle_cached=4352 took=20.43s
+[12:05:11] B=256 heap=18141788 rss=2234MiB nodes=None active=0 idle_cached=8576 took=22.32s
+[12:05:40] B=512 heap=19297644 rss=2223MiB nodes=None active=0 idle_cached=17024 took=24.8s
+[12:06:17] B=1024 heap=21740540 rss=2447MiB nodes=None active=0 idle_cached=33920 took=29.98s
+[12:06:47] after_reset heap=17004076 rss=2625MiB nodes=None active=0 idle_cached=0 took=29.57s
+DONE /mnt/data/bopang/mem01/results/main/fa_cand_block_branches_tm_w0_r1.json block 303.0

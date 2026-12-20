@@ -1,0 +1,17 @@
+W1220 12:08:47.008000 1231207 torch/utils/cpp_extension.py:183] No CUDA runtime is found, using CUDA_HOME='/usr/local/cuda'
+Failed to import Triton kernels. Please make sure your triton version is compatible. Error: No module named 'triton_kernels.matmul'
+Optional module mooncake.ep is installed but failed to import: libcudart.so.12: cannot open shared object file: No such file or directory
+User-specified max_model_len (262144) is greater than the derived max_model_len (max_position_embeddings=2048.0 or model_max_length=None in model's config.json). VLLM_ALLOW_LONG_MAX_MODEL_LEN must be used with extreme caution. If the model uses relative position encoding (RoPE), positions exceeding derived_max_model_len lead to nan. If the model uses absolute position encoding, positions exceeding derived_max_model_len will cause a CUDA array out-of-bounds error.
+Failed to import Triton kernels. Please make sure your triton version is compatible. Error: No module named 'triton_kernels.matmul'
+Could not retrieve safetensors metadata for facebook/opt-125m (Hub fetch failed and the cached snapshot holds no weights yet).
+[12:09:24] base heap=12642445 rss=1796MiB nodes=None active=0 idle_cached=0 took=18.03s
+[12:09:51] f=0.0 heap=12831790 rss=2072MiB nodes=None active=0 idle_cached=896 took=23.8s
+[12:10:16] base heap=12641592 rss=2400MiB nodes=None active=0 idle_cached=0 took=23.66s
+[12:10:48] f=0.25 heap=12834560 rss=2417MiB nodes=None active=0 idle_cached=776 took=29.17s
+[12:11:17] base heap=12641476 rss=2611MiB nodes=None active=0 idle_cached=0 took=28.81s
+[12:11:52] f=0.5 heap=12797890 rss=2679MiB nodes=None active=0 idle_cached=590 took=32.34s
+[12:12:25] base heap=12641261 rss=2787MiB nodes=None active=0 idle_cached=0 took=31.81s
+[12:13:02] f=0.75 heap=12785471 rss=2798MiB nodes=None active=0 idle_cached=466 took=35.21s
+[12:13:37] base heap=12641153 rss=2819MiB nodes=None active=0 idle_cached=0 took=34.72s
+[12:14:15] f=0.95 heap=12764526 rss=3013MiB nodes=None active=0 idle_cached=342 took=35.64s
+DONE /mnt/data/bopang/mem01/results/main/fa_kda_cand_block_prefix_tm_w0_r1.json None 317.4

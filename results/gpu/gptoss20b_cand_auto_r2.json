@@ -1,0 +1,42 @@
+{
+ "tree": "/mnt/data/bopang/cpu01/cand",
+ "head": "d6d8abf7adc76ac1b16d15dd6feb5a4140421b0c",
+ "mode": "auto",
+ "model": "/mnt/data/bopang/hf/hub/models--openai--gpt-oss-20b/snapshots/6cee5e81ee83917806bbde320786a8fb61efebee/",
+ "tp": 1,
+ "coordinator": "SnapshotKVCacheCoordinator",
+ "resolved": "snapshot",
+ "num_blocks": 95520,
+ "kv_cache_tensor_bytes": 0,
+ "block_sizes": [
+  64,
+  64
+ ],
+ "managers": [
+  "SlidingWindowManager",
+  "FullAttentionManager"
+ ],
+ "startup_s": 23.0,
+ "smi_after_start": {
+  "1": 160003
+ },
+ "branch_cached_tokens": 507904,
+ "turn_cached_tokens": 422912,
+ "after_workload": {
+  "smi": {
+   "1": 161377
+  },
+  "free_blocks": 95519,
+  "hashed_blocks": 5250,
+  "snapshot_nodes": 257,
+  "snapshot_held_blocks": 5250
+ },
+ "after_reset": {
+  "reset_ok": true,
+  "smi": {
+   "1": 161377
+  },
+  "free_blocks": 95519,
+  "snapshot_nodes": 0
+ }
+}

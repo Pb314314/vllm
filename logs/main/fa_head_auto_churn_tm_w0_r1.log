@@ -1,0 +1,70 @@
+W1220 11:55:21.035000 1078205 torch/utils/cpp_extension.py:183] No CUDA runtime is found, using CUDA_HOME='/usr/local/cuda'
+Failed to import Triton kernels. Please make sure your triton version is compatible. Error: No module named 'triton_kernels.matmul'
+Optional module mooncake.ep is installed but failed to import: libcudart.so.12: cannot open shared object file: No such file or directory
+User-specified max_model_len (262144) is greater than the derived max_model_len (max_position_embeddings=2048.0 or model_max_length=None in model's config.json). VLLM_ALLOW_LONG_MAX_MODEL_LEN must be used with extreme caution. If the model uses relative position encoding (RoPE), positions exceeding derived_max_model_len lead to nan. If the model uses absolute position encoding, positions exceeding derived_max_model_len will cause a CUDA array out-of-bounds error.
+Failed to import Triton kernels. Please make sure your triton version is compatible. Error: No module named 'triton_kernels.matmul'
+Could not retrieve safetensors metadata for facebook/opt-125m (Hub fetch failed and the cached snapshot holds no weights yet).
+[11:56:00] constructed heap=8368688 rss=1788MiB nodes=None active=0 idle_cached=0 took=17.67s
+[11:56:18] c=0 heap=8368720 rss=2081MiB nodes=None active=0 idle_cached=0 took=17.82s
+[11:56:37] c=1 heap=8598378 rss=2182MiB nodes=None active=0 idle_cached=1538 took=18.05s
+[11:56:38] c=2 heap=None rss=2188MiB nodes=None active=0 idle_cached=1539 took=0.37s
+[11:56:39] c=3 heap=None rss=2139MiB nodes=None active=0 idle_cached=1539 took=0.36s
+[11:56:40] c=4 heap=None rss=2139MiB nodes=None active=0 idle_cached=1538 took=0.36s
+[11:56:41] c=5 heap=None rss=2138MiB nodes=None active=0 idle_cached=1538 took=0.37s
+[11:56:42] c=6 heap=None rss=2138MiB nodes=None active=0 idle_cached=1538 took=0.36s
+[11:56:43] c=7 heap=None rss=2138MiB nodes=None active=0 idle_cached=1539 took=0.36s
+[11:56:44] c=8 heap=None rss=2138MiB nodes=None active=0 idle_cached=1539 took=0.37s
+[11:56:44] c=9 heap=None rss=2138MiB nodes=None active=0 idle_cached=1542 took=0.36s
+[11:57:03] c=10 heap=8674190 rss=2138MiB nodes=None active=0 idle_cached=1542 took=18.38s
+[11:57:05] c=11 heap=None rss=2156MiB nodes=None active=0 idle_cached=1542 took=0.36s
+[11:57:06] c=12 heap=None rss=2155MiB nodes=None active=0 idle_cached=1542 took=0.36s
+[11:57:07] c=13 heap=None rss=2155MiB nodes=None active=0 idle_cached=1542 took=0.37s
+[11:57:08] c=14 heap=None rss=2155MiB nodes=None active=0 idle_cached=1542 took=0.37s
+[11:57:09] c=15 heap=None rss=2155MiB nodes=None active=0 idle_cached=1542 took=0.36s
+[11:57:10] c=16 heap=None rss=2155MiB nodes=None active=0 idle_cached=1542 took=0.36s
+[11:57:11] c=17 heap=None rss=2155MiB nodes=None active=0 idle_cached=1541 took=0.37s
+[11:57:12] c=18 heap=None rss=2155MiB nodes=None active=0 idle_cached=1541 took=0.36s
+[11:57:13] c=19 heap=None rss=2155MiB nodes=None active=0 idle_cached=1540 took=0.36s
+[11:57:32] c=20 heap=8675535 rss=2155MiB nodes=None active=0 idle_cached=1539 took=18.98s
+[11:57:34] c=21 heap=None rss=2163MiB nodes=None active=0 idle_cached=1538 took=0.37s
+[11:57:35] c=22 heap=None rss=2163MiB nodes=None active=0 idle_cached=1538 took=0.38s
+[11:57:36] c=23 heap=None rss=2163MiB nodes=None active=0 idle_cached=1539 took=0.37s
+[11:57:37] c=24 heap=None rss=2163MiB nodes=None active=0 idle_cached=1537 took=0.37s
+[11:57:38] c=25 heap=None rss=2163MiB nodes=None active=0 idle_cached=1535 took=0.36s
+[11:57:39] c=26 heap=None rss=2163MiB nodes=None active=0 idle_cached=1535 took=0.36s
+[11:57:41] c=27 heap=None rss=2163MiB nodes=None active=0 idle_cached=1535 took=0.36s
+[11:57:42] c=28 heap=None rss=2163MiB nodes=None active=0 idle_cached=1535 took=0.37s
+[11:57:43] c=29 heap=None rss=2163MiB nodes=None active=0 idle_cached=1541 took=0.37s
+[11:58:02] c=30 heap=8677641 rss=2163MiB nodes=None active=0 idle_cached=1541 took=18.42s
+[11:58:04] c=31 heap=None rss=2175MiB nodes=None active=0 idle_cached=1542 took=0.36s
+[11:58:05] c=32 heap=None rss=2173MiB nodes=None active=0 idle_cached=1542 took=0.36s
+[11:58:06] c=33 heap=None rss=2174MiB nodes=None active=0 idle_cached=1541 took=0.37s
+[11:58:08] c=34 heap=None rss=2174MiB nodes=None active=0 idle_cached=1541 took=0.36s
+[11:58:09] c=35 heap=None rss=2174MiB nodes=None active=0 idle_cached=1541 took=0.37s
+[11:58:10] c=36 heap=None rss=2174MiB nodes=None active=0 idle_cached=1542 took=0.36s
+[11:58:11] c=37 heap=None rss=2174MiB nodes=None active=0 idle_cached=1542 took=0.37s
+[11:58:13] c=38 heap=None rss=2174MiB nodes=None active=0 idle_cached=1541 took=0.36s
+[11:58:14] c=39 heap=None rss=2174MiB nodes=None active=0 idle_cached=1541 took=0.37s
+[11:58:33] c=40 heap=8679417 rss=2174MiB nodes=None active=0 idle_cached=1541 took=18.61s
+[11:58:35] c=41 heap=None rss=2183MiB nodes=None active=0 idle_cached=1541 took=0.37s
+[11:58:36] c=42 heap=None rss=2182MiB nodes=None active=0 idle_cached=1542 took=0.36s
+[11:58:37] c=43 heap=None rss=2182MiB nodes=None active=0 idle_cached=1542 took=0.37s
+[11:58:39] c=44 heap=None rss=2182MiB nodes=None active=0 idle_cached=1542 took=0.38s
+[11:58:40] c=45 heap=None rss=2182MiB nodes=None active=0 idle_cached=1542 took=0.37s
+[11:58:41] c=46 heap=None rss=2182MiB nodes=None active=0 idle_cached=1541 took=0.39s
+[11:58:43] c=47 heap=None rss=2182MiB nodes=None active=0 idle_cached=1541 took=0.39s
+[11:58:44] c=48 heap=None rss=2182MiB nodes=None active=0 idle_cached=1541 took=0.4s
+[11:58:46] c=49 heap=None rss=2182MiB nodes=None active=0 idle_cached=1541 took=0.38s
+[11:59:05] c=50 heap=8680196 rss=2182MiB nodes=None active=0 idle_cached=1540 took=18.84s
+[11:59:07] c=51 heap=None rss=2191MiB nodes=None active=0 idle_cached=1540 took=0.37s
+[11:59:08] c=52 heap=None rss=2191MiB nodes=None active=0 idle_cached=1540 took=0.36s
+[11:59:09] c=53 heap=None rss=2191MiB nodes=None active=0 idle_cached=1539 took=0.35s
+[11:59:11] c=54 heap=None rss=2191MiB nodes=None active=0 idle_cached=1538 took=0.36s
+[11:59:12] c=55 heap=None rss=2191MiB nodes=None active=0 idle_cached=1538 took=0.36s
+[11:59:14] c=56 heap=None rss=2191MiB nodes=None active=0 idle_cached=1538 took=0.36s
+[11:59:15] c=57 heap=None rss=2191MiB nodes=None active=0 idle_cached=1538 took=0.36s
+[11:59:17] c=58 heap=None rss=2191MiB nodes=None active=0 idle_cached=1538 took=0.36s
+[11:59:19] c=59 heap=None rss=2191MiB nodes=None active=0 idle_cached=1539 took=1.56s
+[11:59:40] c=60 heap=8681871 rss=2191MiB nodes=None active=0 idle_cached=1539 took=18.96s
+[11:59:58] after_reset heap=8380040 rss=2198MiB nodes=None active=0 idle_cached=0 took=17.51s
+DONE /mnt/data/bopang/mem01/results/main/fa_head_auto_churn_tm_w0_r1.json block 263.5

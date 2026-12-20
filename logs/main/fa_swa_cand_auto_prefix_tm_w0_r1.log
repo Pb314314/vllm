@@ -1,0 +1,17 @@
+W1220 12:11:14.763000 1240537 torch/utils/cpp_extension.py:183] No CUDA runtime is found, using CUDA_HOME='/usr/local/cuda'
+Failed to import Triton kernels. Please make sure your triton version is compatible. Error: No module named 'triton_kernels.matmul'
+Optional module mooncake.ep is installed but failed to import: libcudart.so.12: cannot open shared object file: No such file or directory
+User-specified max_model_len (262144) is greater than the derived max_model_len (max_position_embeddings=2048.0 or model_max_length=None in model's config.json). VLLM_ALLOW_LONG_MAX_MODEL_LEN must be used with extreme caution. If the model uses relative position encoding (RoPE), positions exceeding derived_max_model_len lead to nan. If the model uses absolute position encoding, positions exceeding derived_max_model_len will cause a CUDA array out-of-bounds error.
+Failed to import Triton kernels. Please make sure your triton version is compatible. Error: No module named 'triton_kernels.matmul'
+Could not retrieve safetensors metadata for facebook/opt-125m (Hub fetch failed and the cached snapshot holds no weights yet).
+[12:11:54] base heap=22704755 rss=1828MiB nodes=0 active=0 idle_cached=0 took=19.29s
+[12:12:17] f=0.0 heap=24227611 rss=2072MiB nodes=128 active=0 idle_cached=10496 took=21.42s
+[12:12:40] base heap=22704004 rss=2345MiB nodes=0 active=0 idle_cached=0 took=21.21s
+[12:13:06] f=0.25 heap=23975575 rss=2300MiB nodes=129 active=0 idle_cached=8018 took=24.95s
+[12:13:32] base heap=22703734 rss=2304MiB nodes=0 active=0 idle_cached=0 took=24.18s
+[12:14:00] f=0.5 heap=23567593 rss=2316MiB nodes=129 active=0 idle_cached=5538 took=26.18s
+[12:14:26] base heap=22703546 rss=2503MiB nodes=0 active=0 idle_cached=0 took=25.05s
+[12:14:54] f=0.75 heap=23308381 rss=2510MiB nodes=129 active=0 idle_cached=3058 took=26.18s
+[12:15:21] base heap=22703363 rss=2535MiB nodes=0 active=0 idle_cached=0 took=25.88s
+[12:15:49] f=0.95 heap=22991918 rss=2542MiB nodes=129 active=0 idle_cached=1074 took=26.37s
+DONE /mnt/data/bopang/mem01/results/main/fa_swa_cand_auto_prefix_tm_w0_r1.json None 263.8

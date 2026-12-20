@@ -1,0 +1,3 @@
+qwen3_8b base native exit=0
+qwen3_8b cand block exit=0
+qwen3_8b cand auto exit=0

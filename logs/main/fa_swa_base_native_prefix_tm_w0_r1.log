@@ -1,0 +1,17 @@
+W1220 12:08:49.058000 1231450 torch/utils/cpp_extension.py:183] No CUDA runtime is found, using CUDA_HOME='/usr/local/cuda'
+Failed to import Triton kernels. Please make sure your triton version is compatible. Error: No module named 'triton_kernels.matmul'
+Optional module mooncake.ep is installed but failed to import: libcudart.so.12: cannot open shared object file: No such file or directory
+User-specified max_model_len (262144) is greater than the derived max_model_len (max_position_embeddings=2048.0 or model_max_length=None in model's config.json). VLLM_ALLOW_LONG_MAX_MODEL_LEN must be used with extreme caution. If the model uses relative position encoding (RoPE), positions exceeding derived_max_model_len lead to nan. If the model uses absolute position encoding, positions exceeding derived_max_model_len will cause a CUDA array out-of-bounds error.
+Failed to import Triton kernels. Please make sure your triton version is compatible. Error: No module named 'triton_kernels.matmul'
+Could not retrieve safetensors metadata for facebook/opt-125m (Hub fetch failed and the cached snapshot holds no weights yet).
+[12:09:28] base heap=21846002 rss=1826MiB nodes=None active=0 idle_cached=0 took=19.41s
+[12:09:52] f=0.0 heap=23194843 rss=2078MiB nodes=None active=0 idle_cached=10432 took=21.65s
+[12:10:15] base heap=21845319 rss=2289MiB nodes=None active=0 idle_cached=0 took=21.47s
+[12:10:41] f=0.25 heap=22961848 rss=2292MiB nodes=None active=0 idle_cached=7954 took=24.16s
+[12:11:05] base heap=21845194 rss=2297MiB nodes=None active=0 idle_cached=0 took=23.61s
+[12:11:32] f=0.5 heap=22573916 rss=2304MiB nodes=None active=0 idle_cached=5474 took=25.3s
+[12:11:59] base heap=21845027 rss=2493MiB nodes=None active=0 idle_cached=0 took=25.5s
+[12:12:26] f=0.75 heap=22334653 rss=2500MiB nodes=None active=0 idle_cached=2994 took=25.83s
+[12:12:54] base heap=21844916 rss=2530MiB nodes=None active=0 idle_cached=0 took=26.94s
+[12:13:22] f=0.95 heap=22030990 rss=2491MiB nodes=None active=0 idle_cached=1010 took=26.68s
+DONE /mnt/data/bopang/mem01/results/main/fa_swa_base_native_prefix_tm_w0_r1.json None 262.4

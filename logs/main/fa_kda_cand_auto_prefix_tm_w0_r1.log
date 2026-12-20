@@ -1,0 +1,17 @@
+W1220 12:08:44.364000 1231212 torch/utils/cpp_extension.py:183] No CUDA runtime is found, using CUDA_HOME='/usr/local/cuda'
+Failed to import Triton kernels. Please make sure your triton version is compatible. Error: No module named 'triton_kernels.matmul'
+Optional module mooncake.ep is installed but failed to import: libcudart.so.12: cannot open shared object file: No such file or directory
+User-specified max_model_len (262144) is greater than the derived max_model_len (max_position_embeddings=2048.0 or model_max_length=None in model's config.json). VLLM_ALLOW_LONG_MAX_MODEL_LEN must be used with extreme caution. If the model uses relative position encoding (RoPE), positions exceeding derived_max_model_len lead to nan. If the model uses absolute position encoding, positions exceeding derived_max_model_len will cause a CUDA array out-of-bounds error.
+Failed to import Triton kernels. Please make sure your triton version is compatible. Error: No module named 'triton_kernels.matmul'
+Could not retrieve safetensors metadata for facebook/opt-125m (Hub fetch failed and the cached snapshot holds no weights yet).
+[12:09:20] base heap=12647047 rss=1796MiB nodes=0 active=0 idle_cached=0 took=17.81s
+[12:09:47] f=0.0 heap=12870567 rss=2045MiB nodes=64 active=0 idle_cached=896 took=23.49s
+[12:10:11] base heap=12646224 rss=2402MiB nodes=0 active=0 idle_cached=0 took=23.22s
+[12:10:42] f=0.25 heap=12865513 rss=2432MiB nodes=65 active=0 idle_cached=776 took=28.38s
+[12:11:12] base heap=12646084 rss=2607MiB nodes=0 active=0 idle_cached=0 took=28.52s
+[12:11:46] f=0.5 heap=12827075 rss=2672MiB nodes=65 active=0 idle_cached=590 took=32.2s
+[12:12:18] base heap=12645896 rss=2782MiB nodes=0 active=0 idle_cached=0 took=31.48s
+[12:12:54] f=0.75 heap=12814203 rss=2766MiB nodes=65 active=0 idle_cached=466 took=33.59s
+[12:13:29] base heap=12645764 rss=2876MiB nodes=0 active=0 idle_cached=0 took=33.67s
+[12:14:04] f=0.95 heap=12792051 rss=3011MiB nodes=65 active=0 idle_cached=342 took=34.08s
+DONE /mnt/data/bopang/mem01/results/main/fa_kda_cand_auto_prefix_tm_w0_r1.json None 310.0

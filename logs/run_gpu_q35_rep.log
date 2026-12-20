@@ -1,0 +1,6 @@
+qwen35_9b base native r1 exit=0
+qwen35_9b cand block r1 exit=0
+qwen35_9b cand auto r1 exit=0
+qwen35_9b base native r2 exit=0
+qwen35_9b cand auto r2 exit=0
+qwen35_9b cand block r2 exit=0

@@ -1,0 +1,40 @@
+{
+ "tree": "/mnt/data/bopang/cpu01/cand",
+ "head": "d6d8abf7adc76ac1b16d15dd6feb5a4140421b0c",
+ "mode": "auto",
+ "model": "/home/bopang/.cache/huggingface/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218/",
+ "tp": 1,
+ "coordinator": "UnitaryKVCacheCoordinator",
+ "resolved": "block",
+ "num_blocks": 15688,
+ "kv_cache_tensor_bytes": 0,
+ "block_sizes": [
+  64
+ ],
+ "managers": [
+  "FullAttentionManager"
+ ],
+ "startup_s": 23.5,
+ "smi_after_start": {
+  "0": 159299
+ },
+ "branch_cached_tokens": 516096,
+ "turn_cached_tokens": 422912,
+ "after_workload": {
+  "smi": {
+   "0": 161317
+  },
+  "free_blocks": 15687,
+  "hashed_blocks": 4736,
+  "snapshot_nodes": null,
+  "snapshot_held_blocks": 0
+ },
+ "after_reset": {
+  "reset_ok": true,
+  "smi": {
+   "0": 161317
+  },
+  "free_blocks": 15687,
+  "snapshot_nodes": null
+ }
+}
