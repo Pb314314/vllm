@@ -1,0 +1,179 @@
+{
+ "model": "/mnt/data/bopang/hf/hub/models--zai-org--GLM-5.3-Flash/snapshots/46a050bec13002ad29ee795c16e61cf4fa3c4a9c",
+ "num_blocks": 6040,
+ "hash_block_size": 2176,
+ "scheduler_block_size": 2176,
+ "cache_hit_alignment_tokens": 2176,
+ "prefix_cache_retention_interval": 0,
+ "num_hash_lookahead_tokens": 0,
+ "cache_config": {
+  "block_size": 2176,
+  "enable_prefix_caching": true,
+  "prefix_caching_mode": "auto",
+  "prefix_match_unit": null,
+  "prefix_cache_retention_interval": 0,
+  "mamba_cache_mode": null,
+  "mamba_block_size": 64,
+  "enable_mamba_shared_prefix_checkpoint": false,
+  "cache_dtype": "fp8"
+ },
+ "scheduler_config": {
+  "max_num_batched_tokens": 16384,
+  "max_num_seqs": 128,
+  "max_model_len": null
+ },
+ "coordinator": "SnapshotKVCacheCoordinator",
+ "groups": [
+  {
+   "manager_cls": "MambaManager",
+   "params": {
+    "enable_prefix_caching": true,
+    "num_speculative_blocks": 0,
+    "num_prefill_checkpoint_blocks": 1,
+    "prefill_checkpoint_alignment": 16,
+    "prefill_chunk_alignment": 1
+   },
+   "spec_cls": "MambaSpec",
+   "spec_classes": [
+    "MambaSpec"
+   ],
+   "specs": [
+    "MambaSpec(block_size=2176, dcp_sharded=False, block_stride_alignment=None, tokens_per_state=-1, page_size_padded=1114112, component_specs=(('conv', ConvComponentSpec(block_size=2176, dcp_sharded=False, block_stride_alignment=None, tokens_per_state=-1, page_size_padded=None, component_specs=(), parts=(('q', 2048), ('k', 2048), ('v', 2048)), state_len=3, element_bytes=2, dim_first=False, part_max_tp_shards=())), ('temporal', ComponentSpec(block_size=2176, dcp_sharded=False, block_stride_alignment=None, tokens_per_state=-1, page_size_padded=None, num_heads=16, num_kernel_states=1, state_content_bytes=65536, max_tp_shards=None))), shapes=((3, 6144), (16, 128, 128)), dtypes=(torch.bfloat16, torch.float32), mamba_type=<MambaAttentionBackendEnum.GDN_ATTN: 'vllm.v1.attention.backends.gdn_attn.GDNAttentionBackend'>, tp_replicated=False)"
+   ],
+   "block_size": 2176,
+   "num_layers": 9,
+   "layer_names": [
+    "language_model.model.layers.0.self_attn",
+    "language_model.model.layers.5.self_attn",
+    "language_model.model.layers.10.self_attn",
+    "language_model.model.layers.16.self_attn"
+   ],
+   "prefix_cacheable": true,
+   "dcp_sharded": false
+  },
+  {
+   "manager_cls": "MambaManager",
+   "params": {
+    "enable_prefix_caching": true,
+    "num_speculative_blocks": 0,
+    "num_prefill_checkpoint_blocks": 1,
+    "prefill_checkpoint_alignment": 16,
+    "prefill_chunk_alignment": 1
+   },
+   "spec_cls": "MambaSpec",
+   "spec_classes": [
+    "MambaSpec"
+   ],
+   "specs": [
+    "MambaSpec(block_size=2176, dcp_sharded=False, block_stride_alignment=None, tokens_per_state=-1, page_size_padded=1114112, component_specs=(('conv', ConvComponentSpec(block_size=2176, dcp_sharded=False, block_stride_alignment=None, tokens_per_state=-1, page_size_padded=None, component_specs=(), parts=(('q', 2048), ('k', 2048), ('v', 2048)), state_len=3, element_bytes=2, dim_first=False, part_max_tp_shards=())), ('temporal', ComponentSpec(block_size=2176, dcp_sharded=False, block_stride_alignment=None, tokens_per_state=-1, page_size_padded=None, num_heads=16, num_kernel_states=1, state_content_bytes=65536, max_tp_shards=None))), shapes=((3, 6144), (16, 128, 128)), dtypes=(torch.bfloat16, torch.float32), mamba_type=<MambaAttentionBackendEnum.GDN_ATTN: 'vllm.v1.attention.backends.gdn_attn.GDNAttentionBackend'>, tp_replicated=False)"
+   ],
+   "block_size": 2176,
+   "num_layers": 9,
+   "layer_names": [
+    "language_model.model.layers.1.self_attn",
+    "language_model.model.layers.6.self_attn",
+    "language_model.model.layers.12.self_attn",
+    "language_model.model.layers.17.self_attn"
+   ],
+   "prefix_cacheable": true,
+   "dcp_sharded": false
+  },
+  {
+   "manager_cls": "MambaManager",
+   "params": {
+    "enable_prefix_caching": true,
+    "num_speculative_blocks": 0,
+    "num_prefill_checkpoint_blocks": 1,
+    "prefill_checkpoint_alignment": 16,
+    "prefill_chunk_alignment": 1
+   },
+   "spec_cls": "MambaSpec",
+   "spec_classes": [
+    "MambaSpec"
+   ],
+   "specs": [
+    "MambaSpec(block_size=2176, dcp_sharded=False, block_stride_alignment=None, tokens_per_state=-1, page_size_padded=1114112, component_specs=(('conv', ConvComponentSpec(block_size=2176, dcp_sharded=False, block_stride_alignment=None, tokens_per_state=-1, page_size_padded=None, component_specs=(), parts=(('q', 2048), ('k', 2048), ('v', 2048)), state_len=3, element_bytes=2, dim_first=False, part_max_tp_shards=())), ('temporal', ComponentSpec(block_size=2176, dcp_sharded=False, block_stride_alignment=None, tokens_per_state=-1, page_size_padded=None, num_heads=16, num_kernel_states=1, state_content_bytes=65536, max_tp_shards=None))), shapes=((3, 6144), (16, 128, 128)), dtypes=(torch.bfloat16, torch.float32), mamba_type=<MambaAttentionBackendEnum.GDN_ATTN: 'vllm.v1.attention.backends.gdn_attn.GDNAttentionBackend'>, tp_replicated=False)"
+   ],
+   "block_size": 2176,
+   "num_layers": 8,
+   "layer_names": [
+    "language_model.model.layers.2.self_attn",
+    "language_model.model.layers.8.self_attn",
+    "language_model.model.layers.13.self_attn",
+    "language_model.model.layers.18.self_attn"
+   ],
+   "prefix_cacheable": true,
+   "dcp_sharded": false
+  },
+  {
+   "manager_cls": "MambaManager",
+   "params": {
+    "enable_prefix_caching": true,
+    "num_speculative_blocks": 0,
+    "num_prefill_checkpoint_blocks": 1,
+    "prefill_checkpoint_alignment": 16,
+    "prefill_chunk_alignment": 1
+   },
+   "spec_cls": "MambaSpec",
+   "spec_classes": [
+    "MambaSpec"
+   ],
+   "specs": [
+    "MambaSpec(block_size=2176, dcp_sharded=False, block_stride_alignment=None, tokens_per_state=-1, page_size_padded=1114112, component_specs=(('conv', ConvComponentSpec(block_size=2176, dcp_sharded=False, block_stride_alignment=None, tokens_per_state=-1, page_size_padded=None, component_specs=(), parts=(('q', 2048), ('k', 2048), ('v', 2048)), state_len=3, element_bytes=2, dim_first=False, part_max_tp_shards=())), ('temporal', ComponentSpec(block_size=2176, dcp_sharded=False, block_stride_alignment=None, tokens_per_state=-1, page_size_padded=None, num_heads=16, num_kernel_states=1, state_content_bytes=65536, max_tp_shards=None))), shapes=((3, 6144), (16, 128, 128)), dtypes=(torch.bfloat16, torch.float32), mamba_type=<MambaAttentionBackendEnum.GDN_ATTN: 'vllm.v1.attention.backends.gdn_attn.GDNAttentionBackend'>, tp_replicated=False)"
+   ],
+   "block_size": 2176,
+   "num_layers": 8,
+   "layer_names": [
+    "language_model.model.layers.4.self_attn",
+    "language_model.model.layers.9.self_attn",
+    "language_model.model.layers.14.self_attn",
+    "language_model.model.layers.20.self_attn"
+   ],
+   "prefix_cacheable": true,
+   "dcp_sharded": false
+  },
+  {
+   "manager_cls": "FullAttentionManager",
+   "params": {},
+   "spec_cls": "MLAAttentionSpec",
+   "spec_classes": [
+    "MLAAttentionSpec"
+   ],
+   "specs": [
+    "MLAAttentionSpec(block_size=2176, dcp_sharded=True, block_stride_alignment=16384, tokens_per_state=1, page_size_padded=None, max_tp_shards=1, num_kv_heads=1, head_size=512, dtype=torch.uint8, head_size_v=0, kv_quant_mode=<KVQuantMode.FP8_PER_TENSOR: 1>, num_head_slots=None, state_content_bytes=None, kv_head_major_slots=False, cache_role=<SparseCacheRole.SPARSE: 'sparse'>, topk_buffer_width=2176, is_index_group_leader=True, cache_dtype_str='fp8', alignment=None, model_version=None)",
+    "MLAAttentionSpec(block_size=2176, dcp_sharded=True, block_stride_alignment=MultipleOf(256), tokens_per_state=4, page_size_padded=None, max_tp_shards=1, num_kv_heads=1, head_size=132, dtype=torch.uint8, head_size_v=0, kv_quant_mode=<KVQuantMode.NONE: 0>, num_head_slots=None, state_content_bytes=None, kv_head_major_slots=False, cache_role=<SparseCacheRole.INDEXER: 'indexer'>, topk_buffer_width=None, is_index_group_leader=False, cache_dtype_str=None, alignment=None, model_version=None)"
+   ],
+   "block_size": 2176,
+   "num_layers": 22,
+   "layer_names": [
+    "language_model.model.layers.3.self_attn.indexer.k_cache",
+    "language_model.model.layers.3.self_attn.attn",
+    "language_model.model.layers.7.self_attn.indexer.k_cache",
+    "language_model.model.layers.7.self_attn.attn"
+   ],
+   "prefix_cacheable": true,
+   "dcp_sharded": true
+  },
+  {
+   "manager_cls": "CircularBufferManager",
+   "params": {},
+   "spec_cls": "AttentionSpec",
+   "spec_classes": [
+    "AttentionSpec"
+   ],
+   "specs": [
+    "AttentionSpec(block_size=4, dcp_sharded=False, block_stride_alignment=None, tokens_per_state=1, page_size_padded=None, max_tp_shards=None, num_kv_heads=2, head_size=128, dtype=torch.bfloat16, head_size_v=0, kv_quant_mode=<KVQuantMode.NONE: 0>, num_head_slots=None, state_content_bytes=None, kv_head_major_slots=False, cache_role=None, topk_buffer_width=None, is_index_group_leader=False)"
+   ],
+   "block_size": 4,
+   "num_layers": 11,
+   "layer_names": [
+    "language_model.model.layers.3.self_attn.indexer.tail_cache",
+    "language_model.model.layers.7.self_attn.indexer.tail_cache",
+    "language_model.model.layers.11.self_attn.indexer.tail_cache",
+    "language_model.model.layers.15.self_attn.indexer.tail_cache"
+   ],
+   "prefix_cacheable": false,
+   "dcp_sharded": false
+  }
+ ]
+}
