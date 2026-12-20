@@ -1,0 +1,13 @@
+Running as unit: run-rb5fd721544cb473795b79a36631a1544.scope; invocation ID: ffbb16e6d87244b184a04e51bad878fb
+fa_swa_head2_auto_capacity_rss_w0_r1 exit=0
+fa_swa_head2_auto_capacity_rss_w1_r1 exit=0
+fa_kda_head2_auto_capacity_rss_w0_r1 exit=0
+fa_kda_head2_auto_capacity_rss_w1_r1 exit=0
+fa_swa_head2_auto_turns_tm_w0_r1 exit=0
+fa_kda_head2_auto_turns_tm_w0_r1 exit=0
+fa_swa_head2_block_churn_tm_w0_r1 exit=0
+fa_swa_head2_auto_churn_tm_w0_r1 exit=0
+fa_kda_head2_auto_churn_tm_w0_r1 exit=0
+fa_kda_head2_block_churn_tm_w0_r1 exit=0
+fa_swa_head2_auto_branches_tm_w0_r1 exit=0
+fa_kda_head2_auto_branches_tm_w0_r1 exit=0

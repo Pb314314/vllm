@@ -1,0 +1,12 @@
+head2 auto fa_kda churn tm 168 0 r1
+head2 auto fa_swa churn tm 1892 0 r1
+head2 auto fa_kda branches tm 30000 0 r1
+head2 auto fa_swa branches tm 100000 0 r1
+head2 auto fa_kda turns tm 30000 0 r1
+head2 auto fa_swa turns tm 100000 0 r1
+head2 auto fa_kda capacity rss 898 0 r1
+head2 auto fa_kda capacity rss 898 1 r1
+head2 auto fa_swa capacity rss 9411 0 r1
+head2 auto fa_swa capacity rss 9411 1 r1
+head2 block fa_kda churn tm 168 0 r1
+head2 block fa_swa churn tm 1892 0 r1

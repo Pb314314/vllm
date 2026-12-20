@@ -1,0 +1,15 @@
+W1220 12:27:32.897000 1383212 torch/utils/cpp_extension.py:183] No CUDA runtime is found, using CUDA_HOME='/usr/local/cuda'
+Failed to import Triton kernels. Please make sure your triton version is compatible. Error: No module named 'triton_kernels.matmul'
+Optional module mooncake.ep is installed but failed to import: libcudart.so.12: cannot open shared object file: No such file or directory
+User-specified max_model_len (262144) is greater than the derived max_model_len (max_position_embeddings=2048.0 or model_max_length=None in model's config.json). VLLM_ALLOW_LONG_MAX_MODEL_LEN must be used with extreme caution. If the model uses relative position encoding (RoPE), positions exceeding derived_max_model_len lead to nan. If the model uses absolute position encoding, positions exceeding derived_max_model_len will cause a CUDA array out-of-bounds error.
+Failed to import Triton kernels. Please make sure your triton version is compatible. Error: No module named 'triton_kernels.matmul'
+Could not retrieve safetensors metadata for facebook/opt-125m (Hub fetch failed and the cached snapshot holds no weights yet).
+[12:28:12] constructed heap=22706579 rss=1828MiB nodes=0 active=0 idle_cached=0 took=19.34s
+[12:28:33] T=1 heap=23030515 rss=2126MiB nodes=32 active=0 idle_cached=2096 took=20.2s
+[12:28:54] T=2 heap=23074515 rss=2274MiB nodes=64 active=0 idle_cached=2304 took=20.56s
+[12:29:16] T=4 heap=23158467 rss=2285MiB nodes=128 active=0 idle_cached=2688 took=20.82s
+[12:29:39] T=8 heap=23404107 rss=2251MiB nodes=256 active=0 idle_cached=3472 took=21.02s
+[12:30:06] T=16 heap=23748683 rss=2323MiB nodes=512 active=0 idle_cached=5024 took=21.71s
+[12:30:40] T=32 heap=24586979 rss=2242MiB nodes=1024 active=0 idle_cached=8144 took=22.28s
+[12:31:03] after_reset heap=22710435 rss=2410MiB nodes=0 active=0 idle_cached=0 took=22.14s
+DONE /mnt/data/bopang/mem01/results/main/fa_swa_head2_auto_turns_tm_w0_r1.json snapshot 198.9
