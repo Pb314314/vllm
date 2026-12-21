@@ -261,6 +261,13 @@ class SnapshotCache:
             self._move_pin(request_state, node)
         return self._take_released()
 
+    def refresh(self, prefix_hash: BlockHash) -> None:
+        """Order a reused KV-only snapshot by its latest use."""
+        node = self.nodes.get(prefix_hash)
+        if node is not None and node.state is None and not (node.pins or node.children):
+            self.eviction.discard(node)
+            self.eviction.add(node)
+
     def _record_window(self, position: int) -> None:
         span = self.layout.window_span
         if span is not None and (

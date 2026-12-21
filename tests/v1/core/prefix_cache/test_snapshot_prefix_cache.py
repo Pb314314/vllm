@@ -1172,6 +1172,11 @@ def test_only_a_consumer_keeps_loaded_kv_without_state(role: str):
     manager = scheduler.kv_cache_manager
     _, length, _, diverged = manager.get_computed_blocks_for_connector(request)
     assert diverged and length == 96
+    if nodes:
+        # A later turn ending in the same block refreshes the snapshot.
+        _run(scheduler, _request(list(range(1000, 1100)), max_tokens=4))
+        _run(scheduler, _request(tokens, max_tokens=4))
+        assert list(_cache(scheduler).eviction)[-1] is nodes[0]
 
 
 @pytest.mark.parametrize(

@@ -240,14 +240,17 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
             end = round_down(final_length, layout.kv_tail_unit)
             committed = cache.committed_length(rid)
             if (self.remote_state or last <= committed) and committed < end:
+                key = layout.key(request.block_hashes, end)
                 released = cache.commit(
                     rid,
-                    prefix_hash=layout.key(request.block_hashes, end),
+                    prefix_hash=key,
                     position=end,
                     block_tables=tables,
                     state_blocks=None,
                 )
                 pool.release_cache_held(released)
+                if self.remote_state:
+                    cache.refresh(key)
         if checkpoints:
             pool.evict_blocks(
                 [
