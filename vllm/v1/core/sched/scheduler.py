@@ -430,7 +430,10 @@ class Scheduler(SchedulerInterface):
             kv_transfer_config = self.vllm_config.kv_transfer_config
             if isinstance(coordinator, SnapshotKVCacheCoordinator):
                 assert kv_transfer_config is not None
-                coordinator.remote_state = kv_transfer_config.is_kv_consumer
+                coordinator.remote_state = (
+                    self.connector.supports_divergent_local_hybrid_hits
+                    and kv_transfer_config.is_kv_consumer
+                )
         self.kv_checksum = KVChecksumScheduler.create(
             self.vllm_config, self.kv_cache_manager, self.connector
         )

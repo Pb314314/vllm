@@ -1145,10 +1145,13 @@ def test_remote_state_cannot_replace_missing_window():
     assert not diverged and length == _hit(scheduler, tokens) < 64
 
 
-@pytest.mark.parametrize("role", ["kv_consumer", "kv_producer"])
-def test_only_a_consumer_keeps_loaded_kv_without_state(role: str):
+@pytest.mark.parametrize(
+    ("role", "supplies_state"),
+    [("kv_consumer", True), ("kv_consumer", False), ("kv_producer", True)],
+)
+def test_only_a_consumer_keeps_loaded_kv_without_state(role: str, supplies_state: bool):
     """A decode instance loads KV and the state at an unaligned end. Only a
-    consumer can load that state again, so only it keeps the KV."""
+    consumer whose connector can load that state again keeps the KV."""
     scheduler = _scheduler(
         LAYOUTS["mamba"](),
         num_blocks=64,
@@ -1156,15 +1159,18 @@ def test_only_a_consumer_keeps_loaded_kv_without_state(role: str):
             kv_connector=_HybridMockKVConnector.__name__,
             kv_connector_module_path=__name__,
             kv_role=role,
-            kv_connector_extra_config={"matched_tokens": 99, "is_async": False},
+            kv_connector_extra_config={
+                "matched_tokens": 99,
+                "is_async": False,
+                "supports_divergent_local_hybrid_hits": supplies_state,
+            },
         ),
     )
     tokens = list(range(100))
     _run(scheduler, _request(tokens, max_tokens=4))
     nodes = list(_cache(scheduler).nodes.values())
-    assert [(n.position, n.state) for n in nodes] == (
-        [(96, None)] if role == "kv_consumer" else []
-    )
+    keeps = role == "kv_consumer" and supplies_state
+    assert [(n.position, n.state) for n in nodes] == ([(96, None)] if keeps else [])
     if nodes:
         assert all(b.cache_ref_cnt == 1 for b in nodes[0].blocks[0])
     request = _request(tokens)
