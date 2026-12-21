@@ -25,7 +25,7 @@ from vllm.v1.core.kv_cache_utils import (
     get_group_id,
     make_block_hash_with_group_id,
 )
-from vllm.v1.core.prefix_cache_eviction import SnapshotLRU
+from vllm.v1.core.prefix_cache_eviction import SnapshotLRU, SupersededLRU
 from vllm.v1.core.snapshot import CachePartialBlock, Snapshot, SnapshotLayout
 
 
@@ -44,7 +44,7 @@ class SnapshotCache:
     affect eviction order only, not block reference counts."""
 
     def __init__(
-        self, layout: SnapshotLayout, *, eviction: type[SnapshotLRU] = SnapshotLRU
+        self, layout: SnapshotLayout, *, eviction: type[SnapshotLRU] = SupersededLRU
     ) -> None:
         self.layout = layout
         self.pool = layout.pool
