@@ -47,6 +47,9 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
     group, classified by `snapshot_storage`. Needs a full-attention
     group."""
 
+    # A KV connector can load the recurrent state for a local KV hit.
+    remote_state = False
+
     def verify_and_split_kv_cache_groups(self) -> None:
         super().verify_and_split_kv_cache_groups()
         kv_cache_config = self.kv_cache_config
@@ -228,11 +231,15 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
             if released:
                 pool.release_cache_held(released)
 
-        if final_length is not None and layout.kv_tail_unit < self.scheduler_block_size:
-            # Keep complete KV after the final checkpoint for future forks.
+        if final_length is not None and (
+            self.remote_state or layout.kv_tail_unit < self.scheduler_block_size
+        ):
+            # Keep complete KV after the final checkpoint for future forks,
+            # and all of it when the connector can supply the state.
             last = round_down(final_length, self.scheduler_block_size)
             end = round_down(final_length, layout.kv_tail_unit)
-            if last <= cache.committed_length(rid) < end:
+            committed = cache.committed_length(rid)
+            if (self.remote_state or last <= committed) and committed < end:
                 released = cache.commit(
                     rid,
                     prefix_hash=layout.key(request.block_hashes, end),

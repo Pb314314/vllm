@@ -1145,6 +1145,35 @@ def test_remote_state_cannot_replace_missing_window():
     assert not diverged and length == _hit(scheduler, tokens) < 64
 
 
+@pytest.mark.parametrize("role", ["kv_consumer", "kv_producer"])
+def test_only_a_consumer_keeps_loaded_kv_without_state(role: str):
+    """A decode instance loads KV and the state at an unaligned end. Only a
+    consumer can load that state again, so only it keeps the KV."""
+    scheduler = _scheduler(
+        LAYOUTS["mamba"](),
+        num_blocks=64,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector=_HybridMockKVConnector.__name__,
+            kv_connector_module_path=__name__,
+            kv_role=role,
+            kv_connector_extra_config={"matched_tokens": 99, "is_async": False},
+        ),
+    )
+    tokens = list(range(100))
+    _run(scheduler, _request(tokens, max_tokens=4))
+    nodes = list(_cache(scheduler).nodes.values())
+    assert [(n.position, n.state) for n in nodes] == (
+        [(96, None)] if role == "kv_consumer" else []
+    )
+    if nodes:
+        assert all(b.cache_ref_cnt == 1 for b in nodes[0].blocks[0])
+    request = _request(tokens)
+    request.kv_transfer_params = {"do_remote_prefill": True}
+    manager = scheduler.kv_cache_manager
+    _, length, _, diverged = manager.get_computed_blocks_for_connector(request)
+    assert diverged and length == 96
+
+
 @pytest.mark.parametrize(
     ("layout", "mode", "expected"),
     [

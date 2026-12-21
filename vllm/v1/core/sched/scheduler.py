@@ -67,6 +67,7 @@ from vllm.v1.core.sched.request_queue import (
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.snapshot_kv_cache_coordinator import SnapshotKVCacheCoordinator
 from vllm.v1.engine import (
     EngineCoreEventType,
     EngineCoreOutput,
@@ -425,6 +426,11 @@ class Scheduler(SchedulerInterface):
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
+            coordinator = self.kv_cache_manager.coordinator
+            kv_transfer_config = self.vllm_config.kv_transfer_config
+            if isinstance(coordinator, SnapshotKVCacheCoordinator):
+                assert kv_transfer_config is not None
+                coordinator.remote_state = kv_transfer_config.is_kv_consumer
         self.kv_checksum = KVChecksumScheduler.create(
             self.vllm_config, self.kv_cache_manager, self.connector
         )
