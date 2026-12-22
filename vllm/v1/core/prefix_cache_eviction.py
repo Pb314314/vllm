@@ -59,6 +59,9 @@ class SnapshotLRU:
         node.last_use = self.clock
         self.lru[node] = None
 
+    def on_hit(self, node: Snapshot, layout: SnapshotLayout) -> None:
+        """Ordinary LRU refreshes only the accepted node at unpin."""
+
     def refresh_chain(self, tip: Snapshot) -> None:
         for node in tip.chain():
             self.clock += 1
@@ -134,6 +137,36 @@ class SupersededLRU(SnapshotLRU):
         self.deprioritized.pop(node, None)
         if not node.alive:
             self.answers.pop(node.key, None)
+
+    def on_hit(self, node: Snapshot, layout: SnapshotLayout) -> None:
+        """Refresh fallback windows only when a request adopts a hit."""
+        span = layout.window_span
+        if span is None:
+            return
+        # A hit inside an existing path can signal a rollback. Keep the
+        # preceding aligned window for a further one-step rollback.
+        first = node.parent
+        if (
+            node.children
+            and first is not None
+            and node.position - first.position == layout.alignment
+            and first in self.lru
+        ):
+            self.discard(first)
+            self.add(first)
+
+        # Skip only the tail within one window. A fork before that tail
+        # would have to start from zero if the first checkpoint expired.
+        while first is not None and node.position - first.position <= span:
+            first = first.parent
+        if (
+            first is not None
+            and first.parent is None
+            and len(first.children) == 1
+            and first in self.lru
+        ):
+            self.discard(first)
+            self.add(first)
 
     def finish_window_turn(
         self,

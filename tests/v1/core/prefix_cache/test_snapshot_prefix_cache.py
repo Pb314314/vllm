@@ -356,6 +356,27 @@ def test_swa_answer_under_pressure(case: str, monkeypatch):
     check_cache(cache, quiescent=True)
 
 
+@pytest.mark.parametrize("policy", ["lru", "superseded"])
+@pytest.mark.parametrize("fork,hit,end", [(16, 400, 400), (160, 176, 240)])
+def test_swa_fork_before_reused_tail(monkeypatch, policy, fork, hit, end):
+    monkeypatch.setenv("VLLM_SWA_SNAPSHOT_EVICTION", policy)
+    scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=128)
+    tokens = list(range(end + 1))
+    for pos in sorted({fork, hit, end}):
+        _run(scheduler, _request(tokens[: pos + 1]))
+    _run(scheduler, _request(list(range(500, 517))))
+    # A deep hit skips prefill. The next request can fork before that
+    # hit, either across a gap or one alignment step further back.
+    _run(scheduler, _request(tokens[: hit + 1]))
+    pool = scheduler.kv_cache_manager.block_pool
+    held = _pop_uncached(scheduler) + pool.get_new_blocks(1)
+    expected = fork if policy == "superseded" else 0
+    assert _hit(scheduler, tokens[:fork] + [900]) == expected
+    assert _hit(scheduler, tokens[: hit + 1]) == hit
+    pool.free_blocks(held)
+    check_cache(_cache(scheduler), quiescent=True)
+
+
 @pytest.mark.parametrize("preempt", [False, True])
 def test_unfinished_decode_does_not_supersede_windows(monkeypatch, preempt: bool):
     monkeypatch.setenv("VLLM_SWA_SNAPSHOT_EVICTION", "superseded")

@@ -47,7 +47,8 @@ Snapshot mode defaults to LRU among eligible snapshots. Evicting a shared snapsh
 For text requests with full attention and sliding windows, set `VLLM_SWA_SNAPSHOT_EVICTION=superseded` to try an alternative to `lru`.
 If a completed request extends a previous prompt with a different continuation, this policy evicts the unused answer windows first under pressure.
 An answer stays eligible for reuse until eviction. Reusing a window restores its normal priority.
-This is a hint based on token prefixes. Independent clients can share the same prompt and may use different continuations.
+On an accepted hit, the policy also refreshes the first checkpoint if it is the nearest one outside the hit window and has a single child. An interior hit also refreshes its immediate predecessor if exactly one alignment step separates them. These hints preserve fallbacks for forks and rollbacks.
+Independent clients can share the same prompt and may use different continuations.
 
 ### Superseded Mamba state eviction
 

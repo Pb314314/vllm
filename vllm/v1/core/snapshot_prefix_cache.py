@@ -185,6 +185,7 @@ class SnapshotCache:
             while node is not None and node.position > num_local_tokens:
                 node = node.parent
         if node is not None and node.alive:
+            self.eviction.on_hit(node, self.layout)
             self._move_pin(rs, node)
 
     def uses_remote_state(self, request_id: str) -> bool:
