@@ -341,6 +341,7 @@ class SnapshotCache:
         *,
         completed_turn_hashes: Sequence[BlockHash] | None = None,
         shared_prefix_boundary: int = 0,
+        prompt: Sequence[int] | None = None,
     ) -> Released:
         """Drop the request pin. Only completed turns affect retention."""
         rs = self.reqs.pop(request_id, None)
@@ -350,7 +351,11 @@ class SnapshotCache:
         if not self.hybrid and tip is not None and tip.alive:
             self.eviction.refresh_chain(tip)
         self._move_pin(rs, None)
-        if completed_turn_hashes is not None:
+        if prompt is not None and completed_turn_hashes is not None:
+            self.eviction.finish_window_turn(
+                tip, rs.num_hit, prompt, completed_turn_hashes, self.layout, self.nodes
+            )
+        elif completed_turn_hashes is not None:
             hashes = completed_turn_hashes
             hit = self.layout.key(hashes, rs.num_hit) if rs.num_hit else None
             fork = round_down(shared_prefix_boundary, self.alignment)

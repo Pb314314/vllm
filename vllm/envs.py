@@ -283,6 +283,7 @@ if TYPE_CHECKING:
     VLLM_MQ_MAX_CHUNK_BYTES_MB: int = 16
     VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: int = 300
     VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS: int = 5
+    VLLM_SWA_SNAPSHOT_EVICTION: Literal["lru", "superseded"] = "lru"
     VLLM_KV_CACHE_LAYOUT: (
         Literal["LBNHC", "LBHNC", "LHBNC", "NHD", "HND", "BLHNC", "BLNHC", "BHLNC"]
         | None
@@ -2140,6 +2141,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_KV_CACHE_LAYOUT",
         None,
         ["LBNHC", "LBHNC", "LHBNC", "NHD", "HND", "BLHNC", "BLNHC", "BHLNC"],
+    ),
+    # Experimental eviction order for sliding-window snapshots.
+    "VLLM_SWA_SNAPSHOT_EVICTION": env_with_choices(
+        "VLLM_SWA_SNAPSHOT_EVICTION", "lru", ["lru", "superseded"]
     ),
     # SSM conv state layout used for Mamba models.
     # - SD: (state_len, dim) — dim contiguous (default)

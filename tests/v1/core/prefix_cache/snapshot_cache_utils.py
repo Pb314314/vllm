@@ -100,7 +100,9 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
             idle.add(block.block_id)
     assert idle == set(idle_ids) and len(idle) == len(idle_ids)
     if isinstance(cache.eviction, SupersededLRU) and not cache.layout.pending_group_ids:
-        assert not cache.eviction.deprioritized and not cache.eviction.tips
+        assert not cache.eviction.tips
+        assert cache.eviction.answers.keys() <= cache.nodes.keys()
+        assert all(n.state is not None for n in cache.eviction.deprioritized)
     assert all(node.alive and count == 1 for node, count in candidates.items())
     uses = [node.last_use for node in cache.eviction.lru]
     assert uses == sorted(uses), "LRU out of recency order"

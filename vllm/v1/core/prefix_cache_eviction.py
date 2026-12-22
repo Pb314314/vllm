@@ -6,13 +6,13 @@ from __future__ import annotations
 
 import itertools
 from collections import OrderedDict
-from collections.abc import Iterator, Mapping
-from typing import TYPE_CHECKING, Final
+from collections.abc import Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Final, NamedTuple
 
 from vllm.v1.core.kv_cache_utils import BlockHash
 
 if TYPE_CHECKING:
-    from vllm.v1.core.snapshot import Snapshot
+    from vllm.v1.core.snapshot import Snapshot, SnapshotLayout
 
 
 # Sentinel value in `MambaManager._tips` marking a cached tip that has already
@@ -91,12 +91,32 @@ class SnapshotLRU:
     ) -> None:
         """Ordinary LRU needs no conversation history."""
 
+    def finish_window_turn(
+        self,
+        tip: Snapshot | None,
+        hit: int,
+        prompt: Sequence[int],
+        hashes: Sequence[BlockHash],
+        layout: SnapshotLayout,
+        nodes: Mapping[BlockHash, Snapshot],
+    ) -> None:
+        """Plain LRU does not track answers."""
+
+
+class _Answer(NamedTuple):
+    tip: BlockHash
+    saved_at: int
+    prompt_length: int
+    tail_hash: int
+    first_block: BlockHash
+
 
 class SupersededLRU(SnapshotLRU):
     """Consider superseded checkpoints in FIFO order before ordinary LRU."""
 
     def __init__(self) -> None:
         super().__init__()
+        self.answers: dict[BlockHash, _Answer] = {}
         self.deprioritized: OrderedDict[Snapshot, None] = OrderedDict()
         self.tips: dict[BlockHash, BlockHash | None] = {}
 
@@ -107,10 +127,79 @@ class SupersededLRU(SnapshotLRU):
         super().clear()
         self.deprioritized.clear()
         self.tips.clear()
+        self.answers.clear()
 
     def discard(self, node: Snapshot) -> None:
         super().discard(node)
         self.deprioritized.pop(node, None)
+        if not node.alive:
+            self.answers.pop(node.key, None)
+
+    def finish_window_turn(
+        self,
+        tip: Snapshot | None,
+        hit: int,
+        prompt: Sequence[int],
+        hashes: Sequence[BlockHash],
+        layout: SnapshotLayout,
+        nodes: Mapping[BlockHash, Snapshot],
+    ) -> None:
+        """A new prompt can follow the old prompt without using its answer."""
+        step = layout.alignment
+        # Require a full block of the next prompt beyond the hit. The
+        # aligned hash alone cannot distinguish two different prompt tails.
+        hashed_prompt = min(len(prompt), len(hashes) * layout.hash_block_size)
+        if hit and hit + step <= hashed_prompt:
+            key = layout.key(hashes, hit)
+            answer = self.answers.get(key)
+            if answer is not None and (
+                hash(tuple(prompt[hit : answer.prompt_length])) == answer.tail_hash
+                and layout.key(hashes, hit + step) != answer.first_block
+            ):
+                del self.answers[key]
+                self._supersede_answer(nodes.get(answer.tip), key, answer.saved_at)
+
+        # Remember only a fingerprint of the unaligned prompt suffix. No
+        # request or snapshot reference should outlive the cached prefix.
+        end = len(prompt) // step * step
+        if (
+            not end
+            or tip is None
+            or tip.position <= len(prompt)
+            or tip not in self.lru
+            or tip.children
+        ):
+            return
+        base = layout.key(hashes, end)
+        if base in nodes:
+            self.answers[base] = _Answer(
+                tip.key,
+                tip.last_use,
+                len(prompt),
+                hash(tuple(prompt[end:])),
+                layout.key(hashes, end + step),
+            )
+
+    def _supersede_answer(
+        self, node: Snapshot | None, base: BlockHash, saved_at: int
+    ) -> None:
+        chain = []
+        while node is not None and node.key != base:
+            # Check the entire path before changing its order. A new pin,
+            # reuse without extension, or a shared branch cancels the hint.
+            expected_children = 1 if chain else 0
+            if (
+                node not in self.lru
+                or node.last_use > saved_at
+                or len(node.children) != expected_children
+            ):
+                return
+            chain.append(node)
+            node = node.parent
+        if node is not None:
+            for old in chain:
+                del self.lru[old]
+                self.deprioritized[old] = None
 
     def finish_turn(
         self,

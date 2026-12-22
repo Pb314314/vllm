@@ -326,6 +326,54 @@ def test_reuse_window_before_and_after_a_decode_boundary(layout: str, processed:
     assert _hit(scheduler, continuation) == processed // BS * BS
 
 
+@pytest.mark.parametrize(
+    "case", ["unused", "reused", "other_prompt", "returned", "lru"]
+)
+def test_swa_answer_under_pressure(case: str, monkeypatch):
+    monkeypatch.setenv(
+        "VLLM_SWA_SNAPSHOT_EVICTION", "lru" if case == "lru" else "superseded"
+    )
+    scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=128)
+    cache = _cache(scheduler)
+    assert isinstance(cache.eviction, SupersededLRU) == (case != "lru")
+    other = list(range(5000, 5037))
+    prompt = list(range(40))
+    answer = prompt + [7] * 60
+    _run(scheduler, _request(other))
+    _run(scheduler, _request(prompt, max_tokens=60))
+    assert _hit(scheduler, answer) == 96  # A probe alone does not count as reuse.
+    if case == "reused":
+        _run(scheduler, _request(answer))  # Reuse without adding a child.
+    branch = prompt[:32] if case == "other_prompt" else prompt
+    if case == "returned":
+        branch = answer
+    _run(scheduler, _request(branch + list(range(3000, 3090))))
+    pool = scheduler.kv_cache_manager.block_pool
+    held = _pop_uncached(scheduler) + pool.get_new_blocks(1)
+    expected = (32, 32) if case == "unused" else (96, 16)
+    assert (_hit(scheduler, answer), _hit(scheduler, other)) == expected
+    pool.free_blocks(held)
+    check_cache(cache, quiescent=True)
+
+
+@pytest.mark.parametrize("preempt", [False, True])
+def test_unfinished_decode_does_not_supersede_windows(monkeypatch, preempt: bool):
+    monkeypatch.setenv("VLLM_SWA_SNAPSHOT_EVICTION", "superseded")
+    scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=128)
+    request = _request(list(range(40)), max_tokens=60)
+    scheduler.add_request(request)
+    for _ in range(12):
+        _step(scheduler)
+    if preempt:
+        scheduler.running.remove(request)
+        scheduler._preempt_request(request, 0.0)
+    else:
+        scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    policy = _cache(scheduler).eviction
+    assert isinstance(policy, SupersededLRU) and not policy.answers
+    assert _hit(scheduler, list(request.all_token_ids)) == 48
+
+
 def _pop_uncached(scheduler: Scheduler) -> list:
     """Hand out every uncached free block, so the next pop needs a victim."""
     pool = scheduler.kv_cache_manager.block_pool

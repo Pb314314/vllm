@@ -7,10 +7,12 @@ from collections.abc import Sequence
 from functools import partial
 from typing import cast
 
+from vllm import envs
 from vllm.utils.math_utils import round_down
 from vllm.v1.core.kv_cache_blocks import SnapshotHit
 from vllm.v1.core.kv_cache_coordinator import MultiGroupKVCacheCoordinator
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
+from vllm.v1.core.prefix_cache_eviction import SnapshotLRU, SupersededLRU
 from vllm.v1.core.single_type_kv_cache_manager import SnapshotStorage
 from vllm.v1.core.snapshot import SnapshotLayout
 from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
@@ -101,7 +103,13 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
         if self.layout.composable:
             for gid, reach in self.layout.window_reach.items():
                 self.single_type_managers[gid].snapshot_window_reach = reach
-        self.snapshot_cache = SnapshotCache(self.layout)
+        self._track_answers = (
+            self.layout.window_span is not None
+            and envs.VLLM_SWA_SNAPSHOT_EVICTION == "superseded"
+        )
+        self.snapshot_cache = SnapshotCache(
+            self.layout, eviction=SupersededLRU if self._track_answers else SnapshotLRU
+        )
         # Previously checked window positions, valid until a sibling adds a window.
         self._checked_windows: dict[str, tuple[int, int]] = {}
         self.block_pool.prefix_cache = self.snapshot_cache
@@ -300,7 +308,7 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
             )
 
     def _completed_turn(self, request: Request) -> bool:
-        return bool(self.layout.pending_group_ids) and request.status in (
+        return request.status in (
             RequestStatus.FINISHED_STOPPED,
             RequestStatus.FINISHED_LENGTH_CAPPED,
             RequestStatus.FINISHED_REPETITION,
@@ -309,7 +317,8 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
     def _keep_kv_only(self, request: Request) -> bool:
         """A dedicated consumer receives fresh recurrent state on the next turn."""
         return (
-            self._completed_turn(request)
+            bool(self.layout.pending_group_ids)
+            and self._completed_turn(request)
             and self.retention_interval == 0
             and not request.has_failed_kv_load
             and self.snapshot_cache.uses_remote_state(request.request_id)
@@ -329,6 +338,7 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
             len(request.block_hashes) * self.layout.hash_block_size,
         )
         completed_turn_hashes = None
+        prompt = None
         boundary = round_down(processed, self.scheduler_block_size)
         if self._keep_kv_only(request):
             # The connector can reuse only a scheduler-aligned prefix.
@@ -347,12 +357,21 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
             self._cache_windows_on_free(request, tables, boundary)
             self._commit_snapshots(request, tables, final_length=processed)
             if self._completed_turn(request):
-                completed_turn_hashes = request.block_hashes
+                if self.layout.pending_group_ids:
+                    completed_turn_hashes = request.block_hashes
+                elif (
+                    self._track_answers
+                    and request.prompt_embeds is None
+                    and not request.mm_features
+                ):
+                    completed_turn_hashes = request.block_hashes
+                    prompt = request.prompt_token_ids
         if cache.sub_block:
             self._discard_unused_hashes(tables)
         released = cache.finish_request(
             request.request_id,
             completed_turn_hashes=completed_turn_hashes,
+            prompt=prompt,
             shared_prefix_boundary=request.shared_prefix_boundary,
         )
         self.block_pool.release_cache_held(released)

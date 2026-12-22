@@ -40,9 +40,16 @@ With `--prefix-cache-retention-interval 0` and only attention KV and recurrent g
 A later request can skip transferring that prefix. If the connector cannot supply the new state, local computation resumes from the last complete checkpoint or starts over.
 Preemption still preserves the usual local recovery path.
 
-### Superseded Mamba state eviction
+### Snapshot eviction
 
-Snapshot mode uses LRU among eligible snapshots. A completed turn does not change the priority of older checkpoints. Evicting a shared snapshot's state preserves the KV blocks its children need.
+Snapshot mode defaults to LRU among eligible snapshots. Evicting a shared snapshot's state preserves the KV blocks its children need.
+
+For text requests with full attention and sliding windows, set `VLLM_SWA_SNAPSHOT_EVICTION=superseded` to try an alternative to `lru`.
+If a completed request extends a previous prompt with a different continuation, this policy evicts the unused answer windows first under pressure.
+An answer stays eligible for reuse until eviction. Reusing a window restores its normal priority.
+This is a hint based on token prefixes. Independent clients can share the same prompt and may use different continuations.
+
+### Superseded Mamba state eviction
 
 Block mode automatically deprioritizes superseded Mamba checkpoints in multi-turn workloads.
 
