@@ -326,6 +326,41 @@ def test_reuse_window_before_and_after_a_decode_boundary(layout: str, processed:
     assert _hit(scheduler, continuation) == processed // BS * BS
 
 
+@pytest.mark.parametrize("sent_back", [True, False])
+def test_unused_answer_windows_are_evicted_first(sent_back: bool):
+    """A client that does not send the answer back never reuses its windows."""
+    scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=400)
+    cache = _cache(scheduler)
+    oldest = _turn(scheduler, list(range(5000, 5037)))
+    prompt = list(range(40))
+    _run(scheduler, _request(prompt, max_tokens=60))
+    answers = {n for n in cache.nodes.values() if n.position > 32 and n is not oldest}
+    assert answers
+    answer = [7] * 60 if sent_back else list(range(3000, 3060))
+    follow_up = prompt + answer + list(range(1000, 1030))
+    assert _hit(scheduler, follow_up) == (96 if sent_back else 32)
+    _run(scheduler, _request(follow_up, max_tokens=5))
+    order = list(cache.eviction)
+    if sent_back:
+        assert order[0] not in answers
+    else:
+        assert set(order[: len(answers)]) == answers
+        assert order[0].position == max(node.position for node in answers)
+    assert _hit(scheduler, follow_up + [1]) >= 112
+    check_cache(cache, quiescent=True)
+
+
+def test_a_fork_keeps_the_answer_windows_in_use():
+    scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=400)
+    prompt = list(range(40))
+    _run(scheduler, _request(prompt, max_tokens=60))
+    real = prompt + [7] * 60 + list(range(1000, 1030))
+    _run(scheduler, _request(real, max_tokens=5))
+    _run(scheduler, _request(prompt + list(range(3000, 3090)), max_tokens=5))
+    assert _hit(scheduler, real + [1]) >= 112
+    check_cache(_cache(scheduler), quiescent=True)
+
+
 def _pop_uncached(scheduler: Scheduler) -> list:
     """Hand out every uncached free block, so the next pop needs a victim."""
     pool = scheduler.kv_cache_manager.block_pool

@@ -59,6 +59,12 @@ class SnapshotLRU:
         node.last_use = self.clock
         self.lru[node] = None
 
+    def demote(self, node: Snapshot) -> None:
+        """Consider an unpinned `node` before all others."""
+        if node in self.lru:
+            node.last_use = 0
+            self.lru.move_to_end(node, last=False)
+
     def refresh_chain(self, tip: Snapshot) -> None:
         for node in tip.chain():
             self.clock += 1

@@ -61,6 +61,8 @@ class SnapshotCache:
         self._recent_windows: tuple[int, ...] = ()
         self.eviction = eviction()
         self.reqs: dict[str, _ReqState] = {}
+        # Prompt-end snapshot key -> tip of the windows saved past it on free.
+        self.answer_tips: dict[BlockHash, Snapshot] = {}
         # A partial prefix published this step is not ready for copy-on-write.
         self._covered: set[BlockHash] = set()
         self._released: Released = []
@@ -262,6 +264,8 @@ class SnapshotCache:
             if self.sub_block and self.hybrid:
                 self._publish_partial(node, cache_partial_block)
             self._insert_snapshot(node)
+            if node.parent is not None:
+                self._demote_unused_answer(node)
             if kv_only:
                 self.eviction.add(node)
         elif kv_only:
@@ -284,6 +288,24 @@ class SnapshotCache:
                 self.max_position = position
             self._move_pin(request_state, node)
         return self._take_released()
+
+    def _demote_unused_answer(self, node: Snapshot) -> None:
+        """The conversation went on from the prompt end without the saved
+        answer, so evict the windows saved for that answer first."""
+        base = node.parent
+        assert base is not None
+        tip = self.answer_tips.pop(base.key, None)
+        if tip is None or tip is node or not tip.alive or tip.children:
+            return
+        chain = []
+        current: Snapshot | None = tip
+        while current is not None and current is not base:
+            if current.pins or len(current.children) > (current is not tip):
+                break
+            chain.append(current)
+            current = current.parent
+        for snapshot in reversed(chain):
+            self.eviction.demote(snapshot)
 
     def _record_window(self, position: int) -> None:
         span = self.layout.window_span
@@ -510,6 +532,7 @@ class SnapshotCache:
             if not self.window_counts[bucket]:
                 del self.window_counts[bucket]
         self.eviction.discard(node)
+        self.answer_tips.pop(node.key, None)
         return self._reclaim(node.iter_blocks())
 
     def _replace_block(
@@ -597,5 +620,6 @@ class SnapshotCache:
         self.max_position = 0
         self.first_window_start = 0
         self.eviction.clear()
+        self.answer_tips.clear()
         self.reqs.clear()
         self._covered.clear()

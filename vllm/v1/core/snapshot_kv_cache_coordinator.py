@@ -344,8 +344,15 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
         else:
             for manager in self.single_type_managers:
                 manager.cache_blocks_on_free(request)
+            state = cache.reqs.get(request.request_id)
+            prompt_end = state.current_snapshot if state is not None else None
             self._cache_windows_on_free(request, tables, boundary)
             self._commit_snapshots(request, tables, final_length=processed)
+            if prompt_end is not None and self.layout.composable:
+                assert state is not None
+                tip = state.current_snapshot
+                if tip is not None and tip is not prompt_end:
+                    cache.answer_tips[prompt_end.key] = tip
             if self._completed_turn(request):
                 completed_turn_hashes = request.block_hashes
         if cache.sub_block:
