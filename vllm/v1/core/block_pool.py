@@ -204,6 +204,9 @@ class BlockPool:
         # copy stays cached, emitted with the last copy's.
         self._deferred_removals: Counter[BlockHashWithGroupId] = Counter()
 
+    def owns(self, block: KVCacheBlock) -> bool:
+        return block.pool is None or block.pool is self._weak_self
+
     def block_keys(self, block: KVCacheBlock) -> list[BlockHashWithGroupId]:
         """Every prefix-cache key of `block`."""
         if block.block_hash is None:
@@ -581,11 +584,11 @@ class BlockPool:
             self.cached_block_hashes_by_block[block.block_id] = set(keep)
         elif block.cache_ref_cnt:
             if lost is not None:
-                lost[block.block_id] = (block, primary)
+                lost[id(block)] = (block, primary)
             else:
                 assert cache is not None
                 self.release_cache_held(
-                    cache.on_uncached({block.block_id: (block, primary)})
+                    cache.on_uncached({id(block): (block, primary)})
                 )
         return removed
 
@@ -739,13 +742,19 @@ class BlockPool:
     def release_cache_held(
         self, released: Released, *, keep_hashes: bool = False
     ) -> None:
-        """Return idle blocks after their last snapshot releases them."""
+        """Return idle blocks after their last snapshot releases them. A
+        snapshot can span pools: pass on the blocks of the others."""
         cache = self.prefix_cache
         assert cache is not None
         reusable = []
+        others: dict[BlockPool, list[KVCacheBlock]] = {}
         for group in released:
             free = []
             for block in group:
+                if not self.owns(block):
+                    assert block.pool is not None and (pool := block.pool()) is not None
+                    others.setdefault(pool, []).append(block)
+                    continue
                 if block.cache_ref_cnt:
                     if cache.sub_block:
                         self.retain_block_hashes(block, cache.kept_keys(block))
@@ -760,6 +769,8 @@ class BlockPool:
                 free.append(block)
             self.free_block_queue.prepend_n(free)
         self.free_block_queue.append_n(reusable)
+        for pool, blocks in others.items():
+            pool.release_cache_held([blocks], keep_hashes=keep_hashes)
 
     def iter_idle_blocks(self, limit: int) -> Iterator[KVCacheBlock]:
         """Offer up to limit idle blocks, starting with reusable slots."""
@@ -769,7 +780,7 @@ class BlockPool:
             limit - free.num_free_blocks, self.cached_idle_queue.num_free_blocks
         )
         if remaining > 0 and self.prefix_cache is not None:
-            yield from self.prefix_cache.iter_eviction_candidates(remaining)
+            yield from self.prefix_cache.iter_eviction_candidates(remaining, self)
 
     def iter_cached_idle_blocks(self) -> Iterator[KVCacheBlock]:
         """The idle blocks the prefix cache holds, in the order they went

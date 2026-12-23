@@ -12,7 +12,7 @@ its subtree.
 """
 
 import itertools
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
 
 from vllm.utils.math_utils import round_down
 from vllm.v1.core.block_pool import BlockPool, Released
@@ -26,6 +26,11 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.prefix_cache_eviction import SnapshotLRU, SupersededLRU
 from vllm.v1.core.snapshot import CachePartialBlock, Snapshot, SnapshotLayout
+
+
+def _group_id(block: KVCacheBlock) -> int:
+    assert block.block_hash is not None
+    return get_group_id(block.block_hash)
 
 
 class _ReqState:
@@ -50,12 +55,13 @@ class SnapshotCache:
     def __init__(
         self,
         layout: SnapshotLayout,
-        pool: BlockPool,
+        pools: Sequence[BlockPool],
         *,
         eviction: type[SnapshotLRU] = SupersededLRU,
     ) -> None:
         self.layout = layout
-        self.pool = pool
+        # Each group's pool. Block IDs are only unique within a pool.
+        self.pools = tuple(pools)
         self.sub_block = layout.sub_block
         self.hybrid = layout.hybrid
         self.alignment = layout.alignment
@@ -81,7 +87,7 @@ class SnapshotCache:
         if rekey and not self.sub_block:
             return {}
         keep = {}
-        for key in self.pool.block_keys(block):
+        for key in self.pools[gid].block_keys(block):
             node = self.nodes.get(get_block_hash(key))
             if node is not None and node.blocks[gid] and node.blocks[gid][-1] is block:
                 keep[key] = node.position
@@ -125,7 +131,7 @@ class SnapshotCache:
                 break
             limit = end - 1
         if node is not None:
-            node.restore(layout, self.pool.null_block, blocks)
+            node.restore(layout, self.pools, blocks)
         return tuple(blocks), node, position, extra
 
     def _match_index(
@@ -161,23 +167,22 @@ class SnapshotCache:
         only at an observed miss: positive probes never imply a hit."""
         layout = self.layout
         gid = layout.kv_group_ids[0]
+        pool = self.pools[gid]
         size = layout.block_sizes[gid]
         lo, hi = 0, limit // size + 1
         probe = 1
         while lo + 1 < hi:
-            if self.pool.get_cached_block_for_group(
-                layout.key(hashes, probe * size), gid
-            ):
+            if pool.get_cached_block_for_group(layout.key(hashes, probe * size), gid):
                 lo = probe
             else:
                 hi = probe
             probe = (lo + hi) // 2
         return min(limit, hi * size - 1)
 
-    def held_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
+    def held_block(self, key: BlockHashWithGroupId, gid: int) -> KVCacheBlock | None:
         """The pool's copy of `key` if a snapshot holds it (a block cached by
         a running request alone is its own to commit)."""
-        for block in self.pool.cached_copies(key):
+        for block in self.pools[gid].cached_copies(key):
             if block.cache_ref_cnt:
                 return block
         return None
@@ -212,7 +217,7 @@ class SnapshotCache:
                 local = table[i]
                 block: KVCacheBlock | None = local
                 if local.block_hash is None:
-                    block = self.held_block(key)
+                    block = self.held_block(key, gid)
                 elif local.block_hash != key:
                     block = None
                 if block is None:
@@ -233,20 +238,19 @@ class SnapshotCache:
     ) -> int:
         """Find a possible fork beyond the hit without replacing its blocks."""
         layout = self.layout
+        pool = self.pools[gid]
         bs = layout.block_sizes[gid]
         hbs = layout.hash_block_size
         end = position
         for p in range(round_down(position, bs) + bs, limit + 1, bs):
-            if not self.pool.get_cached_block_for_group(
-                block_hashes[p // hbs - 1], gid
-            ):
+            if not pool.get_cached_block_for_group(block_hashes[p // hbs - 1], gid):
                 break
             end = p
         if not layout.allow_partial_hash_hits:
             return end
         top = min(limit, round_down(end, bs) + bs - hbs)
         for i in range(top // hbs, end // hbs, -1):
-            if self.pool.get_cached_block_for_group(block_hashes[i - 1], gid):
+            if pool.get_cached_block_for_group(block_hashes[i - 1], gid):
                 return i * hbs
         return end
 
@@ -261,14 +265,15 @@ class SnapshotCache:
         layout = self.layout
         draft = {}
         for gid, group in layout.tail_groups.items():
+            pool = self.pools[gid]
             bs = layout.block_sizes[gid]
             start, end = group.get_required_context_block_range(
                 position, num_request_tokens
             )
-            window = [self.pool.null_block] * start
+            window = [pool.null_block] * start
             for i in range(start, end):
                 key = layout.key(block_hashes, min((i + 1) * bs, position))
-                cached = self.pool.get_cached_block_for_group(key, gid)
+                cached = pool.get_cached_block_for_group(key, gid)
                 if not cached:
                     return False
                 window.append(cached)
@@ -373,7 +378,7 @@ class SnapshotCache:
                 parent = cut
             node = Snapshot.from_block_tables(
                 self.layout,
-                self.pool,
+                self.pools,
                 parent,
                 prefix_hash,
                 position,
@@ -411,7 +416,7 @@ class SnapshotCache:
     def _publish_partial(
         self, node: Snapshot, cache_partial_block: CachePartialBlock | None
     ) -> None:
-        if node.publish_partial_blocks(self.layout, self.pool, cache_partial_block):
+        if node.publish_partial_blocks(self.layout, self.pools, cache_partial_block):
             self._covered.add(node.key)
 
     def new_step_starts(self) -> None:
@@ -466,25 +471,33 @@ class SnapshotCache:
             junction = None
             if 0 < fork <= len(hashes) * self.layout.hash_block_size:
                 junction = self.layout.key(hashes, fork)
-            self.eviction.finish_turn(
-                tip, hit, junction, self.nodes, self.pool.num_gpu_blocks
-            )
+            max_tips = sum(pool.num_gpu_blocks for pool in set(self.pools))
+            self.eviction.finish_turn(tip, hit, junction, self.nodes, max_tips)
         return self._take_released()
 
-    def _eviction_candidates(self) -> Iterator[tuple[Snapshot, Iterable[KVCacheBlock]]]:
-        """A branch can lose its state, but its children still need its KV."""
+    def _eviction_candidates(
+        self, gids: Set[int] | None = None
+    ) -> Iterator[tuple[Snapshot, Iterable[KVCacheBlock]]]:
+        """Pair each node with the blocks it would release, limited to the
+        groups in `gids`. A branch can lose its state, but its children still
+        need its KV."""
+        skip_branches = gids is not None and gids.isdisjoint(self.layout.state_groups)
         for node in self.eviction:
+            if skip_branches and node.children:
+                continue
             blocks = node.state if node.children else node.iter_blocks()
             assert blocks is not None
+            if gids is not None:
+                blocks = (b for b in blocks if _group_id(b) in gids)
             yield node, blocks
 
-    def _victims(self, num_blocks: int) -> list[Snapshot]:
+    def _victims(self, num_blocks: int, gids: Set[int] | None = None) -> list[Snapshot]:
         """Batch independent victims in order. Reconsider earlier candidates
         as soon as dropping a shared block or a child can make one eligible.
         """
         batch = []
         shared = None
-        for node, blocks in self._eviction_candidates():
+        for node, blocks in self._eviction_candidates(gids):
             independent = node.parent is None and not node.children
             freed = 0
             for block in blocks:
@@ -512,7 +525,7 @@ class SnapshotCache:
         # block at most once. With k holds, at most k - 1 drops are safe
         # before we must reconsider a newly unique block in policy order.
         limit = len(self.nodes)
-        for node, blocks in self._eviction_candidates():
+        for node, blocks in self._eviction_candidates(gids):
             holds = min((b.cache_ref_cnt for b in blocks if not b.ref_cnt), default=0)
             if not holds:
                 continue
@@ -523,8 +536,10 @@ class SnapshotCache:
                 break
         return batch
 
-    def iter_eviction_candidates(self, limit: int) -> Iterator[KVCacheBlock]:
-        """Prefer current victims for lazy offload. Eviction can expose new
+    def iter_eviction_candidates(
+        self, limit: int, pool: BlockPool
+    ) -> Iterator[KVCacheBlock]:
+        """Prefer current victims in `pool` for lazy offload. Eviction can expose new
         candidates as children disappear or the last shared reference drops.
         """
         # Bound work even when earlier candidates are all active or shared.
@@ -532,38 +547,51 @@ class SnapshotCache:
         blocks = itertools.chain.from_iterable(group for _, group in candidates)
         seen = set()
         for block in itertools.islice(blocks, limit):
-            if not block.ref_cnt and block.cache_ref_cnt == 1:
+            if not block.ref_cnt and block.cache_ref_cnt == 1 and pool.owns(block):
                 seen.add(block.block_id)
                 yield block
         # Shared blocks and pinned paths can still be reclaimed under pressure.
-        idle = self.pool.iter_cached_idle_blocks()
+        idle = pool.iter_cached_idle_blocks()
         unseen = (block for block in idle if block.block_id not in seen)
         yield from itertools.islice(unseen, limit - len(seen))
 
-    def evict(self, num_blocks: int) -> Released:
+    def evict(self, num_blocks: int, gids: Set[int] | None = None) -> Released:
         """Choose and evict victims until `num_blocks` blocks are released or
-        nothing is left. The caller only decides whether that is enough."""
+        nothing is left. The caller only decides whether that is enough.
+
+        Args:
+            num_blocks: How many blocks to release.
+            gids: Only count blocks of these groups, and only evict snapshots
+                that free some of them.
+
+        """
         while num_blocks > 0:
-            victims = self._victims(num_blocks)
+            victims = self._victims(num_blocks, gids)
             if not victims:
-                self._last_resort(num_blocks)
+                self._last_resort(num_blocks, gids)
                 break
             for victim in victims:
+                first = len(self._released)
                 if victim.children:
-                    num_blocks -= self._drop_state(victim)
+                    freed = self._drop_state(victim)
                 else:
-                    num_blocks -= self._remove(victim)
+                    freed = self._remove(victim)
+                if gids is not None:
+                    blocks = itertools.chain.from_iterable(self._released[first:])
+                    freed = sum(_group_id(block) in gids for block in blocks)
+                num_blocks -= freed
                 if num_blocks <= 0:
                     break
         return self._take_released()
 
-    def _last_resort(self, num_blocks: int) -> None:
+    def _last_resort(self, num_blocks: int, gids: Set[int] | None) -> None:
         """Invalidate snapshots holding the oldest idle blocks."""
-        held = (b for b in self.pool.iter_cached_idle_blocks() if b.cache_ref_cnt)
+        pools = {self.pools[gid]: None for gid in gids or self.layout.kv_group_ids}
+        held = (b for p in pools for b in p.iter_cached_idle_blocks() if b.cache_ref_cnt)
         lost = {}
         for block in itertools.islice(held, num_blocks):
             assert block.block_hash is not None
-            lost[block.block_id] = (block, block.block_hash)
+            lost[id(block)] = (block, block.block_hash)
         self._invalidate(lost)
 
     def _take_released(self) -> Released:
@@ -583,7 +611,7 @@ class SnapshotCache:
             block.cache_ref_cnt -= 1
             if block.cache_ref_cnt:
                 if self.sub_block:
-                    self._trims[block.block_id] = block
+                    self._trims[id(block)] = block
             elif not block.ref_cnt:
                 released.append(block)
         if released:
@@ -647,7 +675,7 @@ class SnapshotCache:
         """Move the cache holds to a copy. The request keeps the source."""
         assert block.ref_cnt and block.block_hash is not None
         gid = get_group_id(block.block_hash)
-        for key in self.pool.block_keys(block):
+        for key in self.pools[gid].block_keys(block):
             node = self.nodes.get(get_block_hash(key))
             if node is not None:
                 group = node.group_blocks(self.layout, gid)
@@ -658,7 +686,7 @@ class SnapshotCache:
     def on_uncached(
         self, lost: Mapping[int, tuple[KVCacheBlock, BlockHashWithGroupId]]
     ) -> Released:
-        """Invalidate snapshots after external block losses."""
+        """Invalidate snapshots after external block losses, keyed by `id(block)`."""
         self._invalidate(lost, ordered=True)
         return self._take_released()
 
@@ -674,13 +702,13 @@ class SnapshotCache:
         remaining = sum(block.cache_ref_cnt for block, _ in lost.values())
         for node in self.nodes.values():
             for block in node.iter_blocks():
-                if block.block_id not in lost:
+                if id(block) not in lost:
                     continue
-                _, key = lost[block.block_id]
+                _, key = lost[id(block)]
                 gid = get_group_id(key)
                 if node.uses_prefix_key(self.layout, gid, block):
                     key = make_block_hash_with_group_id(node.key, gid)
-                affected.setdefault((block.block_id, key), []).append(node)
+                affected.setdefault((id(block), key), []).append(node)
                 remaining -= 1
             if not remaining:
                 break

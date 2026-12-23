@@ -40,21 +40,22 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
             end = node.position // bs if trimmed else cdiv(node.position, bs)
             assert len(node.blocks[gid]) == end - first
             for k, block in enumerate(node.blocks[gid], first):
-                holds[block.block_id] += 1
+                holds[id(block)] += 1
                 assert block.block_hash is not None
                 assert get_group_id(block.block_hash) == gid
                 if (k + 1) * bs <= node.position:
                     assert block.block_hash_num_tokens == (k + 1) * bs
                 else:
                     tail = make_block_hash_with_group_id(node.key, gid)
-                    assert tail in cache.pool.block_keys(block), "unkeyed tail"
+                    keys = cache.pools[gid].block_keys(block)
+                    assert tail in keys, "unkeyed tail"
             if node.position % bs == 0:
                 last = node.blocks[gid][-1]
                 assert last.block_hash is not None
                 assert get_block_hash(last.block_hash) == node.key
         for gid in cache.layout.tail_groups:
             for block in node.blocks[gid]:
-                holds[block.block_id] += 1
+                holds[id(block)] += 1
                 assert block.block_hash is not None
                 assert get_group_id(block.block_hash) == gid
                 assert block.block_hash_num_tokens is not None
@@ -68,7 +69,7 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
                 window = node.state[offset : offset + stop - first]
                 offset += stop - first
                 for block in window:
-                    holds[block.block_id] += 1
+                    holds[id(block)] += 1
                     assert block.block_hash is not None
                     assert get_group_id(block.block_hash) == gid
                 if gid in cache.layout.pending_group_ids:
@@ -82,22 +83,28 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
             not node.pins
             and (not node.children or (cache.hybrid and node.state is not None))
         )
-    pool = cache.pool
-    assert hasattr(pool, "blocks") and isinstance(pool.blocks, list)
-    blocks = pool.blocks
-    # Held idle blocks may be linked in a queue of their own.
-    idle_ids = [b.block_id for b in pool.iter_cached_idle_blocks()]
+    blocks = []
+    idle_ids = []
+    for pool in dict.fromkeys(cache.pools):
+        assert hasattr(pool, "blocks") and isinstance(pool.blocks, list)
+        blocks += pool.blocks
+        # Held idle blocks may be linked in a queue of their own.
+        for block in pool.iter_cached_idle_blocks():
+            assert pool.owns(block), "idle block in another pool's queue"
+            idle_ids.append(id(block))
+        for block in pool.free_block_queue.get_all_free_blocks():
+            assert pool.owns(block), "free block in another pool's queue"
     held_idle = set(idle_ids)
     idle = set()
     for block in blocks:
-        assert block.cache_ref_cnt == holds[block.block_id]
+        assert block.cache_ref_cnt == holds[id(block)]
         if block.ref_cnt or block.is_null:
             continue
         # An idle block is queued (uncached) or held, never both.
-        queued = block.prev_free_block is not None and block.block_id not in held_idle
+        queued = block.prev_free_block is not None and id(block) not in held_idle
         assert queued != bool(block.cache_ref_cnt), f"lost block: {block}"
         if not queued:
-            idle.add(block.block_id)
+            idle.add(id(block))
     assert idle == set(idle_ids) and len(idle) == len(idle_ids)
     if isinstance(cache.eviction, SupersededLRU) and not cache.layout.pending_group_ids:
         assert not cache.eviction.deprioritized and not cache.eviction.tips
@@ -116,6 +123,5 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         for block in blocks:
             if block.block_hash is not None and block.cache_ref_cnt and cache.sub_block:
                 keep = cache.kept_keys(block)
-                assert set(cache.pool.block_keys(block)) <= keep.keys(), (
-                    f"dead key: {block}"
-                )
+                pool = cache.pools[get_group_id(block.block_hash)]
+                assert set(pool.block_keys(block)) <= keep.keys(), f"dead key: {block}"

@@ -28,6 +28,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.sampling_params import SamplingParams
 from vllm.utils.collection_utils import chunk_list
 from vllm.utils.hashing import sha256
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
@@ -422,7 +423,7 @@ def test_shared_window_eviction_avoids_repeated_scans():
     cache = _cache(scheduler)
     policy = CountingLRU()
     cache.eviction = policy
-    pool = cache.pool
+    pool = cache.pools[0]
     req = _request(list(range(n * BS)))
     fa, swa = pool.get_new_blocks(n), pool.get_new_blocks(n)
     for gid, blocks in enumerate((fa, swa)):
@@ -1328,3 +1329,102 @@ def test_mode_selection(layout: str, mode: str | None, expected: str):
         tokens = list(range(49))
         _run(scheduler, _request(tokens))
         assert _hit(scheduler, tokens) == 48
+
+
+def _split_pools(
+    num_kv_blocks: int, num_state_blocks: int, layout: str = "mamba", **kwargs
+) -> tuple[Scheduler, BlockPool, BlockPool]:
+    """Full attention in a pool of its own, as in the HiSparse host tier."""
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=num_state_blocks, **kwargs)
+    coordinator = scheduler.kv_cache_manager.coordinator
+    assert isinstance(coordinator, SnapshotKVCacheCoordinator)
+    state_pool = coordinator.block_pool
+    kv_pool = BlockPool(num_kv_blocks, True, state_pool.hash_block_size)
+    for gid in coordinator.layout.kv_group_ids:
+        manager = coordinator.single_type_managers[gid]
+        manager.block_pool = kv_pool
+        manager._null_block = kv_pool.null_block
+    coordinator.connect_pools()
+    return scheduler, kv_pool, state_pool
+
+
+def test_pressure_on_one_pool_keeps_snapshots_that_cannot_help():
+    """Only the deepest snapshot of a conversation can free attention KV. The
+    earlier states live in the other pool."""
+    scheduler, kv_pool, state_pool = _split_pools(64, 64)
+    for turn in range(1, 6):
+        _run(scheduler, _request(list(range(turn * BS + 1))))
+    cache = _cache(scheduler)
+    before = sorted(node.position for node in cache.nodes.values() if node.state)
+    assert before == [BS * i for i in range(1, 6)]
+
+    free = kv_pool.free_block_queue.num_free_blocks
+    taken = kv_pool.get_new_blocks(free + 1)
+    left = sorted(node.position for node in cache.nodes.values() if node.state)
+    assert left == before[:-1]
+    kv_pool.free_blocks(taken)
+    check_cache(cache, quiescent=True)
+
+    # The oldest state can satisfy its own pool.
+    taken = state_pool.get_new_blocks(state_pool.free_block_queue.num_free_blocks + 1)
+    left = sorted(node.position for node in cache.nodes.values() if node.state)
+    assert left == before[1:-1]
+    state_pool.free_blocks(taken)
+    check_cache(cache, quiescent=True)
+
+
+@pytest.mark.parametrize("layout", ["mamba", "swa", "kimi", "mamba32"])
+@pytest.mark.parametrize("seed", [0, 1])
+def test_split_pools_match_one_pool(layout: str, seed: int):
+    """Without pressure, the split changes no hit. Under pressure on either
+    pool, every block stays with its own pool."""
+    rng = random.Random(seed)
+    prompts = _trace_prompts(rng, 30)
+    one = _scheduler(LAYOUTS[layout](), num_blocks=4000)
+    split, _, _ = _split_pools(4000, 4000, layout)
+    hash_size = _hash_block_size(one)
+    for prompt in prompts:
+        assert _hit(split, prompt) == _hit(one, prompt)
+        for scheduler in (one, split):
+            _run(scheduler, _request(prompt, 3, hash_block_size=hash_size))
+
+    for sizes in ((40, 400), (400, 40)):
+        scheduler, *pools = _split_pools(*sizes, layout, max_num_batched_tokens=64)
+        for prompt in prompts:
+            _run(scheduler, _request(prompt, 3, hash_block_size=hash_size))
+            # Admission counts one pool here. Pressure comes from outside.
+            for pool in pools:
+                pool.free_blocks(pool.get_new_blocks(pool.num_gpu_blocks // 2))
+            check_cache(_cache(scheduler), quiescent=True)
+
+
+def test_lost_block_does_not_affect_the_same_id_in_another_pool():
+    scheduler, kv_pool, state_pool = _split_pools(64, 64)
+    offset = kv_pool.get_new_blocks(1)
+    turns = [_turn(scheduler, [i] * (BS + 1)) for i in range(1, 6)]
+    kv_pool.free_blocks(offset)
+    # One conversation's state has the block ID of an older one's attention KV.
+    kv_owner = {node.blocks[0][0].block_id: node for node in turns}
+    lost, other = next(
+        (node, kv_owner[node.state[0].block_id])
+        for node in turns
+        if node.state and kv_owner.get(node.state[0].block_id, node) is not node
+    )
+    assert lost.state is not None and turns.index(other) < turns.index(lost)
+    state_pool.evict_blocks([lost.state[0].block_id])
+    assert not lost.alive
+    assert other.alive and other.state is not None
+    check_cache(_cache(scheduler), quiescent=True)
+
+
+def test_reset_clears_both_pools_or_neither():
+    scheduler, kv_pool, _ = _split_pools(64, 64)
+    node = _turn(scheduler, [1] * (BS + 1))
+    manager = scheduler.kv_cache_manager
+    busy = kv_pool.get_new_blocks(1)
+    assert not manager.reset_prefix_cache()
+    assert node.alive
+    check_cache(_cache(scheduler))
+    kv_pool.free_blocks(busy)
+    assert manager.reset_prefix_cache()
+    check_cache(_cache(scheduler), quiescent=True)

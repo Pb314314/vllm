@@ -66,7 +66,7 @@ class Snapshot:
     def from_block_tables(
         cls,
         layout: "SnapshotLayout",
-        pool: BlockPool,
+        pools: Sequence[BlockPool],
         parent: "Snapshot | None",
         prefix_hash: BlockHash,
         position: int,
@@ -98,7 +98,7 @@ class Snapshot:
                 if tail.is_null or (
                     not layout.hybrid
                     and make_block_hash_with_group_id(prefix_hash, gid)
-                    not in pool.block_keys(tail)
+                    not in pools[gid].block_keys(tail)
                 ):
                     return None
             blocks[gid] = delta
@@ -107,7 +107,7 @@ class Snapshot:
     def publish_partial_blocks(
         self,
         layout: "SnapshotLayout",
-        pool: BlockPool,
+        pools: Sequence[BlockPool],
         cache_partial_block: CachePartialBlock | None,
     ) -> bool:
         """Register missing partial keys only after all groups passed validation."""
@@ -118,7 +118,7 @@ class Snapshot:
                 continue
             block = self.blocks[gid][-1]
             key = make_block_hash_with_group_id(self.key, gid)
-            if key not in pool.block_keys(block):
+            if key not in pools[gid].block_keys(block):
                 assert cache_partial_block is not None
                 cache_partial_block(block, self.position, gid, block_size)
                 published = True
@@ -175,7 +175,7 @@ class Snapshot:
     def restore(
         self,
         layout: "SnapshotLayout",
-        null_block: KVCacheBlock,
+        pools: Sequence[BlockPool],
         hit_blocks: list[list[KVCacheBlock]],
     ) -> None:
         """Read KV from the chain and state from this snapshot."""
@@ -199,7 +199,7 @@ class Snapshot:
             for gid, group in layout.state_groups.items():
                 start, end = group.get_required_context_block_range(position, position)
                 size = end - start
-                hit_blocks[gid] = [null_block] * start + self.state[
+                hit_blocks[gid] = [pools[gid].null_block] * start + self.state[
                     offset : offset + size
                 ]
                 offset += size
