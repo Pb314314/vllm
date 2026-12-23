@@ -1286,6 +1286,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         )
 
     def new_step_starts(self) -> None:
+        super().new_step_starts()
         self.cached_block_ids_this_step.clear()
 
     @classmethod

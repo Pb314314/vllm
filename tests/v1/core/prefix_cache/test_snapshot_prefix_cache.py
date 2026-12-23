@@ -409,15 +409,16 @@ def test_batch_eviction_skips_active_blocks_and_stops_at_budget():
     check_cache(cache, quiescent=True)
 
 
+class CountingLRU(SnapshotLRU):
+    visits = 0
+
+    def __iter__(self) -> Iterator[Snapshot]:
+        for node in super().__iter__():
+            self.visits += 1
+            yield node
+
+
 def test_shared_window_eviction_avoids_repeated_scans():
-    class CountingLRU(SnapshotLRU):
-        visits = 0
-
-        def __iter__(self) -> Iterator[Snapshot]:
-            for node in super().__iter__():
-                self.visits += 1
-                yield node
-
     n, width = 64, 8
     scheduler = _scheduler([_fa_group(), _swa_group(width * BS)], num_blocks=2 * n + 1)
     cache = _cache(scheduler)
@@ -1332,10 +1333,14 @@ def test_mode_selection(layout: str, mode: str | None, expected: str):
 
 
 def _split_pools(
-    num_kv_blocks: int, num_state_blocks: int, layout: str = "mamba", **kwargs
+    num_kv_blocks: int,
+    num_state_blocks: int,
+    layout: str | list[KVCacheGroup] = "mamba",
+    **kwargs,
 ) -> tuple[Scheduler, BlockPool, BlockPool]:
     """Full attention in a pool of its own, as in the HiSparse host tier."""
-    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=num_state_blocks, **kwargs)
+    groups = LAYOUTS[layout]() if isinstance(layout, str) else layout
+    scheduler = _scheduler(groups, num_blocks=num_state_blocks, **kwargs)
     coordinator = scheduler.kv_cache_manager.coordinator
     assert isinstance(coordinator, SnapshotKVCacheCoordinator)
     state_pool = coordinator.block_pool
@@ -1370,6 +1375,40 @@ def test_pressure_on_one_pool_keeps_snapshots_that_cannot_help():
     left = sorted(node.position for node in cache.nodes.values() if node.state)
     assert left == before[1:-1]
     state_pool.free_blocks(taken)
+    check_cache(cache, quiescent=True)
+
+
+def test_a_conversation_is_walked_once_for_a_pool_without_states():
+    """Each turn frees attention KV only after the next one is gone."""
+    turns, evicted = 32, 16
+    scheduler, kv_pool, _ = _split_pools(64, 64)
+    cache = _cache(scheduler)
+    cache.eviction = policy = CountingLRU()
+    for turn in range(1, turns + 1):
+        _run(scheduler, _request(list(range(turn * BS + 1))))
+    policy.visits = 0
+    free = kv_pool.free_block_queue.num_free_blocks
+    kv_pool.free_blocks(kv_pool.get_new_blocks(free + evicted))
+    left = sorted(node.position for node in cache.nodes.values() if node.state)
+    assert left == [BS * i for i in range(1, turns - evicted + 1)]
+    assert policy.visits <= turns
+    check_cache(cache, quiescent=True)
+
+
+def test_branch_gives_its_attention_tail_to_its_own_pool():
+    """A turn ending inside an attention block owns that partial block. It goes
+    before a newer turn does."""
+    groups = [_fa_group(4 * BS), _mamba_group(block_size=2 * BS)]
+    scheduler, kv_pool, _ = _split_pools(64, 64, groups, prefix_match_unit=BS)
+    for turn in (1, 3):
+        _run(scheduler, _request(list(range(turn * BS + 1))))
+    cache = _cache(scheduler)
+    older, newer = sorted(cache.nodes.values(), key=lambda node: node.position)
+    assert older.children and older.position % (4 * BS)
+    free = kv_pool.free_block_queue.num_free_blocks
+    kv_pool.free_blocks(kv_pool.get_new_blocks(free + 1))
+    assert older.state is None
+    assert newer.alive and newer.state is not None
     check_cache(cache, quiescent=True)
 
 
