@@ -57,6 +57,8 @@ class SingleTypeKVCacheManager(ABC):
     # How snapshot mode stores this group's data; subclasses opt in.
     snapshot_storage: ClassVar[SnapshotStorage | None] = None
     on_checkpoint: Callable[[str, int, int, KVCacheBlock], None] | None = None
+    # Blocks get their hashes after a transfer, possibly once the request is gone.
+    publishes_late: ClassVar[bool] = False
 
     # Whether the worker computes a per-token slot mapping for the group. Groups
     # that address their pages themselves (raw storage, ring buffers) take none.
@@ -3250,6 +3252,11 @@ class HiSparseHostManager(FullAttentionManager):
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
 
+    snapshot_storage = "prefix"
+    publishes_late = True
+    # Whether the last freed request still has pages to publish.
+    publishes_after_free = False
+
     coordinator: "HiSparseCoordinator | None" = None
     # The host tier keeps prefixes the device groups have already lost.
     retains_longer_hit = True
@@ -3396,7 +3403,7 @@ class HiSparseHostManager(FullAttentionManager):
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         assert self.coordinator is not None
-        self.coordinator.free(request_id)
+        self.publishes_after_free = self.coordinator.free(request_id)
         return super().pop_blocks_for_free(request_id)
 
 

@@ -19,6 +19,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     HiSparseHotManager,
     SingleTypeKVCacheManager,
 )
+from vllm.v1.core.snapshot_kv_cache_coordinator import SnapshotKVCacheCoordinator
 from vllm.v1.hisparse.types import (
     ACTIVE_TAIL_PAGES,
     HiSparsePageTransfer,
@@ -107,6 +108,8 @@ class HiSparseCoordinator:
         num_reprefillable_tokens: int,
     ) -> None:
         self.num_reprefillable_tokens = num_reprefillable_tokens
+        # Told when host pages get their hashes, in snapshot mode.
+        self.snapshots: SnapshotKVCacheCoordinator | None = None
         groups = kv_cache_config.kv_cache_groups
 
         device_managers: list[HiSparseDeviceManager] = []
@@ -653,6 +656,8 @@ class HiSparseCoordinator:
             retention_interval=publication.retention_interval,
             replay_boundaries=publication.replay_boundaries,
         )
+        if self.snapshots is not None:
+            self.snapshots.commit_late(publication.request)
         self._record_gpu_copies(request_id, num_tokens)
         if state.num_host_synced_prefix_pages >= publication.num_pages:
             state.pending_publication = None
@@ -1075,28 +1080,33 @@ class HiSparseCoordinator:
             state.num_host_synced_prefix_pages += 1
         # The host group uses full-attention retention. Only sealed pages with
         # completed copies can outlive the request, including on cancellation.
+        num_full_blocks = min(state.num_host_synced_prefix_pages, publication.num_pages)
+        gid = self.host_manager.kv_cache_group_id
         self.host_manager.block_pool.cache_full_blocks(
             request=publication.request,
             blocks=blocks,
             num_cached_blocks=publication.num_cached_blocks,
-            num_full_blocks=min(
-                state.num_host_synced_prefix_pages, publication.num_pages
-            ),
+            num_full_blocks=num_full_blocks,
             block_size=self.host_manager.block_size,
-            kv_cache_group_id=self.host_manager.kv_cache_group_id,
+            kv_cache_group_id=gid,
         )
+        if self.snapshots is not None:
+            self.snapshots.finish_late(
+                publication.request, {gid: blocks[:num_full_blocks]}
+            )
         self.host_manager.block_pool.free_blocks(reversed(blocks))
         state.pending_publication = None
 
-    def free(self, request_id: str) -> None:
-        """Detach the request; its host-synced pages stay readable GPU copies."""
+    def free(self, request_id: str) -> bool:
+        """Detach the request; its host-synced pages stay readable GPU copies.
+        Returns whether some of its pages will be published later."""
         self._on_device_requests.discard(request_id)
         self._pending_import_tokens.pop(request_id, None)
         self._import_pages.pop(request_id, None)
         self._set_import_reservation(request_id, 0)
         state = self.request_states.pop(request_id, None)
         if state is None:
-            return
+            return False
         publication = state.pending_publication
         if (
             publication is not None
@@ -1152,6 +1162,7 @@ class HiSparseCoordinator:
             )
         for manager, row_dropped in zip(self.device_managers, dropped):
             manager.drop_device_pages(request_id, row_dropped)
+        return state.pending_publication is not None
 
 
 def get_hisparse_coordinator(
@@ -1183,4 +1194,9 @@ def get_hisparse_coordinator(
     if coordinator.host_manager is None:
         raise ValueError("No HiSparse cache group is configured.")
     kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
+    core = kv_cache_manager.coordinator
+    if isinstance(core, SnapshotKVCacheCoordinator):
+        # The host group has just moved to a pool of its own.
+        core.connect_pools()
+        coordinator.snapshots = core
     return coordinator

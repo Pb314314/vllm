@@ -743,7 +743,8 @@ class BlockPool:
         self, released: Released, *, keep_hashes: bool = False
     ) -> None:
         """Return idle blocks after their last snapshot releases them. A
-        snapshot can span pools: pass on the blocks of the others."""
+        snapshot can span pools. The others need no room, so their blocks keep
+        their hashes: a state can serve again once its KV is recomputed."""
         cache = self.prefix_cache
         assert cache is not None
         reusable = []
@@ -770,7 +771,7 @@ class BlockPool:
             self.free_block_queue.prepend_n(free)
         self.free_block_queue.append_n(reusable)
         for pool, blocks in others.items():
-            pool.release_cache_held([blocks], keep_hashes=keep_hashes)
+            pool.release_cache_held([blocks], keep_hashes=True)
 
     def iter_idle_blocks(self, limit: int) -> Iterator[KVCacheBlock]:
         """Offer up to limit idle blocks, starting with reusable slots."""

@@ -1310,7 +1310,7 @@ def test_remote_state_cannot_replace_missing_window():
         ("swa-dcp", "snapshot", "decode context parallelism"),
         ("sparse-swa", None, "snapshot"),
         ("sparse-swa", "snapshot", "snapshot"),
-        ("hisparse", "snapshot", "HiSparseHostManager"),
+        ("hisparse", "snapshot", "HiSparse on models without recurrent layers"),
         ("sink", "snapshot", "SinkFullAttentionManager"),
     ],
 )

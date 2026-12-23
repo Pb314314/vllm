@@ -70,6 +70,7 @@ class SnapshotCache:
         self.max_position = 0
         self.eviction = eviction()
         self.reqs: dict[str, _ReqState] = {}
+        self._late_ids = itertools.count()
         # A partial prefix published this step is not ready for copy-on-write.
         self._covered: set[BlockHash] = set()
         self._released: Released = []
@@ -178,6 +179,22 @@ class SnapshotCache:
                 hi = probe
             probe = (lo + hi) // 2
         return min(limit, hi * size - 1)
+
+    def orphan_states(
+        self, hashes: Sequence[BlockHash], position: int
+    ) -> dict[int, KVCacheBlock] | None:
+        """Cached states that no snapshot holds, if every group has one."""
+        prefix_hash = self.layout.key(hashes, position)
+        node = self.nodes.get(prefix_hash)
+        if node is not None and node.state is not None:
+            return None
+        states = {}
+        for gid in self.layout.pending_group_ids:
+            block = self.pools[gid].get_cached_block_for_group(prefix_hash, gid)
+            if block is None:
+                return None
+            states[gid] = block
+        return states
 
     def held_block(self, key: BlockHashWithGroupId, gid: int) -> KVCacheBlock | None:
         """The pool's copy of `key` if a snapshot holds it (a block cached by
@@ -475,6 +492,14 @@ class SnapshotCache:
             self.eviction.finish_turn(tip, hit, junction, self.nodes, max_tips)
         return self._take_released()
 
+    def detach(self, request_id: str) -> str:
+        """Keep a freed request's state under an ID that no request can reuse.
+        Its last snapshots are still waiting for KV."""
+        detached = f"{request_id}/late-{next(self._late_ids)}"
+        if (rs := self.reqs.pop(request_id, None)) is not None:
+            self.reqs[detached] = rs
+        return detached
+
     def _eviction_candidates(
         self, gids: Set[int] | None = None
     ) -> Iterator[tuple[Snapshot, Iterable[KVCacheBlock]]]:
@@ -587,7 +612,9 @@ class SnapshotCache:
     def _last_resort(self, num_blocks: int, gids: Set[int] | None) -> None:
         """Invalidate snapshots holding the oldest idle blocks."""
         pools = {self.pools[gid]: None for gid in gids or self.layout.kv_group_ids}
-        held = (b for p in pools for b in p.iter_cached_idle_blocks() if b.cache_ref_cnt)
+        held = (
+            b for p in pools for b in p.iter_cached_idle_blocks() if b.cache_ref_cnt
+        )
         lost = {}
         for block in itertools.islice(held, num_blocks):
             assert block.block_hash is not None
