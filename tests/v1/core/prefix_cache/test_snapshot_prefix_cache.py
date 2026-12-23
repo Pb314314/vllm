@@ -501,6 +501,22 @@ def test_turn_eviction_order(layout: str, supersede: bool):
     assert _eviction_order(scheduler, labels) == expected
 
 
+def test_only_the_cache_chooses_victims():
+    """The coordinator must follow any order the cache's policy gives."""
+
+    class NewestFirst(SnapshotLRU):
+        def __iter__(self) -> Iterator[Snapshot]:
+            return iter(list(reversed(self.lru)))
+
+    orders = []
+    for policy in (SnapshotLRU, NewestFirst):
+        scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=48)
+        _cache(scheduler).eviction = policy()
+        labels = {_turn(scheduler, [i] * 17): str(i) for i in range(4)}
+        orders.append(_eviction_order(scheduler, labels))
+    assert orders == [["0", "1", "2", "3"], ["3", "2", "1", "0"]]
+
+
 @pytest.mark.parametrize("preempt", [True, False])
 def test_only_preemption_saves_incomplete_prefill(preempt: bool):
     prompt = list(range(100))

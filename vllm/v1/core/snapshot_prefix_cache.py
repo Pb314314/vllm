@@ -541,9 +541,13 @@ class SnapshotCache:
         yield from itertools.islice(unseen, limit - len(seen))
 
     def evict(self, num_blocks: int) -> Released:
-        """Evict in policy order until `num_blocks` blocks are released or no
-        candidate is left. The caller decides whether that is enough."""
-        while num_blocks > 0 and (victims := self._victims(num_blocks)):
+        """Choose and evict victims until `num_blocks` blocks are released or
+        nothing is left. The caller only decides whether that is enough."""
+        while num_blocks > 0:
+            victims = self._victims(num_blocks)
+            if not victims:
+                self._last_resort(num_blocks)
+                break
             for victim in victims:
                 if victim.children:
                     num_blocks -= self._drop_state(victim)
@@ -553,7 +557,7 @@ class SnapshotCache:
                     break
         return self._take_released()
 
-    def evict_oldest(self, num_blocks: int) -> Released:
+    def _last_resort(self, num_blocks: int) -> None:
         """Invalidate snapshots holding the oldest idle blocks."""
         held = (b for b in self.pool.iter_cached_idle_blocks() if b.cache_ref_cnt)
         lost = {}
@@ -561,7 +565,6 @@ class SnapshotCache:
             assert block.block_hash is not None
             lost[block.block_id] = (block, block.block_hash)
         self._invalidate(lost)
-        return self._take_released()
 
     def _take_released(self) -> Released:
         released, self._released = self._released, []
