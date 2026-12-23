@@ -75,7 +75,7 @@ class SnapshotCache:
         # Eviction can leave this upper bound loose, never too small.
         self.max_position = 0
         self.eviction = eviction()
-        self.selector = selector(layout)
+        self.selector = selector(layout, self.nodes)
         self.reqs: dict[str, _ReqState] = {}
         self._late_ids = itertools.count()
         # A partial prefix published this step is not ready for copy-on-write.
@@ -597,6 +597,9 @@ class SnapshotCache:
         assert node.state is not None
         state, node.state = node.state, None
         self.eviction.discard(node)
+        node.covered = False
+        if node.parent is not None:
+            node.parent.covered = False
         moved = self._reclaim(state)
         if not node.children and not node.pins:
             moved += self._remove(node)
@@ -632,6 +635,8 @@ class SnapshotCache:
         node.alive = False
         del self.nodes[node.key]
         self.eviction.discard(node)
+        if node.parent is not None:
+            node.parent.covered = False
         return self._reclaim(node.iter_blocks())
 
     def _replace_block(

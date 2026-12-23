@@ -18,6 +18,8 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
     """Check ownership, including reusable free blocks that still have a hash."""
     assert isinstance(cache.eviction, SnapshotLRU)
     candidates = Counter(cache.eviction)
+    for node in cache.nodes.values():
+        assert not node.covered or cache.selector._is_covered(node)
     holds: Counter[int] = Counter()
     g = cache.alignment
     for key, node in cache.nodes.items():

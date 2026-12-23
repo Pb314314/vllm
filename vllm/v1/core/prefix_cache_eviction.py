@@ -178,8 +178,11 @@ class VictimSelector:
     """Choose which snapshots to evict, in the given order. Only reads the tree
     and the blocks."""
 
-    def __init__(self, layout: SnapshotLayout) -> None:
+    def __init__(
+        self, layout: SnapshotLayout, nodes: Mapping[BlockHash, Snapshot]
+    ) -> None:
         self.layout = layout
+        self.nodes = nodes
 
     def candidates(
         self, order: SnapshotLRU, gids: Set[int] | None = None
@@ -198,7 +201,7 @@ class VictimSelector:
             and layout.hybrid
             and short.gids.isdisjoint(layout.state_groups)
         ):
-            yield from self._walk(order, short.gids)
+            yield from self._walk(order, short)
         while victims := self._batch(order, short):
             yield from victims
 
@@ -207,12 +210,14 @@ class VictimSelector:
         as soon as dropping a shared block or a child can make one eligible.
         """
         batch: list[Snapshot] = []
+        layout = self.layout
         num_blocks = short.num_blocks
-        shared = None
-        for node, blocks in self.candidates(order, short.gids):
+        for node in order:
+            if node.covered:
+                continue
             independent = node.parent is None and not node.children
             freed = 0
-            for block in blocks:
+            for block in node.own_blocks(layout, short.gids):
                 if block.ref_cnt:
                     continue
                 if block.cache_ref_cnt == 1:
@@ -221,16 +226,24 @@ class VictimSelector:
                         break
                 else:
                     independent = False
-                    if shared is None:
-                        shared = node
             if freed:
                 batch.append(node)
                 num_blocks -= freed
                 if num_blocks <= 0 or not independent:
                     break
-        if batch or shared is None:
+            elif node.children and layout.composable:
+                node.covered = self._is_covered(node)
+        if batch:
             return batch
-        if not self.layout.composable or self.layout.sub_block or not shared.children:
+        # Nothing frees a block directly, so every idle block here is shared.
+        idle = (
+            node
+            for node, blocks in self.candidates(order, short.gids)
+            if any(not block.ref_cnt for block in blocks)
+        )
+        if (shared := next(idle, None)) is None:
+            return []
+        if not layout.composable or layout.sub_block or not shared.children:
             return [shared]
 
         # No idle block can be freed directly. Each aligned window holds a
@@ -248,20 +261,39 @@ class VictimSelector:
                 break
         return batch
 
-    def _walk(self, order: SnapshotLRU, gids: Set[int]) -> Iterator[Snapshot]:
+    def _is_covered(self, node: Snapshot) -> bool:
+        """Whether one child holds every state block of `node` too."""
+        assert node.state is not None
+        state = {id(block) for block in node.state}
+        children = (self.nodes[key] for key in node.children)
+        return any(state.issubset(map(id, child.state or ())) for child in children)
+
+    def _walk(self, order: SnapshotLRU, short: Shortage) -> Iterator[Snapshot]:
         """Select for a pool without states in one walk. Most snapshots free
         nothing there until their children are gone, so after a victim only its
         nearest ancestor needs another look."""
+        layout, gids = self.layout, short.gids
+        assert gids is not None
+        # A branch can only free a block that it ends inside of.
+        skip_branches = all(layout.block_sizes[g] <= layout.alignment for g in gids)
         passed: set[Snapshot] = set()
-        for candidate in list(order):
+        rest, copied = iter(order), False
+        while (candidate := next(rest, None)) is not None:
             node: Snapshot | None = candidate
             while node is not None and node.alive:
-                if all(
-                    b.ref_cnt or b.cache_ref_cnt > 1
-                    for b in node.own_blocks(self.layout, gids)
-                ):
+                freed = 0
+                if not (skip_branches and node.children):
+                    for block in node.own_blocks(layout, gids):
+                        freed += not block.ref_cnt and block.cache_ref_cnt == 1
+                        if freed >= short.num_blocks:
+                            yield node
+                            return
+                if not freed:
                     passed.add(node)
                     break
+                if not copied:
+                    # The eviction changes the order.
+                    rest, copied = iter(list(rest)), True
                 parent = node.parent
                 yield node
                 while parent is not None and not parent.alive:

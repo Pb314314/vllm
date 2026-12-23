@@ -33,6 +33,7 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
+    KVCacheBlock,
     get_request_block_hasher,
     init_none_hash,
     maybe_convert_block_hash,
@@ -420,12 +421,12 @@ class CountingLRU(SnapshotLRU):
             yield node
 
 
-def test_shared_window_eviction_avoids_repeated_scans():
-    n, width = 64, 8
-    scheduler = _scheduler([_fa_group(), _swa_group(width * BS)], num_blocks=2 * n + 1)
+def _window_chain(
+    scheduler: Scheduler, n: int, width: int
+) -> tuple[Request, list[KVCacheBlock]]:
+    """One finished request with a snapshot after each of its `n` blocks, and
+    its window blocks."""
     cache = _cache(scheduler)
-    policy = CountingLRU()
-    cache.eviction = policy
     pool = cache.pools[0]
     req = _request(list(range(n * BS)))
     fa, swa = pool.get_new_blocks(n), pool.get_new_blocks(n)
@@ -441,6 +442,43 @@ def test_shared_window_eviction_avoids_repeated_scans():
         )
     pool.release_cache_held(cache.finish_request(req.request_id))
     pool.free_blocks([*fa, *swa])
+    return req, swa
+
+
+def test_scan_skips_windows_that_a_child_also_holds(monkeypatch):
+    """In a chain shorter than the window, every window starts at the first
+    block. Only the leaf can free one, so the rest need no second look."""
+    n = 16
+    scheduler = _scheduler([_fa_group(), _swa_group(2 * n * BS)], num_blocks=2 * n + 1)
+    req, _ = _window_chain(scheduler, n, 2 * n)
+    cache = _cache(scheduler)
+    pool = cache.pools[0]
+    nodes = [cache.nodes[key] for key in req.block_hashes]
+    looks = 0
+    own_blocks = Snapshot.own_blocks
+
+    def counted(self, *args):
+        nonlocal looks
+        looks += 1
+        return own_blocks(self, *args)
+
+    monkeypatch.setattr(Snapshot, "own_blocks", counted)
+    for evicted in range(1, 5):
+        pool.release_cache_held(cache.evict(1))
+        assert [node.alive for node in nodes] == [True] * (n - evicted) + [
+            False
+        ] * evicted
+        check_cache(cache, quiescent=True)
+    assert looks <= n + 4
+
+
+def test_shared_window_eviction_avoids_repeated_scans():
+    n, width = 64, 8
+    scheduler = _scheduler([_fa_group(), _swa_group(width * BS)], num_blocks=2 * n + 1)
+    cache = _cache(scheduler)
+    cache.eviction = policy = CountingLRU()
+    pool = cache.pools[0]
+    req, swa = _window_chain(scheduler, n, width)
 
     # Pin the replay checkpoint. The unpinned extension leaf can release
     # two blocks, but then only overlapping internal windows remain.

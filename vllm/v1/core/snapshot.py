@@ -40,6 +40,7 @@ class Snapshot:
         "pins",
         "alive",
         "last_use",
+        "covered",
     )
 
     def __init__(
@@ -66,6 +67,8 @@ class Snapshot:
         self.alive = True
         # Clock value of the last release through it or unpin.
         self.last_use = 0
+        # A child holds this whole window too, so losing the state frees nothing.
+        self.covered = False
         gc_untrack(self)
 
     @classmethod
