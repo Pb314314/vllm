@@ -1,18 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Eviction order for prefix caching. The cache owns eligibility and release."""
+"""Eviction policy for prefix caching: an order over the snapshots, and a choice
+of victims in that order. The cache evicts them and keeps the tree correct."""
 
 from __future__ import annotations
 
 import itertools
+import sys
 from collections import OrderedDict
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Set
 from typing import TYPE_CHECKING, Final
 
-from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 
 if TYPE_CHECKING:
-    from vllm.v1.core.snapshot import Snapshot
+    from vllm.v1.core.snapshot import Snapshot, SnapshotLayout
 
 
 # Sentinel value in `MambaManager._tips` marking a cached tip that has already
@@ -159,3 +161,109 @@ class SupersededLRU(SnapshotLRU):
                 for k, v in tips.items()
                 if (entry := nodes.get(k)) is not None and entry.state is not None
             }
+
+
+class Shortage:
+    """What an allocation still needs. The cache lowers `num_blocks` as it
+    evicts. `gids` are the groups whose blocks count, or None for all."""
+
+    __slots__ = ("num_blocks", "gids")
+
+    def __init__(self, num_blocks: int, gids: Set[int] | None = None) -> None:
+        self.num_blocks = num_blocks
+        self.gids = gids
+
+
+class VictimSelector:
+    """Choose which snapshots to evict, in the given order. Only reads the tree
+    and the blocks."""
+
+    def __init__(self, layout: SnapshotLayout) -> None:
+        self.layout = layout
+
+    def candidates(
+        self, order: SnapshotLRU, gids: Set[int] | None = None
+    ) -> Iterator[tuple[Snapshot, Iterable[KVCacheBlock]]]:
+        """Pair each snapshot with the holds its eviction drops."""
+        for node in order:
+            yield node, node.own_blocks(self.layout, gids)
+
+    def select(self, order: SnapshotLRU, short: Shortage) -> Iterator[Snapshot]:
+        """Yield victims one at a time. The cache evicts each and updates `short`
+        before it asks for the next. Running out means that no snapshot can
+        help."""
+        layout = self.layout
+        if (
+            short.gids is not None
+            and layout.hybrid
+            and short.gids.isdisjoint(layout.state_groups)
+        ):
+            yield from self._walk(order, short.gids)
+        while victims := self._batch(order, short):
+            yield from victims
+
+    def _batch(self, order: SnapshotLRU, short: Shortage) -> list[Snapshot]:
+        """Batch independent victims in order. Reconsider earlier candidates
+        as soon as dropping a shared block or a child can make one eligible.
+        """
+        batch: list[Snapshot] = []
+        num_blocks = short.num_blocks
+        shared = None
+        for node, blocks in self.candidates(order, short.gids):
+            independent = node.parent is None and not node.children
+            freed = 0
+            for block in blocks:
+                if block.ref_cnt:
+                    continue
+                if block.cache_ref_cnt == 1:
+                    freed += 1
+                    if not independent or freed >= num_blocks:
+                        break
+                else:
+                    independent = False
+                    if shared is None:
+                        shared = node
+            if freed:
+                batch.append(node)
+                num_blocks -= freed
+                if num_blocks <= 0 or not independent:
+                    break
+        if batch or shared is None:
+            return batch
+        if not self.layout.composable or self.layout.sub_block or not shared.children:
+            return [shared]
+
+        # No idle block can be freed directly. Each aligned window holds a
+        # block at most once. With k holds, at most k - 1 drops are safe
+        # before we must reconsider a newly unique block in policy order.
+        limit = sys.maxsize
+        for node, blocks in self.candidates(order, short.gids):
+            holds = min((b.cache_ref_cnt for b in blocks if not b.ref_cnt), default=0)
+            if not holds:
+                continue
+            batch.append(node)
+            limit = min(limit, holds - 1)
+            # Removing a leaf can also expose its parent.
+            if not node.children or len(batch) >= limit:
+                break
+        return batch
+
+    def _walk(self, order: SnapshotLRU, gids: Set[int]) -> Iterator[Snapshot]:
+        """Select for a pool without states in one walk. Most snapshots free
+        nothing there until their children are gone, so after a victim only its
+        nearest ancestor needs another look."""
+        passed: set[Snapshot] = set()
+        for candidate in list(order):
+            node: Snapshot | None = candidate
+            while node is not None and node.alive:
+                if all(
+                    b.ref_cnt or b.cache_ref_cnt > 1
+                    for b in node.own_blocks(self.layout, gids)
+                ):
+                    passed.add(node)
+                    break
+                parent = node.parent
+                yield node
+                while parent is not None and not parent.alive:
+                    parent = parent.parent
+                node = parent if parent in passed else None

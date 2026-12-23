@@ -3,6 +3,7 @@
 """Snapshot matching, recovery, eviction and block ownership."""
 
 import gc
+import itertools
 import random
 from collections.abc import Iterator
 from functools import partial
@@ -38,7 +39,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_cache_hit_alignment_tokens,
     resolve_kv_cache_block_sizes,
 )
-from vllm.v1.core.prefix_cache_eviction import SnapshotLRU, SupersededLRU
+from vllm.v1.core.prefix_cache_eviction import Shortage, SnapshotLRU, SupersededLRU
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -402,7 +403,8 @@ def test_batch_eviction_skips_active_blocks_and_stops_at_budget():
     # The oldest snapshot cannot free anything until its reader is done.
     readers = list(roots[0].iter_blocks())
     pool.touch(readers)
-    assert cache._victims(3) == roots[1:3]
+    selected = cache.selector.select(cache.eviction, Shortage(3))
+    assert list(itertools.islice(selected, 2)) == roots[1:3]
     pool.release_cache_held(cache.evict(3))
     assert list(cache.nodes.values()) == [roots[0], roots[3]]
     pool.free_blocks(readers)

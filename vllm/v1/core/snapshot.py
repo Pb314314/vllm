@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Blocks and group requirements for resuming a cached prefix."""
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from itertools import chain
 from math import lcm
 
@@ -13,11 +13,17 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
     KVCacheBlock,
+    get_group_id,
     make_block_hash_with_group_id,
 )
 from vllm.v1.kv_cache_interface import PrefixLookupGroup
 
 CachePartialBlock = Callable[[KVCacheBlock, int, int, int], BlockHashWithGroupId | None]
+
+
+def cached_group_id(block: KVCacheBlock) -> int:
+    assert block.block_hash is not None
+    return get_group_id(block.block_hash)
 
 
 class Snapshot:
@@ -159,6 +165,32 @@ class Snapshot:
             and (not layout.pending_group_ids or self.state is not None)
             and self.blocks[gid][-1] is block
         )
+
+    def tail_group_ids(self, layout: "SnapshotLayout") -> list[int]:
+        """Groups where this snapshot ends inside a block. Children inherit
+        complete KV blocks only. Each has its own tail."""
+        if not layout.sub_block or not layout.pending_group_ids:
+            return []
+        sizes = layout.block_sizes
+        return [gid for gid in layout.kv_group_ids if self.position % sizes[gid]]
+
+    def own_blocks(
+        self, layout: "SnapshotLayout", gids: Set[int] | None = None
+    ) -> Iterable[KVCacheBlock]:
+        """The holds that evicting this snapshot drops, limited to the groups in
+        `gids`. A branch loses its state only, as its children still need its
+        complete KV blocks."""
+        if not self.children:
+            blocks: Iterable[KVCacheBlock] = self.iter_blocks()
+        else:
+            assert self.state is not None
+            if gids is None:
+                return self.state
+            tails = [self.blocks[gid][-1] for gid in self.tail_group_ids(layout)]
+            blocks = (*self.state, *tails)
+        if gids is None:
+            return blocks
+        return (b for b in blocks if cached_group_id(b) in gids)
 
     def chain(self) -> list["Snapshot"]:
         nodes: list[Snapshot] = []
