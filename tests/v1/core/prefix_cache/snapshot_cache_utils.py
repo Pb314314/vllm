@@ -55,13 +55,18 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
                 last = node.blocks[gid][-1]
                 assert last.block_hash is not None
                 assert get_block_hash(last.block_hash) == node.key
-        for gid in cache.layout.tail_groups:
+        for gid, group in cache.layout.tail_groups.items():
+            first, _ = group.get_required_context_block_range(
+                node.position, node.position
+            )
+            draft_start = first * cache.layout.block_sizes[gid]
+            assert not node.blocks[gid] or not cache.hybrid or node.state is not None
             for block in node.blocks[gid]:
                 holds[id(block)] += 1
                 assert block.block_hash is not None
                 assert get_group_id(block.block_hash) == gid
                 assert block.block_hash_num_tokens is not None
-                assert start < block.block_hash_num_tokens <= node.position
+                assert draft_start < block.block_hash_num_tokens <= node.position
         if node.state is not None:
             groups = cache.layout.state_groups.items()
             for (gid, group), window in zip(groups, node.state, strict=True):

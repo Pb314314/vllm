@@ -418,8 +418,9 @@ class SnapshotCache:
                 for block in tails:
                     block.cache_ref_cnt += 1
             node.attach_state(state_blocks)
-        node.add_draft_blocks(self.layout, block_tables)
         if not kv_only:
+            node.hold_draft(self.layout, block_tables)
+            node.covered = False  # it can hold new drafter blocks
             # KV-only tails never raise the bound for local recovery.
             if position > self.max_position:
                 self.max_position = position
@@ -566,7 +567,11 @@ class SnapshotCache:
         self.eviction.discard(node)
         node.covered = False
         self._uncover_neighbors(node)
-        moved = self._reclaim(itertools.chain.from_iterable(state))
+        # Only resuming here reads this drafter window.
+        draft = [node.blocks[gid] for gid in self.layout.tail_groups]
+        moved = self._reclaim(itertools.chain.from_iterable((*state, *draft)))
+        for window in draft:
+            window.clear()
         if not node.children and not node.pins:
             moved += self._remove(node)
         else:

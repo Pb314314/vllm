@@ -149,6 +149,8 @@ LAYOUTS = {
     # The hash block (16) is below the Mamba block: hits inside it.
     "mamba32": lambda: [_fa_group(), _mamba_group(block_size=32)],
     "dflash": lambda: [_fa_group(), _dflash_group()],
+    "swa+dflash": lambda: [_fa_group(), _swa_group(), _dflash_group()],
+    "mamba+dflash": lambda: [_fa_group(), _mamba_group(), _dflash_group()],
     "swa-replay": lambda: [
         _fa_group(),
         _fa_group(name="attn2"),
@@ -668,6 +670,8 @@ def test_covered_snapshots_do_not_change_eviction(event: str):
         *((layout, {}) for layout in ("sparse-swa", "swa+mamba")),
         # Windows at every block overlap the most.
         ("swa", {"retention_interval": None, "num_blocks": 90, "seed": 4}),
+        # A skipped snapshot is committed again with new drafter blocks.
+        ("swa+dflash", {"num_blocks": 60, "seed": 3}),
     ],
 )
 def test_skipping_covered_snapshots_matches_full_scans(
@@ -1335,6 +1339,74 @@ def _hits(scheduler: Scheduler, prompts: list[list[int]]) -> list[int]:
     return [s.num_local_cached_tokens for s in stats if s is not None]
 
 
+@pytest.mark.parametrize(
+    "layout, num_blocks",
+    [("dflash", 100), ("swa+dflash", 140), ("mamba+dflash", 140)],
+)
+def test_old_drafter_blocks_make_room(layout: str, num_blocks: int):
+    """At this cache size, growing conversations hit only half as much as in
+    block mode if superseded snapshots keep their drafter windows."""
+    rng = random.Random(0)
+    turns: list[list[int]] = [[] for _ in range(3)]
+    prompts = []
+    for _ in range(8):
+        for i, history in enumerate(turns):
+            turns[i] = history + [rng.randrange(1000, 9000) for _ in range(80)]
+            prompts.append(turns[i])
+    hits = {}
+    for mode in ("block", "auto"):
+        scheduler = _scheduler(
+            LAYOUTS[layout](),
+            num_blocks=num_blocks,
+            mode=mode,
+            num_speculative_tokens=3,
+        )
+        hits[mode] = sum(_hits(scheduler, prompts))
+    assert hits["auto"] >= hits["block"] > 0
+
+
+@pytest.mark.parametrize("layout", ["dflash", "swa+dflash", "mamba+dflash"])
+def test_a_long_answer_keeps_the_drafter_window_of_its_prompt(layout: str):
+    """Under pressure, sending a prompt again after a long answer hits at least
+    as much as in block mode."""
+    rng = random.Random(0)
+    prompts = [[rng.randrange(1000, 9000) for _ in range(160)] for _ in range(3)] * 3
+    hits = {}
+    for mode in ("block", "auto"):
+        scheduler = _scheduler(
+            LAYOUTS[layout](), num_blocks=100, mode=mode, num_speculative_tokens=3
+        )
+        requests = [_request(prompt, max_tokens=160) for prompt in prompts]
+        stats = [r.prefill_stats for r in requests]
+        for request in requests:
+            _run(scheduler, request)
+        hits[mode] = sum(s.num_local_cached_tokens for s in stats if s is not None)
+    assert hits["auto"] >= hits["block"] > 0
+
+
+@pytest.mark.parametrize("retention_interval", [0, None])
+@pytest.mark.parametrize("layout", ["dflash", "swa+dflash", "mamba+dflash"])
+def test_old_drafter_blocks_stay_cached(layout: str, retention_interval: int | None):
+    """With room to spare, going back to an earlier turn or branching from it
+    hits as in block mode."""
+    first = list(range(1000, 1080))
+    second = first + list(range(3000, 3080))
+    third = second + list(range(5000, 5160))
+    branch = second[:120] + list(range(7000, 7040))
+    prompts = [first, second, third, first, second, branch, third]
+    hits = {}
+    for mode in ("block", "snapshot"):
+        scheduler = _scheduler(
+            LAYOUTS[layout](),
+            num_blocks=1000,
+            mode=mode,
+            num_speculative_tokens=3,
+            retention_interval=retention_interval,
+        )
+        hits[mode] = [_hits(scheduler, [prompt])[0] for prompt in prompts]
+    assert hits["snapshot"] == hits["block"]
+
+
 @pytest.mark.parametrize("dcp", [4, 8])
 @pytest.mark.parametrize("budget", ["block", "sub-block"])
 def test_kimi_hits_at_least_block_mode(dcp: int, budget: str):
@@ -1823,9 +1895,13 @@ def test_sparse_prefill_publishes_both_replay_windows_before_free():
     _run(scheduler)
 
 
+@pytest.mark.parametrize("drafter", [False, True])
 @pytest.mark.parametrize("reuse", ["cold", "replay", "extension"])
-def test_sparse_replay_eviction(reuse: str):
-    scheduler = _scheduler([_fa_group(), _swa_group(2 * BS)], num_blocks=32)
+def test_sparse_replay_eviction(reuse: str, drafter: bool):
+    groups = [_fa_group(), _swa_group(2 * BS)]
+    if drafter:
+        groups.append(_dflash_group())
+    scheduler = _scheduler(groups, num_blocks=32)
     prompt = list(range(8 * BS))
     extension = prompt + [0]
     _run(scheduler, _request(prompt))

@@ -322,7 +322,6 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
                 if self.retention_interval == 0
                 and self.layout.bounded_windows
                 and not cache.sub_block
-                and not self.layout.tail_groups
                 and not self.block_pool.num_hash_lookahead_tokens
                 else 0
             ),
