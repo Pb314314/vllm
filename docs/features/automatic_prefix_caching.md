@@ -132,7 +132,7 @@ With prefix caching enabled, the engine matches and evicts whole snapshots on su
 
 Choose the mode with `--prefix-caching-mode`:
 
-- `auto` (default) uses snapshots for [supported setups](#supported-setups) and block mode otherwise. Block lookup remains the default for full attention alone and for a single full-attention group with other groups rebuilt by replay.
+- `auto` (default) uses snapshots for [supported setups](#supported-setups) and block mode otherwise. Block lookup remains the default when full attention and DFlash or DSpark drafters are the only cached groups. Groups rebuilt by replay are not cached.
 - `block` uses block-level matching and eviction in the local cache. Both modes check that remote loads cover all required cache groups.
 - `snapshot` requires the snapshot index, including on full-attention layouts. Unsupported setups fail at startup.
 
@@ -150,7 +150,7 @@ Without memory pressure, hits usually match block mode. On hybrid and sliding-wi
 | Full attention + sparse sliding-window history | yes |
 | Hybrid full attention + Mamba or Gated DeltaNet (e.g. Qwen3.5, Qwen3-Next) | yes |
 | Full attention + sliding-window or chunked local attention, with or without Mamba (e.g. gpt-oss, Llama 4, MiMo) | yes |
-| Speculative decoding, including DFlash and DSpark drafters | yes |
+| Speculative decoding, including DFlash and DSpark drafters | yes, opt in with `snapshot` if the target has only full attention |
 | Tensor, pipeline and data parallelism | yes |
 | `--prefix-match-unit` and sub-block Mamba checkpoints | yes |
 | Decode context parallelism | yes, except with sliding-window or chunked local attention |
