@@ -150,7 +150,7 @@ class VictimSelector:
         """Return the next snapshots to evict, or none if no eviction helps.
         With `gids`, only blocks of those groups help."""
         layout = self.layout
-        if gids is not None and layout.state_groups.keys().isdisjoint(gids):
+        if gids is not None and all(gid in layout.kv_group_ids for gid in gids):
             return self._select_kv(order, gids)
         covered = []
         victim = None
@@ -229,7 +229,7 @@ class VictimSelector:
         return []
 
     def _is_covered(self, node: Snapshot) -> bool:
-        """Whether the parent and one child together hold every state block of
+        """Whether the parent and one child together hold every window block of
         `node`, so that evicting it alone frees nothing. Windows only move
         forward: the parent holds the start and the child the rest."""
         assert node.state is not None
@@ -255,5 +255,15 @@ class VictimSelector:
                 if older[skip : skip + cut] != window[:cut]:
                     break
             else:
-                return True
+                if self._shares_draft(node, child):
+                    return True
         return False
+
+    def _shares_draft(self, node: Snapshot, child: Snapshot) -> bool:
+        """Whether the parent and `child` hold the drafter windows of `node`."""
+        neighbors = (child,) if node.parent is None else (node.parent, child)
+        for gid in self.layout.tail_groups:
+            shared = {b.block_id for n in neighbors for b in n.blocks[gid]}
+            if any(b.block_id not in shared for b in node.blocks[gid]):
+                return False
+        return True
