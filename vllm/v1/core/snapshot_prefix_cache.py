@@ -420,8 +420,9 @@ class SnapshotCache:
                 for block in tails:
                     block.cache_ref_cnt += 1
             node.attach_state(state_blocks)
-        node.add_draft_blocks(self.layout, block_tables)
         if not kv_only:
+            node.hold_draft(self.layout, block_tables)
+            node.covered = False  # it can hold new drafter blocks
             # KV-only tails never raise the bound for local recovery.
             if position > self.max_position:
                 self.max_position = position
@@ -521,6 +522,8 @@ class SnapshotCache:
         if gids is None:
             gids = self.layout.cacheable_group_ids
         state_ids = [i for i, gid in enumerate(self.layout.state_groups) if gid in gids]
+        draft_ids = [gid for gid in gids if gid in self.layout.tail_groups]
+        kv_ids = [gid for gid in gids if gid in self.layout.kv_group_ids]
         lru = self.eviction.lru
         passed = set()
         lost_children: dict[Snapshot, int] = {}
@@ -532,9 +535,12 @@ class SnapshotCache:
                 if state:
                     for i in reversed(state_ids):
                         yield from reversed(state[i])
+                if state or not self.hybrid:
+                    for gid in reversed(draft_ids):
+                        yield from reversed(node.blocks[gid])
                 if not childless:
                     break
-                for gid in reversed(gids):
+                for gid in reversed(kv_ids):
                     yield from reversed(node.blocks[gid])
                 parent = node.parent
                 if parent is None or parent.pins:
@@ -605,9 +611,13 @@ class SnapshotCache:
         self.eviction.discard(node)
         node.covered = False
         self._uncover_neighbors(node)
+        # Only resuming here reads this drafter window.
+        draft = [node.blocks[gid] for gid in self.layout.tail_groups]
         moved = self._reclaim(
-            itertools.chain.from_iterable(map(reversed, reversed(state)))
+            itertools.chain.from_iterable(map(reversed, reversed((*draft, *state))))
         )
+        for window in draft:
+            window.clear()
         if not node.children and not node.pins:
             moved += self._remove(node)
         else:

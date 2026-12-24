@@ -48,7 +48,8 @@ class Snapshot:
         self.position = position
         # Per KV group, the blocks overlapping `[parent.position, position)`
         # (sub-block hits: the first can be the parent's last). Empty for
-        # window and scratch groups.
+        # window and scratch groups. A drafter group has the cached part of the
+        # window ending at `position`.
         for group in blocks:
             gc_untrack(group)
         self.blocks = gc_untrack(blocks)
@@ -171,18 +172,19 @@ class Snapshot:
         self, layout: "SnapshotLayout", gids: Sequence[int] | None = None
     ) -> Iterable[KVCacheBlock]:
         """The holds that evicting this snapshot drops, or only those of the
-        groups in `gids`. A branch can lose its state, but its children still
-        need its KV. Without `gids`, this leaves out the partial KV that goes
-        with the state."""
+        groups in `gids`. A branch can lose its state and drafter windows, but
+        its children still need its KV. Without `gids`, this leaves out the
+        partial KV that goes with the state."""
         if gids is None:
             if not self.children:
                 return self.iter_blocks()
-            return chain.from_iterable(self.state or ())
+            draft = (self.blocks[gid] for gid in layout.tail_groups)
+            return chain.from_iterable((*(self.state or ()), *draft))
         groups = [self.group_blocks(layout, gid) or [] for gid in gids]
         if self.children:
             tails = layout.partial_kv_groups(self.position)
             for i, gid in enumerate(gids):
-                if gid not in layout.state_groups:
+                if gid in layout.kv_group_ids:
                     groups[i] = groups[i][-1:] if gid in tails else []
         return chain.from_iterable(groups)
 
@@ -212,23 +214,19 @@ class Snapshot:
             start, _ = group.get_required_context_block_range(position, position)
             hit_blocks[gid] = [pools[gid].null_block] * start + window
 
-    def add_draft_blocks(
+    def hold_draft(
         self, layout: "SnapshotLayout", tables: Sequence[Sequence[KVCacheBlock]]
     ) -> None:
-        """Keep newly cached drafter blocks in this segment."""
-        if not layout.tail_groups:
-            return
-        start = self.parent.position if self.parent is not None else 0
-        for gid in layout.tail_groups:
-            bs = layout.block_sizes[gid]
-            held = {b.block_hash for b in self.blocks[gid]}
-            for block in tables[gid][start // bs : self.position // bs]:
-                if (
-                    block.block_hash is not None
-                    and block.block_hash not in held
-                    and not block.cache_ref_cnt
-                ):
-                    self.blocks[gid].append(block)
+        """Hold the cached part of the drafter window that resuming here reads."""
+        for gid, group in layout.tail_groups.items():
+            start, _ = group.get_required_context_block_range(
+                self.position, self.position
+            )
+            window = self.blocks[gid]
+            held = {b.block_hash for b in window}
+            for block in tables[gid][start : self.position // layout.block_sizes[gid]]:
+                if block.block_hash is not None and block.block_hash not in held:
+                    window.append(block)
                     block.cache_ref_cnt += 1
 
     def retain(self, layout: "SnapshotLayout") -> None:
