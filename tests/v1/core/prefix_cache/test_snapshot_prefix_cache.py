@@ -307,12 +307,15 @@ def test_conv_hit_waits_for_writer(layout: str):
     assert _step(scheduler).num_scheduled_tokens == {repeat.request_id: 5}
 
 
-@pytest.mark.parametrize("layout", ["swa", "conv", "swa+mamba"])
-def test_window_layout_keeps_the_decode_crossed_window(layout: str):
-    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=400)
+@pytest.mark.parametrize("layout", ["swa", "conv", "swa+mamba", "mamba"])
+def test_answers_are_kept_as_in_block_mode(layout: str):
     prompt = list(range(40))
-    _run(scheduler, _request(prompt, max_tokens=60))
-    assert _hit(scheduler, prompt + [7] * 60 + list(range(1000, 1030))) == 96
+    hits = []
+    for mode in ("block", "snapshot"):
+        scheduler = _scheduler(LAYOUTS[layout](), num_blocks=400, mode=mode)
+        _run(scheduler, _request(prompt, max_tokens=60))
+        hits.append(_hit(scheduler, prompt + [7] * 60 + list(range(1000, 1030))))
+    assert hits[0] == hits[1] == (96 if layout == "mamba" else 32)
 
 
 def _pop_uncached(scheduler: Scheduler) -> list:
