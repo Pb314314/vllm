@@ -321,7 +321,10 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         else:
             for manager in self.single_type_managers:
                 manager.cache_blocks_on_free(request)
-            self._cache_windows_on_free(request, tables, boundary)
+            # Sliding windows alone keep only prompt windows, as in block mode.
+            # Unused answers would evict prompts that are still needed.
+            if self.layout.pending_group_ids:
+                self._cache_windows_on_free(request, tables, boundary)
             self._commit_snapshots(request, tables, final_length=processed)
             if self._completed_turn(request):
                 completed_turn_hashes = request.block_hashes

@@ -307,12 +307,15 @@ def test_conv_hit_waits_for_writer(layout: str):
     assert _step(scheduler).num_scheduled_tokens == {repeat.request_id: 5}
 
 
-@pytest.mark.parametrize("layout", ["swa", "conv", "swa+mamba"])
-def test_window_layout_keeps_the_decode_crossed_window(layout: str):
+@pytest.mark.parametrize(
+    ("layout", "reused"), [("swa", 32), ("conv", 32), ("swa+mamba", 96)]
+)
+def test_only_recurrent_layouts_save_the_answer(layout: str, reused: int):
+    """Windows alone are reusable up to the prompt, as in block mode."""
     scheduler = _scheduler(LAYOUTS[layout](), num_blocks=400)
     prompt = list(range(40))
     _run(scheduler, _request(prompt, max_tokens=60))
-    assert _hit(scheduler, prompt + [7] * 60 + list(range(1000, 1030))) == 96
+    assert _hit(scheduler, prompt + [7] * 60 + list(range(1000, 1030))) == reused
 
 
 def _pop_uncached(scheduler: Scheduler) -> list:
