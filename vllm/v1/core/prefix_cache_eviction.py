@@ -153,7 +153,7 @@ class VictimSelector:
             if node.children and layout.composable and self._is_covered(node):
                 covered.append(node)
                 continue
-            for block in node.own_blocks():
+            for block in node.own_blocks(layout):
                 if block.cache_ref_cnt == 1 and not block.ref_cnt:
                     victim = node
                     break
@@ -174,7 +174,7 @@ class VictimSelector:
         for node in self.nodes.values():
             if node.pins or (node.children and node.state is None):
                 continue
-            idle = [b.cache_ref_cnt for b in node.own_blocks() if not b.ref_cnt]
+            idle = [b.cache_ref_cnt for b in node.own_blocks(layout) if not b.ref_cnt]
             if not idle:
                 continue
             batch.append(node)
@@ -190,7 +190,7 @@ class VictimSelector:
         return batch
 
     def _is_covered(self, node: Snapshot) -> bool:
-        """Whether the parent and one child together hold every state block of
+        """Whether the parent and one child together hold every window block of
         `node`, so that evicting it alone frees nothing. Windows only move
         forward: the parent holds the start and the child the rest."""
         assert node.state is not None
@@ -216,5 +216,15 @@ class VictimSelector:
                 if older[skip : skip + cut] != window[:cut]:
                     break
             else:
-                return True
+                if self._shares_draft(node, child):
+                    return True
         return False
+
+    def _shares_draft(self, node: Snapshot, child: Snapshot) -> bool:
+        """Whether the parent and `child` hold the drafter windows of `node`."""
+        neighbors = (child,) if node.parent is None else (node.parent, child)
+        for gid in self.layout.tail_groups:
+            shared = {b.block_id for n in neighbors for b in n.blocks[gid]}
+            if any(b.block_id not in shared for b in node.blocks[gid]):
+                return False
+        return True
