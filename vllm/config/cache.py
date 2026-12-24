@@ -311,7 +311,8 @@ class CacheConfig:
     """How the prefix cache is indexed and evicted:
 
     - "auto" (default): use snapshots on supported hybrid layouts. Keep
-      block mode for full-attention layouts and unsupported setups.
+      block mode for full-attention layouts, also with a DFlash or DSpark
+      drafter, and for unsupported setups.
     - "block": opt out of snapshots. Match and evict individual blocks.
     - "snapshot": require a snapshot index, even for full attention alone.
       Match the longest resumable prefix and evict eligible snapshots in
