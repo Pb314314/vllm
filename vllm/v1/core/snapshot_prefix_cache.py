@@ -30,7 +30,12 @@ from vllm.v1.core.snapshot import CachePartialBlock, Snapshot, SnapshotLayout
 
 class _ReqState:
     __slots__ = (
-        "current_snapshot", "cut", "committing", "num_hit", "remote_state", "last_decode"
+        "current_snapshot",
+        "cut",
+        "committing",
+        "num_hit",
+        "remote_state",
+        "last_decode",
     )
 
     def __init__(self, num_hit: int = 0) -> None:

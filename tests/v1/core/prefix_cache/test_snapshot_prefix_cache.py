@@ -315,6 +315,21 @@ def test_window_layout_keeps_the_decode_crossed_window(layout: str):
     assert _hit(scheduler, prompt + [7] * 60 + list(range(1000, 1030))) == 96
 
 
+def test_running_decode_leaves_its_boundary_state_evictable():
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
+    prompt = list(range(40))
+    request = _request(prompt, max_tokens=60)
+    scheduler.add_request(request)
+    for _ in range(30):
+        _step(scheduler)
+    states = scheduler.kv_cache_manager.get_blocks(request.request_id).blocks[1]
+    # Only the live state stays with the request.
+    assert sum(not b.is_null for b in states) == 1
+    assert _hit(scheduler, prompt + [7] * 24 + [9]) == 64
+    _run(scheduler)
+    assert _hit(scheduler, prompt + [7] * 60 + [9]) == 96
+
+
 def _pop_uncached(scheduler: Scheduler) -> list:
     """Hand out every uncached free block, so the next pop needs a victim."""
     pool = scheduler.kv_cache_manager.block_pool

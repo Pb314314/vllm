@@ -2958,7 +2958,7 @@ class MambaManager(SingleTypeKVCacheManager):
             # as soon as it is final (it is held only once processed tokens pass it).
             rid = request.request_id
             idx = self._decode_resume_blocks.get(rid)
-            blocks = self.req_to_blocks.get(rid, ())
+            blocks = self.req_to_blocks.get(rid, [])
             if idx is not None and idx < len(blocks):
                 block = blocks[idx]
                 hashed = len(request.block_hashes) * self.block_pool.hash_block_size
