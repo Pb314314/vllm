@@ -532,12 +532,12 @@ class SnapshotCache:
             state = node.state
             childless = lost_children.get(node, 0) == len(node.children)
             while True:
-                if state:
-                    for i in reversed(state_ids):
-                        yield from reversed(state[i])
                 if state or not self.hybrid:
                     for gid in reversed(draft_ids):
                         yield from reversed(node.blocks[gid])
+                if state:
+                    for i in reversed(state_ids):
+                        yield from reversed(state[i])
                 if not childless:
                     break
                 for gid in reversed(kv_ids):
@@ -562,7 +562,9 @@ class SnapshotCache:
         while num_blocks > 0:
             victims = self.selector.select(self.eviction, gids)
             for victim in victims:
-                if victim.children:
+                if self._owns_draft(victim):
+                    num_blocks -= self._drop_draft(victim)
+                elif victim.children:
                     num_blocks -= self._drop_state(victim)
                 else:
                     num_blocks -= self._remove(victim)
@@ -605,19 +607,36 @@ class SnapshotCache:
             self._released.append(released)
         return len(released)
 
+    def _owns_draft(self, node: Snapshot) -> bool:
+        """Whether releasing the drafter windows of `node` alone frees them. If a
+        neighbor shares them, it would only cost this recovery point."""
+        windows = [node.blocks[gid] for gid in self.layout.tail_groups]
+        return any(windows) and all(
+            b.cache_ref_cnt == 1 for b in itertools.chain.from_iterable(windows)
+        )
+
+    def _drop_draft(self, node: Snapshot) -> int:
+        """Release the drafter windows alone. A request that ends a window later
+        can still resume here."""
+        windows = [node.blocks[gid] for gid in self.layout.tail_groups]
+        moved = self._reclaim(
+            itertools.chain.from_iterable(map(reversed, reversed(windows)))
+        )
+        if any(windows):
+            self._uncover_neighbors(node)
+        for window in windows:
+            window.clear()
+        return moved
+
     def _drop_state(self, node: Snapshot) -> int:
         assert node.state is not None
         state, node.state = node.state, None
         self.eviction.discard(node)
         node.covered = False
         self._uncover_neighbors(node)
-        # Only resuming here reads this drafter window.
-        draft = [node.blocks[gid] for gid in self.layout.tail_groups]
-        moved = self._reclaim(
-            itertools.chain.from_iterable(map(reversed, reversed((*draft, *state))))
+        moved = self._drop_draft(node) + self._reclaim(
+            itertools.chain.from_iterable(map(reversed, reversed(state)))
         )
-        for window in draft:
-            window.clear()
         if not node.children and not node.pins:
             moved += self._remove(node)
         else:
