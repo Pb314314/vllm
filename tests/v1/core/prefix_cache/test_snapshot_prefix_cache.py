@@ -1541,10 +1541,18 @@ def _hits(scheduler: Scheduler, prompts: list[list[int]]) -> list[int]:
 
 
 @pytest.mark.parametrize(
-    "layout, num_blocks",
-    [("dflash", 100), ("swa+dflash", 140), ("mamba+dflash", 140)],
+    "layout, num_blocks, retention_interval",
+    [
+        ("dflash", 100, 0),
+        ("swa+dflash", 140, 0),
+        ("mamba+dflash", 140, 0),
+        # The oldest conversation must lose its drafter window before its state.
+        ("swa+dflash", 140, 64),
+    ],
 )
-def test_old_drafter_blocks_make_room(layout: str, num_blocks: int):
+def test_old_drafter_blocks_make_room(
+    layout: str, num_blocks: int, retention_interval: int
+):
     """At this cache size, growing conversations hit only half as much as in
     block mode if superseded snapshots keep their drafter windows."""
     rng = random.Random(0)
@@ -1561,6 +1569,7 @@ def test_old_drafter_blocks_make_room(layout: str, num_blocks: int):
             num_blocks=num_blocks,
             mode=mode,
             num_speculative_tokens=3,
+            retention_interval=retention_interval,
         )
         hits[mode] = sum(_hits(scheduler, prompts))
     assert hits["auto"] >= hits["block"] > 0
