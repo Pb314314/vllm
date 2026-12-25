@@ -717,7 +717,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 max_hit_size_tokens = min(
                     max_hit_size_tokens, len(offload_keys) * tokens_per_chunk
                 )
-                if req_status.max_load_tokens is not None:
+                # A recurrent state is only valid at the end of its chunk.
+                if (
+                    req_status.max_load_tokens is not None
+                    or group_config.requires_cow_source
+                ):
                     max_hit_size_tokens = round_down(
                         max_hit_size_tokens, tokens_per_chunk
                     )
