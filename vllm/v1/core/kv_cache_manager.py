@@ -370,10 +370,16 @@ class KVCacheManager:
         return self.get_cached_block_id(block_hash, group_id) is not None
 
     def get_block_hash_info(self, block_id: int) -> BlockHashInfo:
-        """Return prefix-cache hash metadata for `block_id`. An evicted block has
-        it only with `BlockPool.keep_evicted_keys`."""
+        """Return prefix-cache hash metadata for `block_id`. An evicted block
+        that was not reused yet still reports its keys."""
         pool = self.block_pool
         block = pool.blocks[block_id]
+        if (
+            block.block_hash is None
+            and pool.evicted_keys
+            and (evicted := pool.evicted_keys.get(block_id))
+        ):
+            return BlockHashInfo(block_id, *evicted)
         aliases = pool.cached_block_hashes_by_block.get(block_id)
         return BlockHashInfo(
             block_id=block_id,
@@ -383,24 +389,11 @@ class KVCacheManager:
         )
 
     def iter_free_block_hashes(self, max_blocks: int) -> Iterator[BlockHashInfo]:
-        """Yield hash metadata for up to `max_blocks` free blocks in eviction order.
-
-        A caller that stores them must set `BlockPool.keep_evicted_keys` first, or
-        evicted blocks come without their hashes.
-        """
+        """Yield hash metadata for up to `max_blocks` free blocks in eviction order."""
         if max_blocks <= 0:
             return
-        pool = self.block_pool
-        aliases = pool.cached_block_hashes_by_block
-        for block in pool.iter_idle_blocks(max_blocks):
-            bid = block.block_id
-            secondary = aliases.get(bid) if aliases else None
-            yield BlockHashInfo(
-                block_id=bid,
-                block_hash=block.block_hash,
-                secondary_hashes=tuple(secondary) if secondary else (),
-                num_tokens=block.block_hash_num_tokens,
-            )
+        for block in self.block_pool.iter_idle_blocks(max_blocks):
+            yield self.get_block_hash_info(block.block_id)
 
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
         """Get (and reset) the prefix cache stats.
@@ -876,13 +869,12 @@ class KVCacheManager:
                     and self.can_load_recurrent_state
                     and not request.resumable
                 )
-                if num_new_computed_tokens or remote_state:
-                    self.snapshot_cache.acquire(
-                        request.request_id,
-                        getattr(new_computed_blocks, "snapshot", None),
-                        num_local_computed_tokens,
-                        remote_prefix=request.block_hashes if remote_state else None,
-                    )
+                self.snapshot_cache.acquire(
+                    request,
+                    getattr(new_computed_blocks, "snapshot", None),
+                    num_local_computed_tokens,
+                    remote_state,
+                )
             # Append the new computed blocks to the request blocks until now to
             # avoid the case where the new blocks cannot be allocated.
             self.coordinator.allocate_new_computed_blocks(
@@ -1150,9 +1142,7 @@ class KVCacheManager:
         """Estimate the number of tokens cached by the request."""
         if self.snapshot_cache is not None:
             # A detached checkpoint need not be in the request's block table.
-            return self.snapshot_cache.committed_length(
-                request.request_id, resumable_only=True
-            )
+            return self.snapshot_cache.committed_length(request.request_id)
         cached_tokens: int | None = None
         for group, manager in zip(
             self.kv_cache_config.kv_cache_groups,
