@@ -1541,10 +1541,20 @@ def _hits(scheduler: Scheduler, prompts: list[list[int]]) -> list[int]:
 
 
 @pytest.mark.parametrize(
-    "layout, num_blocks",
-    [("dflash", 100), ("swa+dflash", 140), ("mamba+dflash", 140)],
+    "layout, num_blocks, retention_interval",
+    [
+        ("dflash", 100, 0),
+        ("swa+dflash", 140, 0),
+        ("mamba+dflash", 140, 0),
+        # The oldest conversation must lose its drafter window before its state.
+        ("swa+dflash", 140, 64),
+        # Neighbors share the windows, so dropping one alone would free little.
+        ("swa+dflash", 140, None),
+    ],
 )
-def test_old_drafter_blocks_make_room(layout: str, num_blocks: int):
+def test_old_drafter_blocks_make_room(
+    layout: str, num_blocks: int, retention_interval: int | None
+):
     """At this cache size, growing conversations hit only half as much as in
     block mode if superseded snapshots keep their drafter windows."""
     rng = random.Random(0)
@@ -1561,9 +1571,26 @@ def test_old_drafter_blocks_make_room(layout: str, num_blocks: int):
             num_blocks=num_blocks,
             mode=mode,
             num_speculative_tokens=3,
+            retention_interval=retention_interval,
         )
         hits[mode] = sum(_hits(scheduler, prompts))
     assert hits["auto"] >= hits["block"] > 0
+
+
+@pytest.mark.parametrize("retention_interval", [0, None])
+@pytest.mark.parametrize("layout", ["swa+dflash", "mamba+dflash"])
+def test_a_short_attention_pool_keeps_the_drafter_windows_of_another(
+    layout: str, retention_interval: int | None
+):
+    """They free nothing there, and an earlier turn still needs its window."""
+    scheduler, pool, _ = _split_pools(
+        layout, 0, 128, 256, retention_interval=retention_interval
+    )
+    for length in (81, 161, 241):
+        _run(scheduler, _request(list(range(length))))
+    pool.free_blocks(pool.get_new_blocks(pool.free_block_queue.num_free_blocks + 5))
+    check_cache(_cache(scheduler), quiescent=True)
+    assert _hit(scheduler, list(range(161))) == 160
 
 
 @pytest.mark.parametrize("layout", ["dflash", "swa+dflash", "mamba+dflash"])

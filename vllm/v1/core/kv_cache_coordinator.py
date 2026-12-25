@@ -1057,8 +1057,7 @@ def get_kv_cache_coordinator(
         if prefix_caching_mode == "auto" and all(
             snapshot_storage(group) in ("prefix", "tail") for group in cached
         ):
-            # Every full-block boundary is already a recovery point. A snapshot
-            # would keep old drafter blocks as long as the target's KV.
+            # Every full-block boundary is already a recovery point.
             logger.info_once("Using block prefix caching for full attention.")
         elif reason := snapshot_layout_error(groups, dcp_world_size):
             if prefix_caching_mode == "snapshot":
