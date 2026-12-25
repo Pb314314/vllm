@@ -515,6 +515,9 @@ class Scheduler(SchedulerInterface):
             and self.kv_cache_manager.mamba_shared_prefix_checkpoint
         )
 
+        # The blocks that each step in flight is the first to fill, for fault
+        # recovery.
+        self.new_block_ids: deque[set[int]] = deque()
         # Counts of non-empty steps scheduled / processed. update_from_output
         # is called once per scheduled step in FIFO order, so these stay in sync.
         self.sched_step_seq = 0
@@ -861,7 +864,7 @@ class Scheduler(SchedulerInterface):
         # For logging.
         scheduled_timestamp = time.monotonic()
 
-        self.kv_cache_manager.new_step_starts()
+        self.new_block_ids.append(self.kv_cache_manager.new_step_starts())
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
@@ -3210,6 +3213,9 @@ class Scheduler(SchedulerInterface):
             stats.iteration_records = model_runner_output.iteration_records
             eco.scheduler_stats = stats
 
+        # Not before, as processing the output can fail, too.
+        if self.new_block_ids:
+            self.new_block_ids.popleft()
         return engine_core_outputs
 
     def _publish_ec_events(self, ec_events: list[ECCacheEvent]) -> None:
