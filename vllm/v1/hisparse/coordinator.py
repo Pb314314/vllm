@@ -108,7 +108,6 @@ class HiSparseCoordinator:
         num_reprefillable_tokens: int,
     ) -> None:
         self.num_reprefillable_tokens = num_reprefillable_tokens
-        # Told when host pages are published, in snapshot mode.
         self.snapshots: HiSparseSnapshotCoordinator | None = None
         groups = kv_cache_config.kv_cache_groups
 
@@ -650,17 +649,12 @@ class HiSparseCoordinator:
             publication.num_computed_tokens,
             state.num_host_synced_prefix_pages * self.host_manager.block_size,
         )
-        num_cached = self.host_manager.num_cached_block
-        num_published = num_cached.get(request_id, 0)
         self.host_manager.publish_blocks(
             publication.request,
             num_tokens,
             retention_interval=publication.retention_interval,
             replay_boundaries=publication.replay_boundaries,
         )
-        if self.snapshots is not None and num_cached.get(request_id, 0) > num_published:
-            start = num_published * self.host_manager.block_size
-            self.snapshots.on_publish(publication.request, start, num_tokens)
         self._record_gpu_copies(request_id, num_tokens)
         if state.num_host_synced_prefix_pages >= publication.num_pages:
             state.pending_publication = None
@@ -980,8 +974,6 @@ class HiSparseCoordinator:
 
     def has_pending_block_frees(self) -> bool:
         """Whether an in-flight transfer will free GPU or host blocks on completion."""
-        if self.pending_transfers and self.snapshots and self.snapshots.has_leases():
-            return True
         return any(
             pending.host_block.ref_cnt == 1
             or (
@@ -1085,37 +1077,23 @@ class HiSparseCoordinator:
             state.num_host_synced_prefix_pages += 1
         # The host group uses full-attention retention. Only sealed pages with
         # completed copies can outlive the request, including on cancellation.
-        num_pages = min(state.num_host_synced_prefix_pages, publication.num_pages)
-        block_size = self.host_manager.block_size
         self.host_manager.block_pool.cache_full_blocks(
             request=publication.request,
             blocks=blocks,
             num_cached_blocks=publication.num_cached_blocks,
-            num_full_blocks=num_pages,
-            block_size=block_size,
+            num_full_blocks=min(
+                state.num_host_synced_prefix_pages, publication.num_pages
+            ),
+            block_size=self.host_manager.block_size,
             kv_cache_group_id=self.host_manager.kv_cache_group_id,
         )
         if self.snapshots is not None:
-            start = publication.num_cached_blocks * block_size
-            self.snapshots.on_publish(
-                publication.request, start, num_pages * block_size
-            )
+            self.snapshots.drop_unwritten(blocks)
         self.host_manager.block_pool.free_blocks(reversed(blocks))
         state.pending_publication = None
 
-    def publishes_after_free(self, request_id: str) -> bool:
-        """Whether a finished request still has pages on their way to the host."""
-        state = self.request_states.get(request_id)
-        return (
-            state is not None
-            and state.pending_publication is not None
-            and state.pending_publication.request.is_finished()
-            and bool(state.in_flight_transfers)
-        )
-
     def free(self, request_id: str) -> None:
         """Detach the request; its host-synced pages stay readable GPU copies."""
-        publishes_later = self.publishes_after_free(request_id)
         self._on_device_requests.discard(request_id)
         self._pending_import_tokens.pop(request_id, None)
         self._import_pages.pop(request_id, None)
@@ -1124,8 +1102,12 @@ class HiSparseCoordinator:
         if state is None:
             return
         publication = state.pending_publication
-        if publishes_later:
-            assert publication is not None and self.host_manager is not None
+        if (
+            publication is not None
+            and publication.request.is_finished()
+            and state.in_flight_transfers
+        ):
+            assert self.host_manager is not None
             publication.deferred_free_host_blocks = self.host_manager.req_to_blocks[
                 request_id
             ][: publication.num_pages]
@@ -1139,6 +1121,11 @@ class HiSparseCoordinator:
             # Preemption can cancel a scheduled forward after its write-backs were
             # planned, so its copies do not prove that the KV was computed.
             state.pending_publication = None
+        if self.snapshots is not None and self.host_manager is not None:
+            pages = self.host_manager.req_to_blocks.get(request_id, [])
+            written_later = state.pending_publication
+            num_kept = written_later.num_pages if written_later else 0
+            self.snapshots.drop_unwritten(pages[num_kept:])
         rows = [
             manager.get_residency_row(request_id) for manager in self.device_managers
         ]
@@ -1207,5 +1194,5 @@ def get_hisparse_coordinator(
     kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
     if isinstance(kv_cache_manager.coordinator, HiSparseSnapshotCoordinator):
         coordinator.snapshots = kv_cache_manager.coordinator
-        coordinator.snapshots.bind_hisparse(coordinator)
+        coordinator.snapshots.bind_host(coordinator.host_manager)
     return coordinator

@@ -29,14 +29,13 @@ def snapshot_storage(group: KVCacheGroup) -> SnapshotStorage | None:
 
 def snapshot_layout_error(groups: Sequence[KVCacheGroup]) -> str | None:
     """Check compatibility before constructing a pool or any group manager."""
-    can_resume, kinds = False, set()
+    can_resume = False
     for group in groups:
         if not group.prefix_cacheable:
             continue
         storage = snapshot_storage(group)
         if storage is None:
             return f"{group.manager_cls.__name__} groups"
-        kinds.add(storage)
         # A position between two chunks needs no blocks, so its snapshot would
         # hold none and never be evicted.
         can_resume |= storage != "tail" and not issubclass(
@@ -44,11 +43,6 @@ def snapshot_layout_error(groups: Sequence[KVCacheGroup]) -> str | None:
         )
     if not can_resume:
         return "models without full-attention, sliding-window or Mamba layers"
-    if any(group.host_resident for group in groups):
-        if "checkpoint" not in kinds:
-            return "HiSparse on models without recurrent layers"
-        if len(kinds) > 2:
-            return "HiSparse with sliding-window or drafter groups"
     return None
 
 
@@ -215,12 +209,9 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             end = round_down(processed, self.scheduler_block_size)
             if end > cache.committed_length(request):
                 cache.commit(request, end, self.get_blocks(rid), kv_only=True)
-        self._end_request(request)
+        cache.finish_request(request, completed_turn)
         tables = [m.pop_blocks_for_free(rid) for m in self.single_type_managers]
         if self.layout.tail_groups:
             # Drafter blocks age with the attention blocks next to them.
             return self._order_blocks_for_free(tables)
         return list(chain.from_iterable(reversed(trim_null_head(t)) for t in tables))
-
-    def _end_request(self, request: Request) -> None:
-        self.snapshot_cache.finish_request(request, self._completed_turn(request))
