@@ -22,7 +22,7 @@ import itertools
 import sys
 from bisect import bisect_left
 from collections import OrderedDict, defaultdict
-from collections.abc import Container, Iterable, Iterator, Mapping, Sequence, Set
+from collections.abc import Container, Iterable, Mapping, Sequence, Set
 from functools import partial
 
 from vllm.utils.gc_utils import gc_untrack, untracked_list
@@ -188,7 +188,7 @@ class SnapshotCache:
         assert upper.parent is not None
         # It takes the place of `node` there.
         upper.parent.children.pop()
-        upper.start, upper.need, upper.last_use = node.start, node.need, node.last_use
+        upper.start, upper.need = node.start, node.need
         upper.resumable = True
         node.key = self._key_at(node, position + layout.alignment)
         node.parent = upper
@@ -447,13 +447,9 @@ class SnapshotCache:
         # A connector can supply the state that a KV-only tail lacks.
         is_tail = request in self.remote_state and not old.children
         if old.resumable or (is_tail and any(old.blocks)):
-            queue = bool(self.layout.state_groups) or not old.children
-            if node is not None and old in self.eviction.lru:
-                # The request left it behind before, so it keeps its age. A scan can
-                # have taken it out of `leaves`.
-                self.eviction.restore_order(old)
-            else:
-                self.eviction.add(old, queue)
+            # If the request left it behind before, it keeps its age.
+            if node is None or old not in self.eviction.lru:
+                self.eviction.add(old)
             if node is not None:
                 # It is further down the same path, so `old` goes first.
                 self.eviction.touch(node)
@@ -734,54 +730,28 @@ class SnapshotCache:
         used before it."""
         # With several pools, a snapshot frees more than `pool` needs.
         keep_keys = len(self.pool_gids) > 1
-        victims: list[Snapshot] = []
-        if self.layout.ranges:
-            if self._evict_end(pool, num_blocks):
+        gids = self.pool_gids[pool]
+        state_gids = [gid for gid in gids if gid in self.layout.state_groups]
+        node = self.eviction.select(gids, state_gids)
+        if node not in self.eviction.deprioritized:
+            held = (node.blocks[gid] for gid in gids) if node else ()
+            blocks = itertools.chain.from_iterable(held)
+            if self._evict_drafts(pool, num_blocks, blocks):
                 return
-        else:
-            gids = self.pool_gids[pool]
-            victims = self.eviction.select(self, gids)
-            groups = (v.blocks[gid] for v in victims[:1] for gid in gids)
-            blocks = itertools.chain.from_iterable(groups)
-            is_superseded = victims and victims[0] in self.eviction.deprioritized
-            if not is_superseded and self._evict_drafts(pool, num_blocks, blocks):
-                return
-        if victims:
-            enough = pool.free_block_queue.num_free_blocks + num_blocks
-            for victim in victims:
-                if victim.alive:
-                    self._drop(victim, keep_keys)
-                if pool.free_block_queue.num_free_blocks >= enough:
-                    break
+        if node is not None:
+            if self.layout.ranges:
+                step, sizes = self.layout.alignment, self.layout.block_sizes
+                num_per_step = sum(step // sizes[g] for g in gids if node.blocks[g])
+                num_steps = cdiv(num_blocks, num_per_step)
+                self._trim(node, node.position - num_steps * step)
+            else:
+                self._drop(node, keep_keys)
             return
         # Requests pin the rest. Give up those with the oldest idle blocks.
         oldest = itertools.islice(pool.iter_cached_idle_blocks(), num_blocks)
         lost = {block.block_id for block in oldest}
         assert lost, "idle blocks out of sync with the cache's holds"
         self.invalidate(pool, lost, keep_keys)
-
-    def _evict_end(self, pool: BlockPool, num_blocks: int) -> bool:
-        """Free blocks from the end of the next range that has idle ones, or the
-        drafter blocks used before them."""
-        layout = self.layout
-        gids = [g for g in self.pool_gids[pool] if g in layout.kv_group_ids]
-        last: list[KVCacheBlock] = []
-        for node in self.eviction:
-            for gid in gids:
-                # A store can still read the last blocks. Those before are idle.
-                idle = (b for b in reversed(node.blocks[gid]) if not b.ref_cnt)
-                last += itertools.islice(idle, 1)
-            if last:
-                break
-        if self._evict_drafts(pool, num_blocks, last):
-            return True
-        if not last:
-            return False
-        end = max(block.block_hash_num_tokens or 0 for block in last)
-        step = layout.alignment
-        num_per_step = sum(step // layout.block_sizes[gid] for gid in gids)
-        self._trim(node, step * (cdiv(end, step) - cdiv(num_blocks, num_per_step)))
-        return True
 
     def note_idle(self, pool: BlockPool, blocks: Iterable[KVCacheBlock]) -> None:
         """Remember when `blocks` went idle, in this order."""
@@ -831,80 +801,6 @@ class SnapshotCache:
         for pool, released in idle.items():
             pool.release_cache_held(released, keep_keys)
 
-    def _needed_below(self, node: Snapshot) -> Sequence[int]:
-        """Per group, the first block index that the snapshots below need."""
-        needs = [self.nodes[key].need for key in node.children]
-        if len(needs) == 1:
-            return needs[0]
-        return [*map(min, zip(self.layout.no_need, *needs))]
-
-    def _kept(self, node: Snapshot, gid: int, needed: int) -> tuple[int, int]:
-        """The slice of its blocks from index `needed` on. The snapshots below
-        never need its partial tail."""
-        start = node.start[gid]
-        end = node.position // self.layout.block_sizes[gid]
-        return max(min(needed, end) - start, 0), max(end - start, 0)
-
-    def spare(self, node: Snapshot, gids: Iterable[int]) -> Iterator[KVCacheBlock]:
-        """The blocks of the groups in `gids` that only this snapshot needs."""
-        if not node.children and not node.pins:
-            for gid in gids:
-                yield from node.blocks[gid]
-            return
-        if not (self.layout.sub_block and node.resumable):
-            gids = [gid for gid in gids if node.blocks[gid]]
-            # Mostly the first child needs all of it.
-            for key in node.children:
-                need = self.nodes[key].need
-                gids = [gid for gid in gids if need[gid] > node.start[gid]]
-                if not gids:
-                    return
-        needed = self._needed_below(node)
-        for gid in gids:
-            first, stop = self._kept(node, gid, needed[gid])
-            yield from node.blocks[gid][:first]
-            yield from node.blocks[gid][stop:]
-
-    def last_users(self, node: Snapshot, gids: Iterable[int]) -> list[Snapshot]:
-        """The snapshots that need the first window block of `node`, unless one of
-        them stays: it was used after `node`, is in use, or has several branches."""
-
-        def stays(user: Snapshot) -> bool:
-            return bool(
-                user.pins
-                or len(user.children) > 1
-                or (user.resumable and user.last_use > node.last_use)
-            )
-
-        for gid in self.layout.state_groups:
-            first = min(node.need[gid], node.start[gid])
-            if (
-                gid not in gids
-                or first >= node.position // self.layout.block_sizes[gid]
-                # Mostly the next snapshot of the same request needs it, too.
-                or any(
-                    child.need[gid] <= first and stays(child)
-                    for child in map(self.nodes.__getitem__, node.children)
-                )
-            ):
-                continue
-            holder = node
-            while holder.start[gid] > first and holder.parent is not None:
-                holder = holder.parent
-            block = holder.blocks[gid][first - holder.start[gid]]
-            if block.ref_cnt or block.cache_ref_cnt > 1:
-                continue
-            users = [node, holder] if holder is not node else [node]
-            for user in users:
-                if stays(user):
-                    break
-                children = map(self.nodes.__getitem__, user.children)
-                users += [c for c in children if c.need[gid] <= first and c is not node]
-            else:
-                # The newest last, as eviction stops once it has enough.
-                return users[1:] + users[:1]
-        return []
-
     def _drop(
         self,
         node: Snapshot,
@@ -913,20 +809,22 @@ class SnapshotCache:
     ) -> None:
         """Stop resuming at `node`. Its only child takes over what it still
         needs. Without a child nothing needs it, unless a request extends it."""
-        state_groups = self.layout.state_groups
         while node.position:
             self.eviction.discard(node)
             old_need = node.need
             unused = not node.children and not node.pins
             spare = node.blocks
             if not unused:
-                needed = self._needed_below(node)
+                # The first block index that the snapshots below need, per group.
+                needs = (self.nodes[key].need for key in node.children)
+                needed = [*map(min, zip(self.layout.no_need, *needs))]
                 start, need = list(node.start), list(old_need)
                 spare = []
                 for gid, blocks in enumerate(node.blocks):
-                    first = stop = 0
-                    if blocks:
-                        first, stop = self._kept(node, gid, needed[gid])
+                    # They never need its partial tail.
+                    size = self.layout.block_sizes[gid]
+                    stop = max(node.position // size - start[gid], 0)
+                    first = min(max(needed[gid] - start[gid], 0), stop)
                     spare.append(blocks[:first] + blocks[stop:])
                     del blocks[stop:], blocks[:first]
                     start[gid] += first
@@ -947,16 +845,14 @@ class SnapshotCache:
             groups = self.layout.prefix_group_ids
             self._release({g: spare[g] for g in groups if spare[g]}, keep_keys)
             if parent in dropped_next:
-                # Until then, do not search its place in the LRU order or go
-                # through its other children for each one that goes.
+                # Until then, do not go through its other children for each one that
+                # goes.
                 return
             if parent.resumable:
-                if state_groups or not parent.children:
-                    self.eviction.restore_order(parent)
                 return
             if len(parent.children) > 1 and all(
                 old_need[gid] > min(parent.need[gid], parent.start[gid])
-                for gid in state_groups
+                for gid in self.layout.state_groups
             ):
                 # Another child needs all that it keeps.
                 return
@@ -976,9 +872,6 @@ class SnapshotCache:
         assert parent.parent is not None
         node.parent = parent.parent
         node.parent.children.append(node.key)
-        if node.resumable:
-            # It can free what only `parent` still needed.
-            self.eviction.restore_order(node)
 
     def rehome(self, block: KVCacheBlock, copy: KVCacheBlock) -> None:
         """Move the cache holds to a copy. The request keeps the source."""

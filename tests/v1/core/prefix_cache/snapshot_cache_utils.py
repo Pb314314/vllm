@@ -65,16 +65,12 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
             assert num_queued == 1
             assert not node.pins or layout.saves_newer_states
             assert node.resumable or not node.children
-            if not (node.children or node.pins):
-                assert node in cache.eviction.leaves
-        elif not node.pins:
-            assert not list(cache.spare(node, layout.prefix_group_ids))
+        else:
+            assert node.pins or not node.resumable
     assert not candidates, "a candidate is not in the tree"
     assert set(in_ranges.values()) <= {1}, "two nodes have the same prefix"
     assert roots == set(cache.roots.values())
     assert all(root.key == key for key, root in cache.roots.items())
-    uses = [node.last_use for node in cache.eviction.lru]
-    assert uses == sorted(uses), "LRU out of recency order"
     if not layout.pending_group_ids:
         assert not cache.eviction.deprioritized
     for pool in dict.fromkeys(cache.pools):

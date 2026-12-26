@@ -4,7 +4,7 @@
 
 import gc
 import random
-from collections import Counter, OrderedDict
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from functools import partial
@@ -1063,25 +1063,6 @@ class _CountingLRU(SnapshotLRU):
     """Counts the snapshots looked at to find victims."""
 
     visits = 0
-    num_queued = 0
-
-    def __init__(self) -> None:
-        super().__init__()
-        policy = self
-
-        class Leaves(OrderedDict[Snapshot, None]):
-            def __iter__(self) -> Iterator[Snapshot]:
-                for node in super().__iter__():
-                    policy.visits += 1
-                    yield node
-
-        self.leaves = Leaves()
-
-    def restore_order(self, node: Snapshot) -> None:
-        self.num_queued += 1
-        visits = self.visits
-        super().restore_order(node)
-        self.visits = visits
 
     def __iter__(self) -> Iterator[Snapshot]:
         for node in super().__iter__():
@@ -1912,10 +1893,8 @@ def test_cache_under_pressure(layout, dcp, match_unit):
         if held and rng.random() < 0.1:
             manager.evict_blocks(set(rng.choices(held, k=rng.randrange(1, 4))))
         for node in cache.nodes.values():
-            if not (node.resumable or node.pins):
-                # It stays only for what the snapshots below need.
-                spare = cache.spare(node, cache.layout.prefix_group_ids)
-                assert node.children and not any(spare)
+            # It stays only for the snapshots below.
+            assert node.resumable or node.pins or node.children
 
 
 @pytest.mark.parametrize("extended", [False, True])
