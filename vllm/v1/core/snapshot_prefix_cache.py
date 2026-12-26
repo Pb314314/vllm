@@ -907,6 +907,11 @@ class SnapshotCache:
             return heapq.merge(*groups, key=lambda b: -(b.block_hash_num_tokens or 0))
         return itertools.chain.from_iterable(groups)
 
+    def make_room(self, pool: BlockPool, num_blocks: int) -> None:
+        """Evict until `pool` can allocate `num_blocks`."""
+        while (short := num_blocks - pool.free_block_queue.num_free_blocks) > 0:
+            self.evict(pool, short)
+
     def evict(self, pool: BlockPool, num_blocks: int) -> None:
         """Evict the next snapshot that frees blocks of `pool`, or the drafter blocks
         used before it."""
@@ -937,7 +942,7 @@ class SnapshotCache:
             for victim in victims:
                 if victim.alive:
                     self._drop(victim, keep_keys)
-                if pool.num_missing_blocks(enough) <= 0:
+                if pool.free_block_queue.num_free_blocks >= enough:
                     break
             return
         if self._hold_used_blocks(pool):
@@ -1273,12 +1278,7 @@ class SnapshotCache:
     def clear(self) -> None:
         for node in self.nodes.values():
             node.alive = False
-        self.nodes.clear()
-        self.roots.clear()
-        self.eviction.clear()
-        self.idle_drafts.clear()
-        self.pending_loads.clear()
-        self.loads.clear()
-        self.uncomputed.clear()
-        self.tips.clear()
-        self.resumed.clear()
+        by_request = (self.tips, self.resumed, self.loads, self.uncomputed)
+        shared = (self.nodes, self.roots, self.idle_drafts, self.pending_loads)
+        for entries in (*shared, *by_request, self.eviction):
+            entries.clear()

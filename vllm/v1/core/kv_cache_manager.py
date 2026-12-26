@@ -66,6 +66,9 @@ class KVCacheBlocks:
     - an empty tuple for requests without KVCacheBlock
       (a precomputed KVCacheBlocks is in KVCacheManager to avoid GC overhead)
     """
+    snapshot: "Snapshot | None" = None
+    """Of a hit in snapshot mode: the snapshot at its end, or below it if a
+    connector brings the state."""
 
     def __add__(self, other: "KVCacheBlocks") -> "KVCacheBlocks":
         """Adds two KVCacheBlocks instances."""
@@ -165,15 +168,6 @@ class KVCacheBlocks:
     def new_empty(self) -> "KVCacheBlocks":
         """Creates a new KVCacheBlocks instance with no blocks."""
         return KVCacheBlocks(tuple(() for _ in range(len(self.blocks))))
-
-
-@dataclass
-class SnapshotHit(KVCacheBlocks):
-    """A hit and the snapshot at its end, or below it if a connector brings the
-    state. A connector can also shorten the blocks before the request acquires
-    them."""
-
-    snapshot: "Snapshot | None"
 
 
 class BlockHashInfo(NamedTuple):
@@ -456,7 +450,7 @@ class KVCacheManager:
         blocks, snapshot, num_tokens, extra = self.snapshot_cache.match(*args)
         if not num_tokens:
             return self.empty_kv_cache_blocks, 0, extra
-        return SnapshotHit(blocks, snapshot), num_tokens, extra
+        return KVCacheBlocks(blocks, snapshot), num_tokens, extra
 
     def get_num_cached_tokens(self, request: Request) -> int:
         """How many of a request's tokens are already in the prefix cache."""
@@ -620,8 +614,7 @@ class KVCacheManager:
         if self.snapshot_cache is not None:
             if num_local <= num_tokens:
                 return local, num_tokens, boundary, False
-            hit = SnapshotHit(computed, getattr(local, "snapshot", None))
-            return hit, num_local, 0, True
+            return KVCacheBlocks(computed, local.snapshot), num_local, 0, True
         blocks = self.create_kv_cache_blocks(computed)
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
@@ -885,7 +878,7 @@ class KVCacheManager:
                 )
                 self.snapshot_cache.acquire(
                     request,
-                    getattr(new_computed_blocks, "snapshot", None),
+                    new_computed_blocks and new_computed_blocks.snapshot,
                     num_local_computed_tokens,
                     remote_state,
                     num_external_computed_tokens > 0 and not delay_cache_blocks,
@@ -1239,8 +1232,8 @@ class KVCacheManager:
             else:
                 assert num_blocks <= len(group_blocks)
             truncated.append(list(group_blocks[:num_blocks]))
-        if isinstance(blocks, SnapshotHit):
-            return SnapshotHit(tuple(truncated), blocks.snapshot)
+        if blocks.snapshot is not None:
+            return KVCacheBlocks(tuple(truncated), blocks.snapshot)
         return self.create_kv_cache_blocks(tuple(truncated))
 
     def take_new_block_ids(self) -> list[int]:

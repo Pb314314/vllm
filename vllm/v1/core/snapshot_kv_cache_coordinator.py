@@ -7,7 +7,6 @@ from collections.abc import Iterable, Sequence
 from itertools import chain
 
 from vllm.utils.math_utils import round_down
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, trim_null_head
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -95,18 +94,12 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         for gid in self.layout.cacheable_group_ids:
             pool = pools[gid]
             pool.prefix_cache = cache
-            pool.make_room = self._make_room
             cache.pool_gids.setdefault(pool, []).append(gid)
             # LMCache's lazy offload follows the links of the free queue to find the
             # blocks to store. Lead them on to the idle blocks that the cache holds.
             # TODO: drop once lmcache uses `KVCacheManager.iter_free_block_hashes`.
             tail = pool.free_block_queue.fake_free_list_tail
             tail.next_free_block = pool.cached_idle_queue.fake_free_list_head
-
-    def _make_room(self, pool: BlockPool, num_blocks: int) -> None:
-        """The pool knows when it has enough, the cache what to evict."""
-        while (short := pool.num_missing_blocks(num_blocks)) > 0:
-            self.snapshot_cache.evict(pool, short)
 
     def reset_prefix_cache(self) -> bool:
         """Snapshots span pools, so reset either all of them or none."""

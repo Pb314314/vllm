@@ -206,8 +206,6 @@ class BlockPool:
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
 
         self.prefix_cache: SnapshotCache | None = None
-        # Evicts from the prefix cache until so many blocks can be allocated.
-        self.make_room: Callable[[BlockPool, int], None] | None = None
         # Idle blocks the prefix cache holds, stored ones first, then as they went idle:
         # counted as free, linked through the free-queue slots.
         self.cached_idle_queue = FreeKVCacheBlockQueue([])
@@ -825,8 +823,8 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
         if num_blocks > self.free_block_queue.num_free_blocks:
-            assert self.make_room is not None
-            self.make_room(self, num_blocks)
+            assert self.prefix_cache is not None
+            self.prefix_cache.make_room(self, num_blocks)
 
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
 
@@ -1134,11 +1132,6 @@ class BlockPool:
             self.free_block_queue.num_free_blocks
             + self.cached_idle_queue.num_free_blocks
         )
-
-    def num_missing_blocks(self, num_blocks: int) -> int:
-        """How many blocks the prefix cache must release before `num_blocks`
-        can be allocated. Not positive when the pool has enough."""
-        return num_blocks - self.free_block_queue.num_free_blocks
 
     def get_num_uncached_free_blocks(self, limit: int) -> int:
         """Count, up to `limit`, the leading uncached free blocks that
