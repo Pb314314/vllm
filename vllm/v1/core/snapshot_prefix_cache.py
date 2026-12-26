@@ -20,7 +20,7 @@ block.
 
 import itertools
 import sys
-from bisect import bisect_left, bisect_right, insort
+from bisect import bisect_left
 from collections import OrderedDict, defaultdict
 from collections.abc import Container, Iterable, Iterator, Mapping, Sequence, Set
 from functools import partial
@@ -118,20 +118,14 @@ class SnapshotCache:
         if not layout.kv_group_ids:
             # Only cached attention bounds the positions of snapshots.
             end = round_down(limit, layout.alignment)
-        positions: list[int] = []
-        if end and (root := self.roots.get(layout.key(block_hashes, layout.alignment))):
-            positions = root.positions
-        i = bisect_right(positions, end)
-        while i:
-            i -= 1
-            position = positions[i]
+        if end and layout.key(block_hashes, layout.alignment) not in self.roots:
+            end = 0
+        for position in range(end, 0, -layout.alignment):
             node = self.nodes.get(layout.key(block_hashes, position))
             if node is None or not node.resumable:
                 continue
             drafts = self._draft_windows(block_hashes, position, num_request_tokens)
             if isinstance(drafts, int):
-                # Every snapshot from there on needs the missing block, too.
-                i = bisect_left(positions, drafts)
                 continue
             blocks = self.restore(node, layout.prefix_group_ids)
             for gid, window in drafts.items():
@@ -504,10 +498,6 @@ class SnapshotCache:
             if node is None:
                 parent = parent or self._root(request)
                 node = self.nodes[key] = Snapshot(key, parent, position)
-                root = parent.root or parent
-                if not root.num_at[position]:
-                    insort(root.positions, position)
-                root.num_at[position] += 1
             old = node.blocks
             blocks, start, need = found
             node.load = self._pending_load(request)
@@ -991,18 +981,11 @@ class SnapshotCache:
             if len(node.children) < 2 and not node.pins:
                 node.alive = False
                 del self.nodes[node.key]
-                root = node.root
-                assert root is not None
-                if root.positions:
-                    root.num_at[node.position] -= 1
-                    if not root.num_at[node.position]:
-                        i = bisect_left(root.positions, node.position)
-                        del root.positions[i], root.num_at[node.position]
                 parent.children.remove(node.key)
                 for key in node.children:
                     self._absorb(self.nodes[key], node)
-                if not root.children:
-                    del self.roots[root.key]
+                if not (parent.position or parent.children):
+                    del self.roots[parent.key]
             groups = self.layout.prefix_group_ids
             self._release({g: spare[g] for g in groups if spare[g]}, keep_keys)
             if parent in dropped_next:

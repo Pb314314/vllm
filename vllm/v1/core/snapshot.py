@@ -3,17 +3,13 @@
 """Blocks and group requirements for resuming a cached prefix."""
 
 import sys
-from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Any, Final
+from typing import Any
 
 from vllm.utils.gc_utils import gc_untrack, untracked_list
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 from vllm.v1.kv_cache_interface import PrefixLookupGroup
-
-_NO_POSITIONS: Final[list[int]] = []
-_NO_COUNTS: Final[Counter[int]] = Counter()
 
 
 class Snapshot:
@@ -23,9 +19,6 @@ class Snapshot:
 
     __slots__ = (
         "key",
-        "root",
-        "positions",
-        "num_at",
         "parent",
         "position",
         "blocks",
@@ -50,12 +43,6 @@ class Snapshot:
         # The request's block hash at `position`. With `SnapshotLayout.ranges`, that at
         # the first boundary after the parent, which stays when `position` moves.
         self.key = key
-        # The node at position 0 above it.
-        self.root: Snapshot | None = parent and (parent.root or parent)
-        # Of a root: where the nodes below are, in order, and how many are there. Not
-        # for ranges.
-        self.positions: list[int] = _NO_POSITIONS if parent else untracked_list()
-        self.num_at: Counter[int] = _NO_COUNTS if parent else gc_untrack(Counter())
         self.parent = parent
         if parent is not None:
             parent.children.append(key)
