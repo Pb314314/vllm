@@ -193,8 +193,8 @@ class BlockPool:
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
 
         self.prefix_cache: SnapshotCache | None = None
-        # Idle blocks the prefix cache holds, stored ones first, then as they went idle:
-        # counted as free, linked through the free-queue slots.
+        # Idle blocks that the prefix cache holds. They count as free. Stored ones come
+        # first, then the others in the order they went idle.
         self.cached_idle_queue = FreeKVCacheBlockQueue([])
         # Set by connectors that read block keys to store them: remember the keys
         # (primary, secondary) and tokens of evicted blocks until they are reused.
@@ -326,7 +326,7 @@ class BlockPool:
             request.block_hashes, self.hash_block_size, block_size
         )
 
-        new_block_hashes = block_hashes[num_cached_blocks:num_full_blocks]
+        new_block_hashes = block_hashes[num_cached_blocks:]
         new_hashes: list[ExternalBlockHash] | None = (
             [] if self.enable_kv_cache_events else None
         )
@@ -354,9 +354,11 @@ class BlockPool:
                 )
                 removed_hashes = self._remove_cached_block_hashes(blk, rekey=True)
                 self._emit_block_removed_events(removed_hashes)
-            # Both a fresh block and a promoted tail now have no primary key.
-            blk.set_block_hash(block_hash_with_group_id, num_hash_tokens)
-            self.cached_block_hash_to_block.insert(block_hash_with_group_id, blk)
+            self._insert_block_hash(
+                block_hash_with_group_id,
+                blk,
+                num_tokens=num_hash_tokens,
+            )
             if is_draft:
                 # No snapshot holds it.
                 blk.cache_ref_cnt = 1

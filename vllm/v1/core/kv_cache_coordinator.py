@@ -27,7 +27,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
-    PrefixLookupGroup,
     get_reusable_prefix_length,
     prefix_lookup_groups,
 )
@@ -852,20 +851,34 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         while True:
             curr_hit_length = hit_length
 
-            for group in self.attention_groups:
+            for manager_config, block_size, group_ids in self.attention_groups:
+                manager_cls = manager_config.manager_cls
+                first_group_id = group_ids[0]
+                cached_blocks = hit_blocks_by_group[first_group_id]
                 if (
-                    issubclass(group.manager_cls, FullAttentionManager)
-                    and hit_blocks_by_group[group.group_ids[0]] is not None
+                    issubclass(manager_cls, FullAttentionManager)
+                    and cached_blocks is not None
                 ):
                     # Full attention is downward-closed: we only need to look
                     # up cached blocks once; on subsequent iterations just trim
                     # to the (reduced) current hit length.
                     continue
 
-                hit_blocks, curr_hit_length = self._find_group_hit(
-                    group, block_hashes, curr_hit_length, num_request_tokens
+                hit_blocks, _new_hit_length = manager_cls.find_longest_cache_hit(
+                    block_hashes=block_hashes,
+                    max_length=curr_hit_length,
+                    kv_cache_group_ids=group_ids,
+                    block_pool=self.single_type_managers[first_group_id].block_pool,
+                    block_size=block_size,
+                    manager_config=manager_config,
+                    alignment_tokens=self._cache_hit_alignment_tokens,
+                    dcp_world_size=self.single_type_managers[
+                        first_group_id
+                    ].dcp_world_size,
+                    num_request_tokens=num_request_tokens,
                 )
-                for group_id, blocks in zip(group.group_ids, hit_blocks):
+                curr_hit_length = _new_hit_length
+                for group_id, blocks in zip(group_ids, hit_blocks):
                     hit_blocks_by_group[group_id] = blocks
 
                 longest_hit_length = max(longest_hit_length, curr_hit_length)
@@ -918,27 +931,6 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         )
         return cache_hit_blocks, hit_length, num_uncached_common_prefix_tokens
 
-    def _find_group_hit(
-        self,
-        group: PrefixLookupGroup,
-        block_hashes: list[BlockHash],
-        max_length: int,
-        num_request_tokens: int,
-    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
-        """The longest hit of the groups in `group`, regardless of the others."""
-        manager = self.single_type_managers[group.group_ids[0]]
-        return group.manager_cls.find_longest_cache_hit(
-            block_hashes=block_hashes,
-            max_length=max_length,
-            kv_cache_group_ids=group.group_ids,
-            block_pool=manager.block_pool,
-            block_size=group.block_size,
-            manager_config=group.manager_config,
-            alignment_tokens=self._cache_hit_alignment_tokens,
-            dcp_world_size=manager.dcp_world_size,
-            num_request_tokens=num_request_tokens,
-        )
-
     def find_longest_cache_hit_per_group(
         self,
         block_hashes: list[BlockHash],
@@ -961,11 +953,21 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         hit_blocks: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
         hit_lengths: list[int] = [0] * num_groups
 
-        for group in self.attention_groups:
-            blocks, group_hit = self._find_group_hit(
-                group, block_hashes, max_cache_hit_length, num_request_tokens
+        for manager_config, block_size, group_ids in self.attention_groups:
+            manager_cls = manager_config.manager_cls
+            manager = self.single_type_managers[group_ids[0]]
+            blocks, group_hit = manager_cls.find_longest_cache_hit(
+                block_hashes=block_hashes,
+                max_length=max_cache_hit_length,
+                kv_cache_group_ids=group_ids,
+                block_pool=manager.block_pool,
+                block_size=block_size,
+                manager_config=manager_config,
+                alignment_tokens=self._cache_hit_alignment_tokens,
+                dcp_world_size=manager.dcp_world_size,
+                num_request_tokens=num_request_tokens,
             )
-            for gid, blks in zip(group.group_ids, blocks):
+            for gid, blks in zip(group_ids, blocks):
                 hit_blocks[gid] = blks
                 hit_lengths[gid] = group_hit
 

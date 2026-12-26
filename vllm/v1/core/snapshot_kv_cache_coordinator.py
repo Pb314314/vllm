@@ -8,7 +8,7 @@ from itertools import chain
 
 from vllm.utils.math_utils import round_down
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
-from vllm.v1.core.kv_cache_utils import KVCacheBlock, trim_null_head
+from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock, trim_null_head
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     SingleTypeKVCacheManager,
@@ -21,7 +21,8 @@ from vllm.v1.request import Request, RequestStatus
 
 
 def snapshot_storage(group: KVCacheGroup) -> SnapshotStorage | None:
-    """A derived manager may have different retention or allocation rules."""
+    """How the group's manager stores snapshots. None if a derived class does not
+    say, as its retention or allocation can differ."""
     cls = group.manager_cls
     return cls.snapshot_storage if "snapshot_storage" in vars(cls) else None
 
@@ -107,6 +108,18 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             if pool.get_num_free_blocks() != pool.num_gpu_blocks - 1:
                 return pool.reset_prefix_cache()  # Fails and logs why.
         return super().reset_prefix_cache()
+
+    def find_longest_cache_hit(
+        self,
+        block_hashes: list[BlockHash],
+        max_cache_hit_length: int,
+        num_request_tokens: int | None = None,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+        if num_request_tokens is None:
+            num_request_tokens = max_cache_hit_length + 1
+        return self.snapshot_cache.match(
+            block_hashes, max_cache_hit_length, num_request_tokens
+        )
 
     def _record_checkpoint(
         self, request_id: str, gid: int, position: int, block: KVCacheBlock

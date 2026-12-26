@@ -4171,13 +4171,13 @@ class Scheduler(SchedulerInterface):
         """Whether the KV connector's load for `request` restores every DSV41
         SWA bounded-replay group, as a P/D transfer of the request's own blocks
         does; a prefix-cache store holds no window."""
-        if not self.prefix_replay_group_ids:
-            return False
         assert self.connector is not None
         loaded_groups = self.connector.get_loaded_kv_cache_group_ids_for_prefix(
             request, end_token
         )
-        return set(self.prefix_replay_group_ids).issubset(loaded_groups)
+        return bool(self.prefix_replay_group_ids) and set(
+            self.prefix_replay_group_ids
+        ).issubset(loaded_groups)
 
     def _mark_prefix_replay(
         self, request: Request, num_hit_tokens: int, window_loaded: bool

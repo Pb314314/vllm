@@ -3105,10 +3105,7 @@ class MambaManager(SingleTypeKVCacheManager):
             kv_cache_group_id=self.kv_cache_group_id,
             block_size=self.block_size,
         )
-        if partial_hash is not None and (
-            self.on_checkpoint is None
-            or block_idx >= self.num_cached_block.get(request.request_id, 0)
-        ):
+        if partial_hash is not None:
             self._record_tip(request.request_id, source_block)
         if partial_hash is not None and num_tokens % self.block_size:
             self._partial_hit_reqs[request.request_id] = (block_idx, source_block)

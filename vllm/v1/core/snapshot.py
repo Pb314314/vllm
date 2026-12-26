@@ -48,7 +48,8 @@ class Snapshot:
         if parent is not None:
             parent.children.append(key)
         self.position = position
-        # Per KV and state group, consecutive blocks that end at `position`.
+        # Per KV and state group, consecutive blocks. They end at `position` while the
+        # snapshot is resumable.
         self.blocks: list[list[KVCacheBlock]] = []
         # Per group, the index of its first block, and of the first block needed
         # from the parent's chain.

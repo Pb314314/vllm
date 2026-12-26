@@ -94,9 +94,9 @@ class SnapshotCache:
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int,
-    ) -> tuple[tuple[list[KVCacheBlock], ...], Snapshot | None, int, int]:
-        """Return block tables, their snapshot, reusable tokens and the extra
-        shared prefix, without pinning or refreshing any snapshot."""
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+        """Return block tables, reusable tokens and the extra shared prefix, without
+        pinning or refreshing any snapshot."""
         layout = self.layout
         limit = min(max_cache_hit_length, len(block_hashes) * layout.hash_block_size)
         if layout.ranges:
@@ -112,26 +112,34 @@ class SnapshotCache:
                 blocks = self.restore(node, layout.kv_group_ids, end)
                 for gid, window in drafts.items():
                     blocks[gid] = window
-            return tuple(blocks), node, end, shared - end
+            return tuple(blocks), end, shared - end
         end = round_down(self._shared_end(block_hashes, limit), layout.alignment)
         shared = self._last_fork(block_hashes, end, limit)
         if not layout.kv_group_ids:
             # Only cached attention bounds the positions of snapshots.
             end = round_down(limit, layout.alignment)
-        if end and layout.key(block_hashes, layout.alignment) not in self.roots:
-            end = 0
-        for position in range(end, 0, -layout.alignment):
-            node = self.nodes.get(layout.key(block_hashes, position))
-            if node is None or not node.resumable:
-                continue
+        while node := self._last_snapshot(block_hashes, end):
+            position = node.position
+            end = position - layout.alignment
             drafts = self._draft_windows(block_hashes, position, num_request_tokens)
             if isinstance(drafts, int):
                 continue
             blocks = self.restore(node, layout.prefix_group_ids)
             for gid, window in drafts.items():
                 blocks[gid] = window
-            return tuple(blocks), node, position, max(shared - position, 0)
-        return tuple([] for _ in layout.block_sizes), None, 0, shared
+            return tuple(blocks), position, max(shared - position, 0)
+        return tuple([] for _ in layout.block_sizes), 0, shared
+
+    def _last_snapshot(self, hashes: Sequence[BlockHash], end: int) -> Snapshot | None:
+        """The last snapshot of this prefix up to `end` that a request can resume."""
+        key, step = self.layout.key, self.layout.alignment
+        if end < step or key(hashes, step) not in self.roots:
+            return None
+        for position in range(round_down(end, step), 0, -step):
+            node = self.nodes.get(key(hashes, position))
+            if node is not None and node.resumable:
+                return node
+        return None
 
     def _last_fork(self, hashes: Sequence[BlockHash], start: int, end: int) -> int:
         """The last known fork of this prompt in `(start, end]`, or `start`."""
@@ -263,8 +271,8 @@ class SnapshotCache:
             node.blocks[gid] += blocks
 
     def _shared_end(self, hashes: Sequence[BlockHash], limit: int) -> int:
-        """How much of the prefix one full-attention group has cached. Without
-        any, at least how much the first other group has."""
+        """How much of the prefix one full-attention group has cached. Without any, an
+        end of what the first other group has."""
         layout = self.layout
         gid = layout.prefix_group_ids[0]
         size = layout.block_sizes[gid]
@@ -338,18 +346,25 @@ class SnapshotCache:
     def acquire(
         self,
         request: Request,
-        node: Snapshot | None,
         num_local_tokens: int,
+        num_tokens: int,
         remote_state: bool = False,
         sync_load: bool = False,
         is_load: bool = False,
     ) -> None:
-        """Pin the hit that the scheduler accepted. If a connector continues it
-        (`is_load`), admission did not count its states, so do not hold them."""
+        """Pin the last snapshot of the hit that the scheduler accepted: the first
+        `num_local_tokens`, or `num_tokens` with a load. If a connector continues it
+        (`is_load`), admission did not count its states, so do not hold them. With
+        `remote_state` it brings the recurrent states. A `sync_load` can still fail
+        after its blocks are cached."""
         layout = self.layout
-        if layout.ranges and node is not None:
+        node: Snapshot | None
+        if layout.ranges:
             node, end = self._find(request.block_hashes, num_local_tokens)
             node = self._split(node, end) if node else None
+        else:
+            end = min(num_tokens, len(request.block_hashes) * layout.hash_block_size)
+            node = self._last_snapshot(request.block_hashes, end)
         if (
             remote_state
             and layout.kv_group_ids
@@ -521,9 +536,6 @@ class SnapshotCache:
             self._release(dict(enumerate(old)))
             if inherits:
                 self._inherit(node, parent)
-            if not parent.resumable:
-                # It can have less to keep now.
-                self._drop(parent)
             if layout.sub_block and not kv_only:
                 for gid in layout.kv_group_ids:
                     size = layout.block_sizes[gid]
@@ -579,8 +591,6 @@ class SnapshotCache:
                     start[g] = end
                     self._release({g: stale})
             child.start, child.need = tuple(start), tuple(need)
-            if not (child.resumable or child.children or any(child.blocks)):
-                self._drop(child)
 
     def _collect(
         self,
@@ -766,8 +776,10 @@ class SnapshotCache:
             blocks, first = node.blocks[gid], node.start[gid]
             stop = first + len(blocks)
             num_full = node.position // self.layout.block_sizes[gid]
+            max_holds = sys.maxsize
             if node.children and stop > num_full:
-                first = stop - 1  # They never need its partial tail.
+                # They never need its partial tail, but can hold the block, too.
+                first, max_holds = stop - 1, 1
             elif node.children:
                 if gid not in self.layout.state_groups:
                     continue  # They inherit its attention KV.
@@ -782,7 +794,7 @@ class SnapshotCache:
                 while holder.start[gid] > i and holder.parent is not None:
                     holder = holder.parent
                 block = holder.blocks[gid][i - holder.start[gid]]
-                if not block.ref_cnt:
+                if not block.ref_cnt and block.cache_ref_cnt <= max_holds:
                     return None
                 in_use.append(block)
         return in_use

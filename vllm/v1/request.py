@@ -345,7 +345,7 @@ class Request:
 
     @property
     def num_processed_tokens(self) -> int:
-        """Conservative local progress excluding outstanding steps, even stale ones."""
+        """Computed tokens without those of steps in flight, even stale ones."""
         return max(0, self.num_computed_tokens - self.num_in_flight_tokens)
 
     @property
