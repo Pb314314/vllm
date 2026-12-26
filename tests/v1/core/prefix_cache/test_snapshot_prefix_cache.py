@@ -291,9 +291,9 @@ def test_a_state_that_comes_back_holds_the_attention_in_use(in_use: bool):
 
 @pytest.mark.parametrize("in_use", [False, True])
 @pytest.mark.parametrize("layout", ["fa", "fa2", "mamba", "conv", "kimi", "swa+mamba"])
-def test_lazy_stores_see_blocks_in_the_order_they_are_reused(layout: str, in_use: bool):
-    """A small window must show the blocks that go next, also after a store held them
-    to copy them. What is left of a conversation must still form a prefix."""
+def test_lazy_stores_see_every_block_before_its_reuse(layout: str, in_use: bool):
+    """A small window must show the first blocks of the full scan, also after a store
+    held them to copy them. What is left of a conversation must still form a prefix."""
     scheduler = _scheduler(layout, 200)
 
     def prompt(start: int, num_tokens: int) -> list[int]:
