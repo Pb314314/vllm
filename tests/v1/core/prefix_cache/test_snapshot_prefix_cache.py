@@ -2061,8 +2061,7 @@ def test_remote_state_cannot_replace_missing_window():
         # A snapshot between two chunks holds no block, so nothing evicts it.
         (LAYOUTS["chunked"][1:], "without full-attention"),
         ([_group(SinkFullAttentionManager, sink_len=BS)], "SinkFullAttentionManager"),
-        ([FA, HOST], "HiSparse on models without recurrent layers"),
-        ([FA, MAMBA, DFLASH, HOST], "HiSparse with sliding-window or drafter groups"),
+        *((layout, None) for layout in ([HOST, FA], [HOST, FA, MAMBA, DFLASH])),
     ],
 )
 def test_layout_selects_the_mode(layout, problem, monkeypatch):

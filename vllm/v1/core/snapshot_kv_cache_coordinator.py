@@ -28,14 +28,13 @@ def snapshot_storage(group: KVCacheGroup) -> SnapshotStorage | None:
 
 def snapshot_layout_error(groups: Sequence[KVCacheGroup]) -> str | None:
     """Check compatibility before constructing a pool or any group manager."""
-    can_resume, kinds = False, set()
+    can_resume = False
     for group in groups:
         if not group.prefix_cacheable:
             continue
         storage = snapshot_storage(group)
         if storage is None:
             return f"{group.manager_cls.__name__} groups"
-        kinds.add(storage)
         # A position between two chunks needs no blocks, so its snapshot would
         # hold none and never be evicted.
         can_resume |= storage != "tail" and not issubclass(
@@ -43,11 +42,6 @@ def snapshot_layout_error(groups: Sequence[KVCacheGroup]) -> str | None:
         )
     if not can_resume:
         return "models without full-attention, sliding-window or Mamba layers"
-    if any(group.host_resident for group in groups):
-        if "checkpoint" not in kinds:
-            return "HiSparse on models without recurrent layers"
-        if len(kinds) > 2:
-            return "HiSparse with sliding-window or drafter groups"
     return None
 
 

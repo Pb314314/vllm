@@ -5,7 +5,11 @@
 from collections import Counter, defaultdict
 
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_utils import get_group_id, make_block_hash_with_group_id
+from vllm.v1.core.kv_cache_utils import (
+    get_block_hash,
+    get_group_id,
+    make_block_hash_with_group_id,
+)
 from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
 
 
@@ -35,17 +39,26 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
                 # Prompts can share smaller blocks without sharing a boundary.
                 step = layout.alignment // size
                 in_ranges.update(
-                    b.block_hash for b in node.blocks[gid][step - 1 :: step]
+                    b.block_hash
+                    for b in node.blocks[gid][step - 1 :: step]
+                    if b.block_hash is not None
                 )
         assert not any(node.blocks[gid] for gid in layout.tail_groups)
         for gid in layout.prefix_group_ids:
             for block in node.blocks[gid]:
                 holds[id(block)] += 1
+                if gid == cache.host_gid and block.block_hash is None:
+                    assert block.ref_cnt, "nobody writes this host page"
+                    continue
                 assert get_group_id(block.block_hash) == gid
             size = layout.block_sizes[gid]
             for i, block in enumerate(node.blocks[gid], node.start[gid] + 1):
+                if gid == cache.host_gid and block.block_hash is None:
+                    continue
                 if i * size <= node.position:
                     assert block.block_hash_num_tokens == i * size
+                    if i * size == node.position and not layout.ranges:
+                        assert get_block_hash(block.block_hash) == node.key
                 else:
                     tail = make_block_hash_with_group_id(node.key, gid)
                     assert tail in cache.pools[gid].block_keys(block)
@@ -57,6 +70,8 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
                 assert all(b.is_null == (i < needed) for i, b in enumerate(table))
                 full = table[needed : node.position // size]
                 for i, block in enumerate(full, needed + 1):
+                    if gid == cache.host_gid and block.block_hash is None:
+                        continue
                     assert block.block_hash_num_tokens == i * size
         # Without a request, only forks and KV-only tails are not resumable.
         assert node.resumable or node.pins or len(node.children) != 1

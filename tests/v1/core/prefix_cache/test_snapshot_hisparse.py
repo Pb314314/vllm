@@ -24,7 +24,9 @@ from tests.v1.core.utils import (
     create_scheduler,
     mamba_layer,
     new_kv_cache_group,
+    new_kv_cache_spec,
     new_mamba_spec,
+    sliding_window_layer,
 )
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
@@ -39,6 +41,7 @@ from vllm.v1.core.kv_cache_utils import (
     make_block_hash_with_group_id,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 from vllm.v1.hisparse.snapshot import HiSparseSnapshotCoordinator
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -65,7 +68,7 @@ class Engine:
         gpu: int,
         host: int,
         delay: int,
-        mamba: bool = True,
+        layers: str = "mamba",
         detached: bool = False,
         mixed: bool = False,
         max_num_batched_tokens: int = 64,
@@ -99,7 +102,16 @@ class Engine:
                 enable_kv_transfer=False,
                 role=groups[1].role,
             )
-        if mamba:
+        attention = new_kv_cache_spec(block_size=BS)
+        if "swa" in layers:
+            layer = sliding_window_layer(attention, sliding_window=20)
+            groups.append(new_kv_cache_group(["w"], layer))
+        if "dflash" in layers:
+            layer = DFlashSlidingWindowManager.layer_config(
+                attention, sliding_window=20, num_speculative_tokens=3
+            )
+            groups.append(new_kv_cache_group(["d"], layer))
+        if "mamba" in layers:
             layer = mamba_layer(
                 new_mamba_spec(block_size=2 * BS if mixed else BS),
                 enable_prefix_caching=True,
@@ -207,13 +219,13 @@ class Engine:
 
     def check_idle(self) -> None:
         check_cache(self.cache, quiescent=True)
-        assert not self.coordinator._leases and not self.coordinator._publishing
         for pool in (self.manager.block_pool, self.host_pool):
             assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
 
 
-def _reuse_all_free_blocks(pool: BlockPool) -> None:
-    pool.free_blocks(pool.get_new_blocks(pool.get_num_free_blocks()))
+def _reuse_all_free_blocks(pool: BlockPool, evict: bool = True) -> None:
+    num = pool.get_num_free_blocks() if evict else pool.free_block_queue.num_free_blocks
+    pool.free_blocks(pool.get_new_blocks(num))
 
 
 def _prompts(seed: int, num: int = 24) -> list[list[int]]:
@@ -257,10 +269,9 @@ def test_snapshot_waits_for_its_attention_kv(
     engine.step()
     for _ in range(delay):
         assert engine.hit(prompt) == 0
-        _reuse_all_free_blocks(engine.manager.block_pool)
+        _reuse_all_free_blocks(engine.manager.block_pool, evict=False)
         engine.step()
     assert engine.hit(prompt) == pages * BS
-    assert not engine.coordinator._leases, "still held after its KV is published"
     engine.run()
     engine.check_idle()
 
@@ -393,6 +404,36 @@ def test_next_turn_resumes_inside_an_indexer_block(delay: int):
     engine.check_idle()
 
 
+@pytest.mark.parametrize("layers", ["", "swa", "mamba"])
+def test_no_hit_on_pages_that_only_another_request_has_written(layers: str):
+    """A later request can get the key for the same page first, while the page in the
+    snapshot is still being written."""
+    engine = Engine("snapshot", gpu=400, host=400, delay=2, layers=layers)
+    prompt = list(range(2 * BS + 1))
+    engine.add(prompt + [5000] * BS, max_tokens=20)
+    engine.step()
+    engine.add(prompt[: BS + 1], max_tokens=20)
+    for _ in range(6):
+        engine.step()
+        engine.hit(prompt)  # Checks the keys of the pages.
+    assert engine.hit(prompt) >= BS
+    engine.run()
+    engine.check_idle()
+
+
+def test_unwritten_pages_do_not_count_as_equal():
+    """Two prompts part after 3 pages and run side by side. When both have a snapshot,
+    just the shared pages are written. The host copy of these can serve both
+    snapshots, but the pages after them, which no hash tells apart yet, cannot."""
+    engine = Engine("snapshot", gpu=400, host=400, delay=3, mixed=True)
+    engine.scheduler.scheduler_config.long_prefill_token_threshold = BS
+    shared = list(range(3 * BS))
+    prompts = [shared + [i] * (3 * BS + 1) for i in (1000, 2000)]
+    engine.run(*prompts)
+    assert [engine.hit(prompt) for prompt in prompts] == [6 * BS] * 2
+    engine.check_idle()
+
+
 def test_freed_request_id_can_be_reused():
     """The first request still waits for a write-back when the second one starts with
     the same ID. Neither may build on the prefix that the other resumed from."""
@@ -402,7 +443,7 @@ def test_freed_request_id_can_be_reused():
     engine.run(second[: 3 * BS + 1])
     engine.add(first, rid="same")
     engine.finish()
-    assert engine.coordinator._publishing
+    assert engine.hit(first) < 6 * BS
     engine.add(second, max_tokens=30, rid="same")
     engine.run()
     assert engine.hit(first) == engine.hit(second) == 6 * BS
@@ -433,16 +474,37 @@ def test_interrupted_request_leaves_nothing_behind(status: RequestStatus):
     request = engine.add(prompt, max_tokens=5)
     engine.step()
     engine.step()
-    assert engine.coordinator._leases
+    held = [page for page in engine.host_pool.blocks if page.cache_ref_cnt]
+    assert any(page.block_hash is None for page in held)
     if status == RequestStatus.PREEMPTED:
         engine.scheduler.running.remove(request)
         engine.scheduler._preempt_request(request, 0.0)
-        assert not engine.coordinator._leases and not engine.coordinator._publishing
+        check_cache(engine.cache)
     else:
         engine.scheduler.finish_requests(request.request_id, status)
-        assert engine.coordinator._publishing
+        check_cache(engine.cache)
     engine.run()
     assert engine.hit(prompt) == 4 * BS
+    engine.check_idle()
+
+
+@pytest.mark.parametrize("layers", ["mamba", "swa", "swa+mamba", "dflash+mamba"])
+def test_preemption_leaves_the_prefix_to_others_that_computed_it(layers: str):
+    """The first request is preempted before its host pages are written. The second
+    has pages of its own for the same prefix, so its snapshots must survive."""
+    engine = Engine("snapshot", gpu=400, host=400, delay=4, layers=layers)
+    prompt = list(range(3 * BS + 1))
+    first = engine.add(prompt, max_tokens=30)
+    engine.step()
+    second = engine.add(prompt + [5] * 2 * BS, max_tokens=30)
+    engine.step()
+    engine.step()
+    engine.scheduler.running.remove(first)
+    engine.scheduler._preempt_request(first, 0.0)
+    engine.scheduler.finish_requests(first.request_id, RequestStatus.FINISHED_ABORTED)
+    engine.run()
+    assert engine.hit(prompt) == 3 * BS
+    assert engine.hit([*second.all_token_ids, 0]) >= 5 * BS
     engine.check_idle()
 
 
@@ -521,7 +583,30 @@ def test_pressure_leaks_nothing(
     assert engine.manager.reset_prefix_cache()
 
 
-@pytest.mark.parametrize("mamba", [True, False])
-def test_uses_snapshots_only_with_recurrent_layers(mamba: bool):
-    engine = Engine("snapshot", gpu=128, host=64, delay=0, mamba=mamba)
-    assert isinstance(engine.coordinator, HiSparseSnapshotCoordinator) == mamba
+LAYERS = ("", "swa", "dflash", "swa+dflash", "swa+mamba", "dflash+mamba")
+
+
+@pytest.mark.parametrize("layers", LAYERS)
+@pytest.mark.parametrize("delay", [0, 3])
+def test_other_layers_hit_as_in_block_mode(layers: str, delay: int):
+    snapshot, block = (
+        Engine(mode, gpu=4000, host=2000, delay=delay, layers=layers)
+        for mode in ("snapshot", "block")
+    )
+    assert isinstance(snapshot.coordinator, HiSparseSnapshotCoordinator)
+    for prompt in _prompts(0):
+        assert snapshot.hit(prompt) == block.hit(prompt)
+        for engine in (snapshot, block):
+            engine.run(prompt, max_tokens=20)
+    snapshot.check_idle()
+
+
+@pytest.mark.parametrize(("gpu", "host"), [(48, 400), (400, 20)])
+@pytest.mark.parametrize("layers", LAYERS)
+def test_other_layers_leak_nothing(layers: str, gpu: int, host: int):
+    engine = Engine("snapshot", gpu=gpu, host=host, delay=2, layers=layers)
+    prompts = _prompts(0)
+    for i in range(0, len(prompts), 3):
+        engine.run(*prompts[i : i + 3], max_tokens=60)
+    engine.check_idle()
+    assert engine.manager.reset_prefix_cache()

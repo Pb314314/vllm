@@ -70,6 +70,9 @@ class SnapshotCache:
         # Pinned nodes at position 0, by the key of the first boundary below.
         self.roots: dict[BlockHash, Snapshot] = {}
         self.eviction = SnapshotLRU()
+        # The group whose blocks get their key only once they are written: HiSparse
+        # copies its attention KV to the host.
+        self.host_gid: int | None = None
         # The deepest node on each request's path, which the request pins.
         self.tips: dict[Request, Snapshot] = {}
         # Requests whose recurrent states a connector supplies.
@@ -108,6 +111,9 @@ class SnapshotCache:
         limit = min(max_cache_hit_length, len(block_hashes) * layout.hash_block_size)
         if layout.ranges:
             node, shared = self._find(block_hashes, limit)
+            if node is not None:
+                written = self._num_written(node, shared)
+                node, shared = self._find(block_hashes, written, node)
             end = shared
             drafts = self._draft_windows(block_hashes, end, num_request_tokens)
             while isinstance(drafts, int):
@@ -135,6 +141,8 @@ class SnapshotCache:
             node = self.nodes.get(layout.key(block_hashes, position))
             if node is None or not node.resumable:
                 continue
+            if self._num_written(node, position) < position:
+                continue
             drafts = self._draft_windows(block_hashes, position, num_request_tokens)
             if isinstance(drafts, int):
                 # Every snapshot from there on needs the missing block, too.
@@ -145,6 +153,16 @@ class SnapshotCache:
                 blocks[gid] = window
             return tuple(blocks), node, position, max(shared - position, 0)
         return tuple([] for _ in layout.block_sizes), None, 0, shared
+
+    def _num_written(self, node: Snapshot, end: int) -> int:
+        """How much of the prefix up to `end` has its HiSparse host pages written."""
+        if (gid := self.host_gid) is not None:
+            for n in node.chain():
+                for i, page in enumerate(n.blocks[gid], n.start[gid]):
+                    if page.block_hash is None:
+                        end = min(end, i * self.layout.block_sizes[gid])
+                        break
+        return end
 
     def _last_fork(self, hashes: Sequence[BlockHash], start: int, end: int) -> int:
         """The last known fork of this prompt in `(start, end]`, or `start`."""
@@ -186,7 +204,8 @@ class SnapshotCache:
         return (node if end else None), end
 
     def _key_at(self, node: Snapshot, position: int) -> BlockHash:
-        gid = self.layout.kv_group_ids[0]
+        # HiSparse's host group comes first and can still lack keys.
+        gid = self.layout.kv_group_ids[-1]
         i = position // self.layout.block_sizes[gid] - 1 - node.start[gid]
         name = node.blocks[gid][i].block_hash
         assert name is not None
@@ -259,6 +278,8 @@ class SnapshotCache:
         if start >= end:
             return
         for gid, blocks in new.items():
+            if gid == self.host_gid:
+                continue
             ends = range(start + sizes[gid], end + 1, sizes[gid])
             # A block that lost its key can only have one for a boundary inside it.
             if any(b.block_hash_num_tokens != e for b, e in zip(blocks, ends)):
@@ -600,7 +621,9 @@ class SnapshotCache:
             if skip == len(blocks):
                 continue
             name = blocks[skip].block_hash
-            assert name is not None
+            if name is None:
+                # A host page that is not written yet.
+                continue
             pool = self.pools[gid]
             old = pool.cached_block_hash_to_block.get_held_block(name)
             if old is None or old is blocks[skip]:
@@ -616,7 +639,9 @@ class SnapshotCache:
                     continue
                 stale = []
                 for i, block in zip(range(first - start, stop), blocks[skip:]):
-                    if theirs[i].block_hash != block.block_hash:
+                    if block.block_hash is None or (
+                        theirs[i].block_hash != block.block_hash
+                    ):
                         break
                     stale.append(theirs[i])
                     theirs[i] = block
@@ -778,6 +803,8 @@ class SnapshotCache:
                             held = copies.get_one_block(key)
                         if held is not None and (not found or held.cache_ref_cnt > 1):
                             found, block = True, held
+                    if gid == self.host_gid and not block.is_null:
+                        found = True
                 if not found:
                     # Later windows start after the missing block.
                     return end + layout.window_reach.get(gid, sys.maxsize)

@@ -154,8 +154,7 @@ Without memory pressure, hits usually match block mode. Under pressure the two m
 | Prefill context parallelism | yes |
 | Decode context parallelism | yes. Neither mode supports it for a target with sliding-window or chunked local attention |
 | KV connectors | yes, except with a DFlash-family drafter (DFlash, DFlash2, DSpark, DSpine, XPress, LiLiCorr) |
-| HiSparse on models with recurrent layers | yes, except with sliding-window groups or a DFlash-family drafter |
-| HiSparse on models without recurrent layers | no |
+| HiSparse | yes, except with a DFlash-family drafter |
 | Attention with learned sink tokens (openPangu) or a reference window (R-SWA), and models with only chunked local attention | no |
 
 ## Example workloads

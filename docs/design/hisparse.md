@@ -293,22 +293,21 @@ the shorter prefix they share.
 
 ## Snapshot prefix caching
 
-On models with recurrent layers, HiSparse uses
+HiSparse uses
 [snapshot mode](../features/automatic_prefix_caching.md#snapshot-mode) by
 default, within the
 [limits of KV connectors](../features/automatic_prefix_caching.md#supported-setups).
-A snapshot then spans both pools: main KV in the host pool, indexer KV and recurrent
-states in the GPU pool:
+A snapshot then spans both pools: main KV in the host pool, everything else in the
+GPU pool:
 
-- A snapshot appears when every host page up to its position is published, by any
-  request: a new state need not wait if others computed the same prefix. Until
-  then its state is leased, and after the request is freed its indexer KV too.
+- A snapshot is committed when the step that computes it is scheduled, and holds
+  its host pages before these are written. Other requests can resume there once
+  they are.
+- If a request is preempted or aborted first, the pages that nothing will write any
+  more are dropped with the snapshots that need them.
 - Blocks of an evicted snapshot stay cached until their pool reuses them. A state
   whose host KV was evicted serves again once that KV is recomputed and published.
 - The pools are reset together or not at all.
-
-Without recurrent layers, with sliding-window groups, or with a DFlash-family
-drafter, HiSparse uses block mode.
 
 ## Write-back transaction
 
@@ -421,7 +420,7 @@ leaves `supports_shared_host_pool` off until HIP orders copies behind them.
 | `HiSparseConnector` | `KVConnectorBase_V1`, `SupportsHMA` | scheduler/worker metadata and lifecycle boundary |
 | `HiSparseHostManager` | `FullAttentionManager` | host-group allocation from the private host pool and prefix publication once host-synced |
 | `HiSparseDeviceManager` | `SingleTypeKVCacheManager` | normal block-pool bookkeeping with host-backed holes |
-| `HiSparseSnapshotCoordinator` | `SnapshotKVCacheCoordinator` | commits a snapshot once its host pages are published |
+| `HiSparseSnapshotCoordinator` | `SnapshotKVCacheCoordinator` | lets others resume from a snapshot once its host pages are written |
 | `HiSparseHotManager` | `SingleTypeKVCacheManager` | allocates a request's hot buffer once it must read from host |
 | `PagedCacheView` | immutable data object | shared device/hot HMA tensor binding |
 | `HiSparseConnectorWorker` | connector-owned worker component | worker-wide transfer scheduling |
