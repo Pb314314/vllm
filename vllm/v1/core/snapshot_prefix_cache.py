@@ -689,14 +689,6 @@ class SnapshotCache:
             ):
                 # Others share it, so what this request added goes first.
                 self.eviction.touch(node)
-        if (
-            tip.parent is not None
-            and tip.position == request.num_prompt_tokens
-            and not self.layout.pending_group_ids
-        ):
-            # The same prompt again recomputes its last token, so it resumes from
-            # the parent. Evict the tip first.
-            self.eviction.touch(tip.parent)
         if completed_turn:
             step = self.layout.alignment
             tip.prompt_end = round_down(request.num_prompt_tokens, step)
