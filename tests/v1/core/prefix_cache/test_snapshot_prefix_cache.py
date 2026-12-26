@@ -531,6 +531,26 @@ def test_attention_pool_takes_the_partial_block_of_an_older_turn():
     assert _resumable(_cache(scheduler)) == [4 * BS, 7 * BS]
 
 
+@pytest.mark.parametrize("layout", ["mamba", "kimi", "mamba32"])
+def test_a_request_caches_its_own_copy_once_the_shared_one_is_gone(layout: str):
+    """Two requests compute the same prompt at once. Snapshots hold the blocks of the
+    first one, which ends and loses them under pressure. The second one still has its
+    own, so its next turn must hit."""
+    prompt = list(range(20 * BS + 5))
+    scheduler = _scheduler(layout, num_blocks=64)
+    scheduler.scheduler_config.long_prefill_token_threshold = 4 * BS
+    first, second = _request(prompt, 2), _request(prompt, 40)
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+    while first.request_id in scheduler.requests:
+        _step(scheduler)
+    pool = scheduler.kv_cache_manager.block_pool
+    pool.free_blocks(pool.get_new_blocks(pool.get_num_free_blocks()))
+    _check(scheduler)
+    _run(scheduler)
+    assert _hit(scheduler, second.all_token_ids) > len(prompt)
+
+
 @pytest.mark.parametrize("case", ["running", "finished", "lost fork"])
 @pytest.mark.parametrize("layout", ["mamba32"])
 def test_preempted_prefill_costs_no_other_request(layout: str, case: str, monkeypatch):

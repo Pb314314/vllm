@@ -495,7 +495,8 @@ class SnapshotCache:
         tail does not advance the pin. Return the next position worth trying."""
         parent = self.tips.get(request)
         if parent is not None and not parent.alive:
-            return sys.maxsize
+            # It lost blocks that others computed. Go on with the request's own.
+            parent = self._last_snapshot(request.block_hashes, position - 1)
         layout = self.layout
         key = layout.key(request.block_hashes, position)
         node = self.nodes.get(key)
@@ -508,6 +509,7 @@ class SnapshotCache:
             if node is None:
                 parent = parent or self._root(request)
                 node = self.nodes[key] = Snapshot(key, parent, position)
+                self.eviction.requeue(parent)
             old = node.blocks
             blocks, start, need = found
             node.load = self._pending_load(request)
@@ -536,6 +538,9 @@ class SnapshotCache:
             self._release(dict(enumerate(old)))
             if inherits:
                 self._inherit(node, parent)
+            if not parent.resumable:
+                # It can have less to keep now.
+                self._drop(parent)
             if layout.sub_block and not kv_only:
                 for gid in layout.kv_group_ids:
                     size = layout.block_sizes[gid]
@@ -591,6 +596,8 @@ class SnapshotCache:
                     start[g] = end
                     self._release({g: stale})
             child.start, child.need = tuple(start), tuple(need)
+            if not (child.resumable or child.children or any(child.blocks)):
+                self._drop(child)
 
     def _collect(
         self,

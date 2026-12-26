@@ -18,8 +18,8 @@ if TYPE_CHECKING:
 
 # Puts superseded snapshots before all others.
 _SUPERSEDED = 1 << 62
-# Stale entries that are too few to clean up.
-_MIN_ENTRIES = 4096
+# At least so many entries are added before stale ones are cleaned up.
+_MIN_REQUEUED = 4096
 
 
 class SnapshotLRU:
@@ -36,7 +36,7 @@ class SnapshotLRU:
         self.heaps = defaultdict(list)
         self.waiting: defaultdict[BlockPool, dict[int, set[Snapshot]]]
         self.waiting = defaultdict(dict)
-        self.max_entries = _MIN_ENTRIES
+        self.num_requeued, self.max_requeued = 0, _MIN_REQUEUED
 
     def clear(self) -> None:
         self.heaps.clear()
@@ -55,12 +55,20 @@ class SnapshotLRU:
         if not node.queued:
             return
         for pool in self.pools:
-            heap = self.heaps[pool]
-            heapq.heappush(heap, (node.last_use, node))
-            if len(heap) > self.max_entries:
-                heap[:] = {entry for entry in heap if self._is_current(*entry)}
-                heapq.heapify(heap)
-                self.max_entries = max(self.max_entries, 2 * len(heap))
+            heapq.heappush(self.heaps[pool], (node.last_use, node))
+        self.num_requeued += 1
+        if self.num_requeued > self.max_requeued:
+            self._drop_stale()
+
+    def _drop_stale(self) -> None:
+        for heap in self.heaps.values():
+            heap[:] = {entry for entry in heap if self._is_current(*entry)}
+            heapq.heapify(heap)
+        for waiting in self.waiting.values():
+            for block_id, nodes in waiting.items():
+                waiting[block_id] = {node for node in nodes if node.queued}
+        self.num_requeued = 0
+        self.max_requeued = max(_MIN_REQUEUED, *map(len, self.heaps.values()))
 
     @staticmethod
     def _is_current(last_use: int, node: Snapshot) -> bool:
