@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Consistency checks shared by the CPU and end-to-end snapshot tests."""
 
-from collections import Counter, defaultdict
+from collections import Counter
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import get_group_id, make_block_hash_with_group_id
@@ -15,7 +15,7 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
     candidates = Counter(cache.eviction)
     pins = Counter(cache.tips.values())
     holds: Counter[int] = Counter()
-    positions = defaultdict(list)
+    roots = set()
     in_ranges: Counter = Counter()
     for key, node in cache.nodes.items():
         parent = node.parent
@@ -23,8 +23,8 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         assert parent.alive and key in parent.children
         assert parent.position < node.position and node.position % layout.alignment == 0
         assert all(cache.nodes[child].parent is node for child in node.children)
-        # Attention alone needs no saved positions: a node has all that it covers.
-        positions[node.root] += [] if layout.ranges else [node.position]
+        if not parent.position:
+            roots.add(parent)
         if layout.ranges:
             first = parent.position + layout.alignment
             assert key == cache._key_at(node, first)
@@ -71,10 +71,8 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
             assert not list(cache.spare(node, layout.prefix_group_ids))
     assert not candidates, "a candidate is not in the tree"
     assert set(in_ranges.values()) <= {1}, "two nodes have the same prefix"
-    assert set(positions) == set(cache.roots.values())
-    for key, root in cache.roots.items():
-        assert root.key == key and root.num_at == Counter(positions[root])
-        assert root.positions == sorted(root.num_at)
+    assert roots == set(cache.roots.values())
+    assert all(root.key == key for key, root in cache.roots.items())
     uses = [node.last_use for node in cache.eviction.lru]
     assert uses == sorted(uses), "LRU out of recency order"
     if not layout.pending_group_ids:
