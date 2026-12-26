@@ -66,12 +66,9 @@ class HiSparseSnapshotCoordinator(SnapshotKVCacheCoordinator):
             if position <= cache.committed_length(request):
                 continue
             key = self.layout.key(request.block_hashes, position)
-            states = {}
-            for gid in self.layout.pending_group_ids:
-                if state := self.block_pool.get_cached_block_for_group(key, gid):
-                    states[gid] = state
-            if len(states) == len(self.layout.pending_group_ids):
-                cache.commit(request, position, tables, states)
+            gids = self.layout.pending_group_ids
+            if states := self.block_pool.get_cached_block(key, [*gids]):
+                cache.commit(request, position, tables, dict(zip(gids, states)))
 
     def _end_leases(self, request: Request, end: int) -> None:
         leases = self._leases[request]
