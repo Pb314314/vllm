@@ -12,9 +12,11 @@ from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
 def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
     """Check the tree, the eviction order and who holds each block."""
     layout = cache.layout
-    candidates = Counter(cache.eviction)
-    leaves = {node for node in candidates if not node.children}
-    assert leaves <= cache.eviction.leaves.keys() <= candidates.keys()
+    orders = {
+        pool: {node for use, node in heap if node.queued and node.last_use == use}
+        for pool, heap in cache.eviction.heaps.items()
+    }
+    assert all(cache.nodes[n.key] is n for order in orders.values() for n in order)
     pins = Counter(cache.tips.values())
     holds: Counter[int] = Counter()
     roots = set()
@@ -63,18 +65,17 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         # Without a request, only forks and KV-only tails are not resumable.
         assert node.resumable or node.pins or len(node.children) != 1
         assert node.resumable or node.pins or node.children or any(node.blocks)
-        if num_queued := candidates.pop(node, 0):
-            assert num_queued == 1
+        for pool in cache.pool_gids if node.queued else ():
+            assert node in orders[pool] or cache._frees_idle(node, pool) is None
+        assert node.queued or node.pins or not node.resumable
+        if node.queued:
             assert not node.pins or layout.saves_newer_states
             assert node.resumable or not node.children
-        else:
-            assert node.pins or not node.resumable
-    assert not candidates, "a candidate is not in the tree"
     assert set(in_ranges.values()) <= {1}, "two nodes have the same prefix"
     assert roots == set(cache.roots.values())
     assert all(root.key == key for key, root in cache.roots.items())
     if not layout.pending_group_ids:
-        assert not cache.eviction.deprioritized
+        assert all(node.last_use >= 0 for node in cache.nodes.values())
     for pool in dict.fromkeys(cache.pools):
         for block in pool.blocks:
             # Cached drafter blocks belong to no snapshot.

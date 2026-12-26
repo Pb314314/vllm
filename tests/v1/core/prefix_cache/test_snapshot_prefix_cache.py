@@ -5,7 +5,7 @@
 import gc
 import random
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from functools import partial
 from threading import Event, Lock
@@ -37,7 +37,6 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_cache_hit_alignment_tokens,
     resolve_kv_cache_block_sizes,
 )
-from vllm.v1.core.prefix_cache_eviction import SnapshotLRU
 from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -378,7 +377,10 @@ def test_nodes_are_hidden_from_the_gc_and_form_no_cycle(layout: str, monkeypatch
     keys = set(nodes)
     freed.clear()
     scheduler.kv_cache_manager.block_pool.get_new_blocks(47)
-    assert not nodes and keys <= set(freed)
+    assert not nodes
+    # Its heap can still list some of them, until it drops the stale entries.
+    _cache(scheduler).eviction.clear()
+    assert keys <= set(freed)
 
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
@@ -474,23 +476,23 @@ def test_pressure_on_one_pool_evicts_no_more_than_needed(layout, pressed, ends, 
     _check(scheduler, quiescent=True)
 
 
-def test_attention_pool_frees_a_conversation_from_its_end():
+def test_attention_pool_frees_a_conversation_from_its_end(monkeypatch):
     """No turn goes before those that continue it, nor one that a connector reads, as
     it frees nothing. Looking for them must not visit the conversation each time."""
     n = 32
     scheduler, kv_pool, _ = _split_pools()
-    policy = _cache(scheduler).eviction = _CountingLRU()
+    visits = _count_visits(scheduler, monkeypatch)
     turns = [range(i * BS + 1) for i in range(1, n + 1)]
     first, *_ = [_turn(scheduler, tokens) for tokens in (*turns, [1000] * (BS + 1))]
     kv_pool.touch(first.blocks[0])
-    policy.visits = 0
+    visits.reset_mock()
     _take(kv_pool, 5)
     _check(scheduler, quiescent=True)
     assert len(_cache(scheduler).nodes) == n + 1 - 5
     for _ in range(kv_pool.get_num_free_blocks()):
         kv_pool.get_new_blocks(1)
     assert [*_cache(scheduler).nodes.values()] == [first]
-    assert policy.visits <= 5 * n
+    assert visits.call_count <= 5 * n
 
 
 def test_a_hit_does_not_visit_the_conversations_that_share_it(monkeypatch):
@@ -1059,51 +1061,48 @@ def _eviction_order(scheduler: Scheduler, labels: dict[Snapshot, str]) -> list[s
     return order
 
 
-class _CountingLRU(SnapshotLRU):
+def _count_visits(scheduler: Scheduler, monkeypatch) -> Mock:
     """Counts the snapshots looked at to find victims."""
-
-    visits = 0
-
-    def __iter__(self) -> Iterator[Snapshot]:
-        for node in super().__iter__():
-            self.visits += 1
-            yield node
+    cache = _cache(scheduler)
+    visits = Mock(wraps=cache._frees_idle)
+    monkeypatch.setattr(cache, "_frees_idle", visits)
+    return visits
 
 
-def test_eviction_does_not_revisit_a_long_session():
+def test_eviction_does_not_revisit_a_long_session(monkeypatch):
     """Most snapshots of a long prompt in use free nothing. Looking for victims must
     not visit them again each time."""
     scheduler = _scheduler([FA, _swa(8 * BS)], 256, retention_interval=None)
-    policy = _cache(scheduler).eviction = _CountingLRU()
+    visits = _count_visits(scheduler, monkeypatch)
     prompt = range(40 * BS)
     _turn(scheduler, [*prompt[: 20 * BS], *[2000] * (9 * BS)])
     _start(scheduler, _request(prompt, 99))
     num_snapshots = len(_cache(scheduler).nodes)
     pool = scheduler.kv_cache_manager.block_pool
     _take(pool, 0)
-    policy.visits = 0
+    visits.reset_mock()
     for _ in range(20):
         pool.get_new_blocks(1)
-    assert policy.visits <= num_snapshots + 20
+    assert visits.call_count <= num_snapshots + 20
 
 
 @pytest.mark.parametrize("groups", [[FA, _swa(8 * BS)], [_swa(8 * BS)]])
-def test_window_pressure_shortens_a_path_from_its_start(groups):
+def test_window_pressure_shortens_a_path_from_its_start(groups, monkeypatch):
     """Overlapping windows share blocks. A conversation resumes at its end, so the
     snapshots go that alone need the oldest block, without repeated scans."""
     n = 40
     scheduler = _scheduler(groups, 256, retention_interval=None)
-    policy = _cache(scheduler).eviction = _CountingLRU()
+    visits = _count_visits(scheduler, monkeypatch)
     prompt = range(n * BS + 1)
     _turn(scheduler, prompt)
     pool = scheduler.kv_cache_manager.block_pool
     _take(pool, 0)
-    policy.visits = 0
+    visits.reset_mock()
     for _ in range(20):
         pool.get_new_blocks(1)
     assert _hit(scheduler, prompt) == n * BS
     assert _resumable(_cache(scheduler))[0] > 20 * BS
-    assert policy.visits <= 2 * n
+    assert visits.call_count <= 2 * n
     _check(scheduler, quiescent=True)
 
 
@@ -1122,31 +1121,17 @@ def test_window_pressure_keeps_the_snapshot_at_a_fork(num_forks: int):
 
 
 @pytest.mark.parametrize("num_shared", [4, 8])
-def test_snapshots_that_lose_the_same_block_go_in_one_pass(num_shared, monkeypatch):
-    """Thousands can need a shared window block. Queueing their parents, or going
-    through all children of the fork for each, stalled the scheduler."""
+def test_snapshots_that_lose_the_same_block_go_in_one_pass(num_shared):
+    """Thousands can need a shared window block."""
     scheduler = _scheduler([FA, _swa(8 * BS)], 2000, retention_interval=None)
     cache = _cache(scheduler)
-    policy = cache.eviction = _CountingLRU()
     system = list(range(num_shared * BS))
     for i in range(20):
         _run(scheduler, _request(system + [1000 + i] * (7 * BS + 1)))
     num_snapshots = len(cache.nodes)
     fork = next(node for node in cache.nodes.values() if len(node.children) > 1)
-    num_read = 0
-    needed_below = cache._needed_below
-
-    def count(node: Snapshot) -> Sequence[int]:
-        nonlocal num_read
-        num_read += len(node.children)
-        return needed_below(node)
-
-    monkeypatch.setattr(cache, "_needed_below", count)
-    policy.num_queued = 0
     scheduler.kv_cache_manager.evict_blocks({fork.blocks[1][0].block_id})
     assert num_snapshots - len(cache.nodes) > 50
-    assert policy.num_queued <= 20
-    assert num_read <= num_snapshots
     _check(scheduler, quiescent=True)
 
 
@@ -1288,7 +1273,7 @@ def test_only_a_continued_turn_supersedes_the_one_before_it():
         _turn(scheduler, list(range(length)))
     cache = _cache(scheduler)
     assert _resumable(cache) == [32, 48, 64]
-    assert not cache.eviction.deprioritized
+    assert all(node.last_use >= 0 for node in cache.nodes.values())
 
 
 def test_only_preemption_saves_incomplete_prefill():

@@ -419,7 +419,7 @@ def test_freed_request_ages_its_previous_turns_only_once():
         engine.run(prompt, max_tokens=2 * BS)
         turns.append(max(node.position for node in engine.cache.nodes.values()))
         prompt = prompt + [7] * 2 * BS + [len(turns)] * BS
-    old = [node.position for node in engine.cache.eviction.deprioritized]
+    old = [node.position for node in engine.cache.nodes.values() if node.last_use < 0]
     assert old == turns[:1]
 
 

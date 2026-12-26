@@ -24,6 +24,8 @@ class Snapshot:
         "blocks",
         "start",
         "need",
+        "queued",
+        "last_use",
         "resumable",
         "load",
         "children",
@@ -54,6 +56,9 @@ class Snapshot:
         self.need: Sequence[int] = ()
         # Once it is not, it keeps only what the snapshots below need.
         self.resumable = False
+        # Whether it can be evicted, and when it was used last.
+        self.queued = False
+        self.last_use = 0
         # The request whose synchronous load it depended on when it was added.
         self.load: str | None = None
         self.children: list[BlockHash] = untracked_list()

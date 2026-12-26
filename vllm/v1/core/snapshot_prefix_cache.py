@@ -60,15 +60,15 @@ class SnapshotCache:
         self.pools: Sequence[BlockPool] = ()
         self.pool_gids: dict[BlockPool, list[int]] = {}
         # Per pool, when its drafter blocks went idle, oldest first. Each is evicted
-        # by its own last use. Some are in use again.
+        # by its own last use, on the same clock as snapshots. Some are in use again.
         self.idle_drafts: defaultdict[BlockPool, OrderedDict[int, int]] = defaultdict(
             OrderedDict
         )
-        self.idle_clock = itertools.count(1)
+        self.clock = itertools.count(1)
         self.nodes: dict[BlockHash, Snapshot] = {}
         # Pinned nodes at position 0, by the key of the first boundary below.
         self.roots: dict[BlockHash, Snapshot] = {}
-        self.eviction = SnapshotLRU()
+        self.eviction = SnapshotLRU(self.pool_gids.keys(), self.clock)
         # The deepest node on each request's path, which the request pins.
         self.tips: dict[Request, Snapshot] = {}
         # Requests whose recurrent states a connector supplies.
@@ -433,7 +433,7 @@ class SnapshotCache:
         if node is not None:
             self.tips[request] = node
             node.pins += 1
-            self.eviction.discard(node)
+            node.queued = False
             if self._is_left_behind(node):
                 self.eviction.add(node)
         if old is None:
@@ -448,7 +448,7 @@ class SnapshotCache:
         is_tail = request in self.remote_state and not old.children
         if old.resumable or (is_tail and any(old.blocks)):
             # If the request left it behind before, it keeps its age.
-            if node is None or old not in self.eviction.lru:
+            if node is None or not old.queued:
                 self.eviction.add(old)
             if node is not None:
                 # It is further down the same path, so `old` goes first.
@@ -535,7 +535,6 @@ class SnapshotCache:
                 self._hold_shared_states(request, node)
             self._move_pin(request, node)
         elif not node.children and not node.pins:
-            self.eviction.discard(node)
             self.eviction.add(node)
         return position
 
@@ -722,22 +721,27 @@ class SnapshotCache:
 
     def make_room(self, pool: BlockPool, num_blocks: int) -> None:
         """Evict until `pool` can allocate `num_blocks`."""
+        in_use: list[tuple[int, Snapshot]] = []
         while (short := num_blocks - pool.free_block_queue.num_free_blocks) > 0:
-            self.evict(pool, short)
+            self.evict(pool, short, in_use)
+        self.eviction.put_back(pool, in_use)
 
-    def evict(self, pool: BlockPool, num_blocks: int) -> None:
+    def evict(
+        self, pool: BlockPool, num_blocks: int, in_use: list[tuple[int, Snapshot]]
+    ) -> None:
         """Evict the next snapshot that frees blocks of `pool`, or the drafter blocks
         used before it."""
         # With several pools, a snapshot frees more than `pool` needs.
         keep_keys = len(self.pool_gids) > 1
         gids = self.pool_gids[pool]
-        state_gids = [gid for gid in gids if gid in self.layout.state_groups]
-        node = self.eviction.select(gids, state_gids)
-        if node not in self.eviction.deprioritized:
-            lists = [node.blocks[g] for g in gids if node.blocks[g]] if node else []
-            ends = [blocks[i] for blocks in lists for i in (0, -1)]
-            if self._evict_drafts(pool, num_blocks, ends):
-                return
+        node = self.eviction.select(pool, self._frees_idle, in_use)
+        last_use = sys.maxsize if node is None else node.last_use
+        if node is not None and self.layout.ranges:
+            # Its end goes first. Drafter blocks there are of no use without it.
+            ends = (node.blocks[gid][-1].idle_since for gid in self.layout.kv_group_ids)
+            last_use = max(last_use, *ends)
+        if self._evict_drafts(pool, num_blocks, last_use):
+            return
         if node is not None:
             if self.layout.ranges:
                 step, sizes = self.layout.alignment, self.layout.block_sizes
@@ -753,29 +757,55 @@ class SnapshotCache:
         assert lost, "idle blocks out of sync with the cache's holds"
         self.invalidate(pool, lost, keep_keys)
 
+    def _frees_idle(self, node: Snapshot, pool: BlockPool) -> bool | None:
+        """Whether idle blocks of `pool` go with `node`, maybe only once older
+        snapshots go, too. None if the snapshots below need all of its blocks.
+        Requests use a prefix from its start and leave a window from there, so if any
+        block of a range is idle, the first or the last one is."""
+        frees_idle = None
+        for gid in self.pool_gids[pool]:
+            blocks, first = node.blocks[gid], node.start[gid]
+            stop = first + len(blocks)
+            num_full = node.position // self.layout.block_sizes[gid]
+            if node.children and stop > num_full:
+                first = stop - 1  # They never need its partial tail.
+            elif node.children:
+                if gid not in self.layout.state_groups:
+                    continue  # They inherit its attention KV.
+                first = min(node.need[gid], first)
+                stop = num_full
+                for key in node.children:
+                    stop = min(stop, self.nodes[key].need[gid])
+                    if stop <= first:
+                        break  # Mostly the first one needs all of it.
+            for i in (stop - 1, first) if first < stop else ():
+                holder = node
+                while holder.start[gid] > i and holder.parent is not None:
+                    holder = holder.parent
+                if not holder.blocks[gid][i - holder.start[gid]].ref_cnt:
+                    return True
+                frees_idle = False
+        return frees_idle
+
     def note_idle(self, pool: BlockPool, blocks: Iterable[KVCacheBlock]) -> None:
         """Remember when `blocks` went idle, in this order."""
         drafts = self.idle_drafts[pool]
         for block in blocks:
-            block.idle_since = next(self.idle_clock)
+            block.idle_since = next(self.clock)
             assert block.block_hash is not None
             if get_group_id(block.block_hash) in self.layout.tail_groups:
                 drafts[block.block_id] = block.idle_since
                 drafts.move_to_end(block.block_id)
 
-    def _evict_drafts(
-        self, pool: BlockPool, num_blocks: int, others: Iterable[KVCacheBlock]
-    ) -> bool:
-        """Free up to `num_blocks` drafter blocks that went idle before `others`."""
+    def _evict_drafts(self, pool: BlockPool, num_blocks: int, last_use: int) -> bool:
+        """Free up to `num_blocks` drafter blocks that went idle before `last_use`."""
         drafts = self.idle_drafts[pool]
         if not drafts:
             return False
-        idle = (block.idle_since for block in others if not block.ref_cnt)
-        end = min(idle, default=sys.maxsize)
         older: list[KVCacheBlock] = []
         while drafts and len(older) < num_blocks:
             block_id, since = next(iter(drafts.items()))
-            if since > end:
+            if since > last_use:
                 break
             del drafts[block_id]
             block = pool.blocks[block_id]
@@ -810,7 +840,7 @@ class SnapshotCache:
         """Stop resuming at `node`. Its only child takes over what it still
         needs. Without a child nothing needs it, unless a request extends it."""
         while node.position:
-            self.eviction.discard(node)
+            node.queued = False
             old_need = node.need
             unused = not node.children and not node.pins
             spare = node.blocks
@@ -849,8 +879,7 @@ class SnapshotCache:
                 # goes.
                 return
             if parent.resumable:
-                if not parent.children:
-                    self.eviction.add_leaf(parent)
+                self.eviction.requeue(parent)
                 return
             if len(parent.children) > 1 and all(
                 old_need[gid] > min(parent.need[gid], parent.start[gid])

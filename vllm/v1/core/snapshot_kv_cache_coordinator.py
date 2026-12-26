@@ -89,7 +89,8 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         assert not self.snapshot_cache.nodes
         pools = [manager.block_pool for manager in self.single_type_managers]
         cache = self.snapshot_cache
-        cache.pools, cache.pool_gids = pools, {}
+        cache.pools = pools
+        cache.pool_gids.clear()
         for gid in self.layout.cacheable_group_ids:
             pool = pools[gid]
             pool.prefix_cache = cache

@@ -5,71 +5,84 @@ them and keeps the tree correct."""
 
 from __future__ import annotations
 
+import heapq
 import itertools
-from collections import OrderedDict
-from collections.abc import Iterator, Sequence
+from collections import defaultdict
+from collections.abc import Callable, Collection, Iterator
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.snapshot import Snapshot
+
+# Puts superseded snapshots before all others.
+_SUPERSEDED = 1 << 62
+# Stale entries that are too few to clean up.
+_MIN_ENTRIES = 4096
 
 
 class SnapshotLRU:
-    """Evict superseded snapshots in FIFO order, then the rest by last use.
-    Only the cache edits the tree or releases blocks."""
+    """Evict superseded snapshots in FIFO order, then the rest by last use. Only the
+    cache edits the tree or releases blocks."""
 
-    def __init__(self) -> None:
-        self.deprioritized: OrderedDict[Snapshot, None] = OrderedDict()
-        self.lru: OrderedDict[Snapshot, None] = OrderedDict()
-        # The same for pools without states. Scans take out those with children.
-        self.leaves: OrderedDict[Snapshot, None] = OrderedDict()
-
-    def __iter__(self) -> Iterator[Snapshot]:
-        return itertools.chain(self.deprioritized, self.lru)
+    def __init__(self, pools: Collection[BlockPool], clock: Iterator[int]) -> None:
+        self.pools = pools
+        self.clock = clock
+        # A heap per pool. An entry is stale if its snapshot was used later. Those
+        # that free nothing there have none until a child of theirs goes.
+        self.heaps: defaultdict[BlockPool, list[tuple[int, Snapshot]]]
+        self.heaps = defaultdict(list)
+        self.max_entries = _MIN_ENTRIES
 
     def clear(self) -> None:
-        self.deprioritized.clear()
-        self.lru.clear()
-        self.leaves.clear()
-
-    def discard(self, node: Snapshot) -> None:
-        self.lru.pop(node, None)
-        self.deprioritized.pop(node, None)
-        self.leaves.pop(node, None)
+        self.heaps.clear()
 
     def add(self, node: Snapshot) -> None:
-        self.lru[node] = self.leaves[node] = None
+        node.queued = True
         self.touch(node)
 
-    def add_leaf(self, node: Snapshot) -> None:
-        """Its last child went. If a scan took it out, it is older than the rest."""
-        queued = node in self.lru or node in self.deprioritized
-        if queued and node not in self.leaves:
-            self.leaves[node] = None
-            self.leaves.move_to_end(node, last=False)
-
     def touch(self, node: Snapshot) -> None:
-        for order in (self.lru, self.leaves):
-            if node in order:
-                order.move_to_end(node)
+        node.last_use = next(self.clock)
+        self.requeue(node)
 
-    def select(self, gids: Sequence[int], state_gids: Sequence[int]) -> Snapshot | None:
-        """The next snapshot with idle blocks of the groups in `gids`, or with
-        children, in `state_gids`: they inherit its attention KV. Requests use a
-        prefix from its start and leave a window from there, so check both ends."""
-        inner = []
-        for node in self if state_gids else self.leaves:
-            if node.children and not state_gids:
-                inner.append(node)
-                continue
-            lists = (node.blocks[g] for g in (state_gids if node.children else gids))
-            if any(b and not (b[0].ref_cnt and b[-1].ref_cnt) for b in lists):
-                break
-        else:
-            node = None
-        for parent in inner:
-            del self.leaves[parent]
-        return node
+    def requeue(self, node: Snapshot) -> None:
+        """Consider `node` again, at its place by last use."""
+        if not node.queued:
+            return
+        for pool in self.pools:
+            heap = self.heaps[pool]
+            heapq.heappush(heap, (node.last_use, node))
+            if len(heap) > self.max_entries:
+                heap[:] = {entry for entry in heap if self._is_current(*entry)}
+                heapq.heapify(heap)
+                self.max_entries = max(self.max_entries, 2 * len(heap))
+
+    @staticmethod
+    def _is_current(last_use: int, node: Snapshot) -> bool:
+        return node.queued and node.last_use == last_use
+
+    def select(
+        self,
+        pool: BlockPool,
+        frees: Callable[[Snapshot, BlockPool], bool | None],
+        in_use: list[tuple[int, Snapshot]],
+    ) -> Snapshot | None:
+        """The next snapshot that `frees` idle blocks. Move those before it, whose
+        blocks are in use, to `in_use` for the caller to `put_back`."""
+        heap = self.heaps[pool]
+        while heap:
+            last_use, node = heap[0]
+            if self._is_current(last_use, node):
+                if frees_idle := frees(node, pool):
+                    return node
+                if frees_idle is not None:
+                    in_use.append(heap[0])
+            heapq.heappop(heap)
+        return None
+
+    def put_back(self, pool: BlockPool, entries: list[tuple[int, Snapshot]]) -> None:
+        for entry in entries:
+            heapq.heappush(self.heaps[pool], entry)
 
     def finish_turn(self, tip: Snapshot, resumed: int, is_remote: bool) -> None:
         """If this turn continued an earlier one, keep that for rollback and evict
@@ -82,6 +95,7 @@ class SnapshotLRU:
         if len(last) <= i or not (is_remote or last[1].position == resumed):
             return
         old = last[i]
-        if old in self.lru and len(old.children) == 1 and not old.pins:
-            del self.lru[old]
-            self.deprioritized[old] = None
+        if old.queued and len(old.children) == 1 and not old.pins:
+            if old.last_use > 0:
+                old.last_use = next(self.clock) - _SUPERSEDED
+            self.requeue(old)
