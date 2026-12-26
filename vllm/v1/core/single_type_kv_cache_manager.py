@@ -86,14 +86,6 @@ class SingleTypeKVCacheManager(ABC):
         return KVCacheLayerConfig(cls.config(**params), spec)
 
     @classmethod
-    def get_num_required_context_tokens(
-        cls, config: ManagerConfig, hit_length: int, num_request_tokens: int
-    ) -> int:
-        """How far back from a hit this group needs cached context to resume.
-        Zero means the remaining prefill provides all of it."""
-        return hit_length
-
-    @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
         """Whether groups managed by this policy participate in prefix caching."""
         return True
@@ -1141,12 +1133,6 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         taps) cannot: such a request waits a step, as with Mamba."""
 
     @classmethod
-    def get_num_required_context_tokens(
-        cls, config: ManagerConfig, hit_length: int, num_request_tokens: int
-    ) -> int:
-        return cls.sliding_window_reach(config)
-
-    @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
         params = config.params
         assert isinstance(params, SlidingWindowManager.Params)
@@ -1719,14 +1705,6 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
 
     snapshot_storage = "tail"
 
-    @classmethod
-    def get_num_required_context_tokens(
-        cls, config: ManagerConfig, hit_length: int, num_request_tokens: int
-    ) -> int:
-        # The drafter first reads its window after the remaining prefill.
-        reach = cls.sliding_window_reach(config)
-        return max(0, reach - (num_request_tokens - hit_length))
-
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
         # Draft steps read only from the tail below the target tokens.
         return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
@@ -1953,13 +1931,6 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         attention_chunk_size: int
-
-    @classmethod
-    def get_num_required_context_tokens(
-        cls, config: ManagerConfig, hit_length: int, num_request_tokens: int
-    ) -> int:
-        assert isinstance(config.params, ChunkedLocalAttentionManager.Params)
-        return hit_length % config.params.attention_chunk_size
 
     @classmethod
     def max_admission_blocks(
@@ -2889,12 +2860,6 @@ class MambaManager(SingleTypeKVCacheManager):
                 self.block_pool.evict_blocks({pending_ckpt[1].block_id})
                 self.block_pool.free_blocks([pending_ckpt[1]])
         return super().pop_blocks_for_free(request_id)
-
-    @classmethod
-    def get_num_required_context_tokens(
-        cls, config: ManagerConfig, hit_length: int, num_request_tokens: int
-    ) -> int:
-        return 1
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens whose mamba state are not needed anymore. Mamba only

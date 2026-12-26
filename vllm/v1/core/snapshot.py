@@ -9,7 +9,7 @@ from typing import Any
 from vllm.utils.gc_utils import gc_untrack, untracked_list
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
-from vllm.v1.kv_cache_interface import PrefixLookupGroup
+from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
 
 
 class Snapshot:
@@ -75,16 +75,15 @@ class Snapshot:
 
 
 def required_blocks(
-    group: PrefixLookupGroup, hit_length: int, num_request_tokens: int
+    manager: SingleTypeKVCacheManager, hit_length: int, num_first_read: int
 ) -> tuple[int, int]:
-    """Block indices [start, end) needed to resume this request at the hit."""
-    context = group.manager_cls.get_num_required_context_tokens(
-        group.manager_config, hit_length, num_request_tokens
-    )
-    end = cdiv(hit_length, group.block_size)
-    if not context:
+    """Block indices [start, end) needed to resume at the hit, if the group first
+    reads its cache after `num_first_read` tokens."""
+    end = cdiv(hit_length, manager.block_size)
+    num_skipped = manager.get_num_skipped_tokens(num_first_read)
+    if num_skipped >= hit_length:
         return end, end
-    return max(0, hit_length - context) // group.block_size, end
+    return num_skipped // manager.block_size, end
 
 
 class SnapshotLayout:
@@ -95,7 +94,7 @@ class SnapshotLayout:
         hash_block_size: int,
         alignment: int,
         block_sizes: Sequence[int],
-        groups: Mapping[Any, Mapping[int, PrefixLookupGroup]],
+        groups: Mapping[Any, Mapping[int, SingleTypeKVCacheManager]],
     ) -> None:
         self.hash_block_size = hash_block_size
         # Snapshots are at multiples of this.
@@ -122,16 +121,16 @@ class SnapshotLayout:
             for gid in range(len(block_sizes))
         ]
         self.window_reach = {
-            gid: group.manager_cls.sliding_window_reach(group.manager_config)
-            for gid, group in self.state_groups.items()
+            gid: manager.sliding_window_reach(manager.manager_config)
+            for gid, manager in self.state_groups.items()
         }
 
     def first_needed(self, gid: int, position: int) -> int:
         """Index of the first block that resuming at `position` reads."""
-        group = self.state_groups.get(gid)
-        if group is None:
+        manager = self.state_groups.get(gid)
+        if manager is None:
             return 0
-        return required_blocks(group, position, position)[0]
+        return required_blocks(manager, position, position)[0]
 
     def key(self, block_hashes: Sequence[BlockHash], position: int) -> BlockHash:
         return block_hashes[position // self.hash_block_size - 1]

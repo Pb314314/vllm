@@ -11,11 +11,12 @@ from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, trim_null_head
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
+    SingleTypeKVCacheManager,
     SnapshotStorage,
 )
 from vllm.v1.core.snapshot import SnapshotLayout
 from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
-from vllm.v1.kv_cache_interface import KVCacheGroup, PrefixLookupGroup
+from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.request import Request, RequestStatus
 
 
@@ -61,15 +62,13 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             lambda: defaultdict(dict)
         )
         config = self.kv_cache_config
-        groups: dict[SnapshotStorage | None, dict[int, PrefixLookupGroup]]
+        groups: dict[SnapshotStorage | None, dict[int, SingleTypeKVCacheManager]]
         groups = defaultdict(dict)
         for gid, group in enumerate(config.kv_cache_groups):
             if group.prefix_cacheable:
                 manager = self.single_type_managers[gid]
                 manager.on_checkpoint = self._record_checkpoint
-                groups[snapshot_storage(group)][gid] = PrefixLookupGroup(
-                    group.manager_config, manager.block_size, [gid]
-                )
+                groups[snapshot_storage(group)][gid] = manager
         alignment = self._cache_hit_alignment_tokens
         assert config.cache_hit_alignment_tokens in (None, alignment)
         self.layout = SnapshotLayout(
