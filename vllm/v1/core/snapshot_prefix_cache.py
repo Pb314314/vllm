@@ -524,8 +524,6 @@ class SnapshotCache:
             self._release(dict(enumerate(old)))
             if inherits:
                 self._inherit(node, parent)
-            if layout.sub_block and not node.load:
-                self._hand_over(node)
             if not parent.resumable:
                 # It can have less to keep now.
                 self._drop(parent)
@@ -555,43 +553,6 @@ class SnapshotCache:
             root.resumable = True
             root.pins = 1
         return root
-
-    def _hand_over(self, node: Snapshot) -> None:
-        """Let the sibling that holds older copies of the new blocks of `node` take
-        these instead. The request uses them, so the older ones become free."""
-        assert node.parent is not None
-        for gid in self.layout.kv_group_ids:
-            size = self.layout.block_sizes[gid]
-            blocks = node.blocks[gid][: node.position // size - node.start[gid]]
-            # Before the new blocks are those that others hold too.
-            shared = itertools.takewhile(lambda block: block.cache_ref_cnt > 1, blocks)
-            skip = sum(1 for _ in shared)
-            if skip == len(blocks):
-                continue
-            name = blocks[skip].block_hash
-            assert name is not None
-            pool = self.pools[gid]
-            old = pool.cached_block_hash_to_block.get_held_block(name)
-            if old is None or old is blocks[skip]:
-                continue
-            first = node.start[gid] + skip
-            for key in node.parent.children:
-                other = self.nodes[key]
-                start = other.start[gid]
-                theirs = other.blocks[gid]
-                # A partial tail can be complete by now. It is not this prefix.
-                stop = other.position // size - start
-                if not 0 <= first - start < stop or theirs[first - start] is not old:
-                    continue
-                stale = []
-                for i, block in zip(range(first - start, stop), blocks[skip:]):
-                    if theirs[i].block_hash != block.block_hash:
-                        break
-                    stale.append(theirs[i])
-                    theirs[i] = block
-                    block.cache_ref_cnt += 1
-                self._release({gid: stale})
-                break
 
     def _inherit(self, node: Snapshot, parent: Snapshot) -> None:
         """Move the children of `parent` that continue the path of `node` below it."""
@@ -675,8 +636,7 @@ class SnapshotCache:
                 else:
                     found = block.block_hash_num_tokens == end
                     # Prefixes can also differ from where snapshots can be. No
-                    # snapshot then ends at the shared part, so share its blocks. A
-                    # sole holder takes the new copy instead: see `_hand_over`.
+                    # snapshot then ends at the shared part, so share its blocks.
                     if not found or (share and not block.cache_ref_cnt):
                         key = make_block_hash_with_group_id(
                             layout.key(request.block_hashes, end), gid
@@ -686,7 +646,7 @@ class SnapshotCache:
                         if held is None and not found and gid in layout.kv_group_ids:
                             # With HiSparse, another request can publish it first.
                             held = copies.get_one_block(key)
-                        if held is not None and (not found or held.cache_ref_cnt > 1):
+                        if held is not None:
                             found, block = True, held
                 if not found:
                     # Later windows start after the missing block.
