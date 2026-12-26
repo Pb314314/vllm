@@ -18,7 +18,6 @@ loss the cache did not choose reaches `invalidate`, which drops what needs the
 block.
 """
 
-import heapq
 import itertools
 import sys
 from bisect import bisect_left, bisect_right, insort
@@ -855,57 +854,6 @@ class SnapshotCache:
                     pool.emit_cached_block_events(
                         request, 1, pool.hash_block_size, gid, start_block=idx
                     )
-
-    def iter_eviction_candidates(
-        self, limit: int, pool: BlockPool
-    ) -> Iterator[KVCacheBlock]:
-        """Offer up to `limit` idle blocks in the order eviction would release
-        them, for a store to copy first."""
-        released = itertools.chain.from_iterable(self._next_released(pool, limit))
-        offered: dict[int, KVCacheBlock] = {}
-        # Active and shared blocks use up the budget without being offered.
-        for block in itertools.islice(released, 4 * limit):
-            if not block.ref_cnt and block.cache_ref_cnt == 1:
-                offered[block.block_id] = block
-                if len(offered) == limit:
-                    return iter(offered.values())
-        for block in pool.iter_cached_idle_blocks():
-            offered.setdefault(block.block_id, block)
-            if len(offered) == limit:
-                break
-        return iter(offered.values())
-
-    def _next_released(
-        self, pool: BlockPool, limit: int
-    ) -> Iterator[Iterable[KVCacheBlock]]:
-        gids = self.pool_gids[pool]
-        passed = set()
-        num_lost: dict[Snapshot, int] = {}
-        for node in itertools.islice(self.eviction, limit):
-            passed.add(node)
-            while True:
-                if node.pins or num_lost.get(node, 0) < len(node.children):
-                    yield self.spare(node, reversed(gids))
-                    break
-                yield self._from_end(node, gids)
-                parent = node.parent
-                if parent is None or parent.pins:
-                    break
-                num_lost[parent] = num_lost.get(parent, 0) + 1
-                # A parent left without children is next, unless its turn comes.
-                if num_lost[parent] < len(parent.children) or (
-                    parent in self.eviction.lru and parent not in passed
-                ):
-                    break
-                node = parent
-
-    def _from_end(self, node: Snapshot, gids: Sequence[int]) -> Iterator[KVCacheBlock]:
-        """The blocks of `node` in the order that eviction frees them."""
-        groups = [reversed(node.blocks[gid]) for gid in reversed(gids)]
-        if self.layout.ranges:
-            # It cuts all groups at the same position.
-            return heapq.merge(*groups, key=lambda b: -(b.block_hash_num_tokens or 0))
-        return itertools.chain.from_iterable(groups)
 
     def make_room(self, pool: BlockPool, num_blocks: int) -> None:
         """Evict until `pool` can allocate `num_blocks`."""
