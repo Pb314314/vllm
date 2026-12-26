@@ -8,11 +8,12 @@ from __future__ import annotations
 import heapq
 import itertools
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.core.snapshot import Snapshot
 
 # Puts superseded snapshots before all others.
@@ -29,13 +30,17 @@ class SnapshotLRU:
         self.pools = pools
         self.clock = clock
         # A heap per pool. An entry is stale if its snapshot was used later. Those
-        # that free nothing there have none until a child of theirs goes.
+        # that free nothing there have none until a child of theirs goes or one of
+        # the blocks that they wait for becomes idle.
         self.heaps: defaultdict[BlockPool, list[tuple[int, Snapshot]]]
         self.heaps = defaultdict(list)
+        self.waiting: defaultdict[BlockPool, dict[int, set[Snapshot]]]
+        self.waiting = defaultdict(dict)
         self.max_entries = _MIN_ENTRIES
 
     def clear(self) -> None:
         self.heaps.clear()
+        self.waiting.clear()
 
     def add(self, node: Snapshot) -> None:
         node.queued = True
@@ -64,25 +69,28 @@ class SnapshotLRU:
     def select(
         self,
         pool: BlockPool,
-        frees: Callable[[Snapshot, BlockPool], bool | None],
-        in_use: list[tuple[int, Snapshot]],
+        blocks_in_use: Callable[[Snapshot, BlockPool], list[KVCacheBlock] | None],
     ) -> Snapshot | None:
-        """The next snapshot that `frees` idle blocks. Move those before it, whose
-        blocks are in use, to `in_use` for the caller to `put_back`."""
-        heap = self.heaps[pool]
+        """The next snapshot that frees idle blocks. Those before it wait for their
+        `blocks_in_use`."""
+        heap, waiting = self.heaps[pool], self.waiting[pool]
         while heap:
             last_use, node = heap[0]
             if self._is_current(last_use, node):
-                if frees_idle := frees(node, pool):
+                blocks = blocks_in_use(node, pool)
+                if blocks is None:
                     return node
-                if frees_idle is not None:
-                    in_use.append(heap[0])
+                for block in blocks:
+                    waiting.setdefault(block.block_id, set()).add(node)
             heapq.heappop(heap)
         return None
 
-    def put_back(self, pool: BlockPool, entries: list[tuple[int, Snapshot]]) -> None:
-        for entry in entries:
-            heapq.heappush(self.heaps[pool], entry)
+    def wake(self, pool: BlockPool, blocks: Iterable[KVCacheBlock]) -> None:
+        """Consider the snapshots again that wait for `blocks`."""
+        if waiting := self.waiting[pool]:
+            for block in blocks:
+                for node in waiting.pop(block.block_id, ()):
+                    self.requeue(node)
 
     def finish_turn(self, tip: Snapshot, resumed: int, is_remote: bool) -> None:
         """If this turn continued an earlier one, keep that for rollback and evict

@@ -1064,8 +1064,8 @@ def _eviction_order(scheduler: Scheduler, labels: dict[Snapshot, str]) -> list[s
 def _count_visits(scheduler: Scheduler, monkeypatch) -> Mock:
     """Counts the snapshots looked at to find victims."""
     cache = _cache(scheduler)
-    visits = Mock(wraps=cache._frees_idle)
-    monkeypatch.setattr(cache, "_frees_idle", visits)
+    visits = Mock(wraps=cache._blocks_in_use)
+    monkeypatch.setattr(cache, "_blocks_in_use", visits)
     return visits
 
 

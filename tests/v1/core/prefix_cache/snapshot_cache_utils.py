@@ -66,7 +66,11 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         assert node.resumable or node.pins or len(node.children) != 1
         assert node.resumable or node.pins or node.children or any(node.blocks)
         for pool in cache.pool_gids if node.queued else ():
-            assert node in orders[pool] or cache._frees_idle(node, pool) is None
+            if node not in orders[pool]:
+                waiting = cache.eviction.waiting[pool]
+                blocks = cache._blocks_in_use(node, pool)
+                assert blocks is not None
+                assert all(node in waiting.get(b.block_id, ()) for b in blocks)
         assert node.queued or node.pins or not node.resumable
         if node.queued:
             assert not node.pins or layout.saves_newer_states

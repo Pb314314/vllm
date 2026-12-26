@@ -1018,7 +1018,7 @@ class BlockPool:
                     blocks_to_evict_last.append(block)
 
         self.cached_idle_queue.append_n(held)
-        if self.prefix_cache is not None and self.prefix_cache.layout.tail_groups:
+        if self.prefix_cache is not None:
             self.prefix_cache.note_idle(self, held)
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)

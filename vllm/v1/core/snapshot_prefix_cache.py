@@ -199,6 +199,7 @@ class SnapshotCache:
             del blocks[: first - start]
         upper.children.append(node.key)
         self.nodes[upper.key], self.nodes[node.key] = upper, node
+        self.eviction.requeue(node)
         return upper
 
     def _trim(self, node: Snapshot, end: int, keep_keys: bool = False) -> None:
@@ -721,20 +722,16 @@ class SnapshotCache:
 
     def make_room(self, pool: BlockPool, num_blocks: int) -> None:
         """Evict until `pool` can allocate `num_blocks`."""
-        in_use: list[tuple[int, Snapshot]] = []
         while (short := num_blocks - pool.free_block_queue.num_free_blocks) > 0:
-            self.evict(pool, short, in_use)
-        self.eviction.put_back(pool, in_use)
+            self.evict(pool, short)
 
-    def evict(
-        self, pool: BlockPool, num_blocks: int, in_use: list[tuple[int, Snapshot]]
-    ) -> None:
+    def evict(self, pool: BlockPool, num_blocks: int) -> None:
         """Evict the next snapshot that frees blocks of `pool`, or the drafter blocks
         used before it."""
         # With several pools, a snapshot frees more than `pool` needs.
         keep_keys = len(self.pool_gids) > 1
         gids = self.pool_gids[pool]
-        node = self.eviction.select(pool, self._frees_idle, in_use)
+        node = self.eviction.select(pool, self._blocks_in_use)
         last_use = sys.maxsize if node is None else node.last_use
         if node is not None and self.layout.ranges:
             # Its end goes first. Drafter blocks there are of no use without it.
@@ -757,12 +754,14 @@ class SnapshotCache:
         assert lost, "idle blocks out of sync with the cache's holds"
         self.invalidate(pool, lost, keep_keys)
 
-    def _frees_idle(self, node: Snapshot, pool: BlockPool) -> bool | None:
-        """Whether idle blocks of `pool` go with `node`, maybe only once older
-        snapshots go, too. None if the snapshots below need all of its blocks.
-        Requests use a prefix from its start and leave a window from there, so if any
-        block of a range is idle, the first or the last one is."""
-        frees_idle = None
+    def _blocks_in_use(
+        self, node: Snapshot, pool: BlockPool
+    ) -> list[KVCacheBlock] | None:
+        """None if idle blocks of `pool` go with `node`, maybe only once older
+        snapshots go, too. Else the blocks to wait for, none if the snapshots below
+        need all. Requests use a prefix from its start and leave a window from there,
+        so if any block of a range is idle, the first or the last one is."""
+        in_use: list[KVCacheBlock] = []
         for gid in self.pool_gids[pool]:
             blocks, first = node.blocks[gid], node.start[gid]
             stop = first + len(blocks)
@@ -782,13 +781,17 @@ class SnapshotCache:
                 holder = node
                 while holder.start[gid] > i and holder.parent is not None:
                     holder = holder.parent
-                if not holder.blocks[gid][i - holder.start[gid]].ref_cnt:
-                    return True
-                frees_idle = False
-        return frees_idle
+                block = holder.blocks[gid][i - holder.start[gid]]
+                if not block.ref_cnt:
+                    return None
+                in_use.append(block)
+        return in_use
 
-    def note_idle(self, pool: BlockPool, blocks: Iterable[KVCacheBlock]) -> None:
+    def note_idle(self, pool: BlockPool, blocks: list[KVCacheBlock]) -> None:
         """Remember when `blocks` went idle, in this order."""
+        self.eviction.wake(pool, blocks)
+        if not self.layout.tail_groups:
+            return
         drafts = self.idle_drafts[pool]
         for block in blocks:
             block.idle_since = next(self.clock)
@@ -823,6 +826,7 @@ class SnapshotCache:
         # States go first, and a prefix from its end, or what is left is no use.
         for gid in reversed(blocks):
             released = idle.setdefault(self.pools[gid], [])
+            self.eviction.wake(self.pools[gid], blocks[gid])
             for block in reversed(blocks[gid]):
                 assert block.cache_ref_cnt > 0
                 block.cache_ref_cnt -= 1
@@ -903,6 +907,7 @@ class SnapshotCache:
         assert parent.parent is not None
         node.parent = parent.parent
         node.parent.children.append(node.key)
+        self.eviction.requeue(node)
 
     def rehome(self, block: KVCacheBlock, copy: KVCacheBlock) -> None:
         """Move the cache holds to a copy. The request keeps the source."""
@@ -915,6 +920,7 @@ class SnapshotCache:
                 copy.cache_ref_cnt += 1
                 block.cache_ref_cnt -= 1
         assert not block.cache_ref_cnt
+        self.eviction.wake(self.pools[gid], [block])
         self._move_hold(block, copy)
 
     def _move_hold(self, old: KVCacheBlock, new: KVCacheBlock) -> None:
