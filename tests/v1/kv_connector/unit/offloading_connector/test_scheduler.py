@@ -59,7 +59,6 @@ from vllm.config import (
     ParallelConfig,
     SpeculativeConfig,
 )
-from vllm.config.cache import PrefixCachingMode
 from vllm.distributed.kv_events import MEDIUM_CPU, BlockRemoved, BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
@@ -5968,7 +5967,8 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
         blocks_per_chunk=blocks_per_chunk,
     )
 
-    pool = runner.scheduler.kv_cache_manager.block_pool
+    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
+    num_free_blocks_empty = free_block_queue.num_free_blocks
 
     # 2 blocks, store all, without flushing
     # blocks = [0, 1, 2], [3, 4, 5]
@@ -5991,7 +5991,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
     )
 
     # simulate KV cache running out of space
-    held = pool.get_new_blocks(pool.get_num_free_blocks())
+    free_block_queue.num_free_blocks = 0
 
     # request should be preempted now
     runner.run(
@@ -6002,7 +6002,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
     )
 
     # restore KV cache space and reset GPU prefix cache
-    pool.free_blocks(held)
+    free_block_queue.num_free_blocks = num_free_blocks_empty
     runner.scheduler.reset_prefix_cache()
 
     runner.manager.prepare_store.side_effect = (
@@ -9180,7 +9180,8 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
         async_scheduling=True,
         blocks_per_chunk=blocks_per_chunk,
     )
-    pool = runner.scheduler.kv_cache_manager.block_pool
+    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
+    num_free_blocks_empty = free_block_queue.num_free_blocks
 
     req_id = "0"
     runner.new_request(token_ids=[0] * tokens_per_chunk * 2)
@@ -9202,7 +9203,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
         for jid in pending_store_jobs
     )
 
-    held = pool.get_new_blocks(pool.get_num_free_blocks())
+    free_block_queue.num_free_blocks = 0
     preempt_output = runner.scheduler.schedule()
     assert preempt_output.preempted_req_ids == {req_id}
     assert preempt_output.kv_connector_metadata is not None
@@ -9211,7 +9212,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
 
     # Simulate the async batch-queue window: schedule again before the
     # preemption batch's ModelRunnerOutput is consumed by update_from_output().
-    pool.free_blocks(held)
+    free_block_queue.num_free_blocks = num_free_blocks_empty
     assert runner.scheduler.reset_prefix_cache()
     runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(None)
 
@@ -10470,13 +10471,11 @@ class TestEagle:
 
     @pytest.mark.cpu_test
     @pytest.mark.parametrize("async_scheduling", [True, False])
-    @pytest.mark.parametrize("prefix_caching_mode", ["block", "snapshot"])
     @pytest.mark.parametrize("num_lookahead, expected_blocks", [(1, 4), (5, 2)])
     def test_lookahead_store_includes_block_hashed_by_sampled_token(
         self,
         request_runner,
         async_scheduling: bool,
-        prefix_caching_mode: PrefixCachingMode,
         num_lookahead: int,
         expected_blocks,
     ):
@@ -10494,7 +10493,6 @@ class TestEagle:
             async_scheduling=async_scheduling,
             blocks_per_chunk=blocks_per_chunk,
             speculative_config=spec,
-            prefix_caching_mode=prefix_caching_mode,
         )
         connector = runner.scheduler_connector
         assert connector.supports_lookahead_block_hashes(

@@ -1,6 +1,6 @@
 # Automatic Prefix Caching
 
-This page describes block matching and eviction (`--prefix-caching-mode block`). By default, vLLM uses snapshots; see [Snapshot mode](../features/automatic_prefix_caching.md#snapshot-mode).
+This page describes block matching and eviction, which models with only full attention always use. By default, models with sliding-window or recurrent layers use snapshots instead of it (`--prefix-caching-mode block` opts out); see [Snapshot mode](../features/automatic_prefix_caching.md#snapshot-mode).
 
 Prefix caching kv-cache blocks is a popular optimization in LLM inference to avoid redundant prompt computations. The core idea is simple – we cache the kv-cache blocks of processed requests, and reuse these blocks when a new request comes in with the same prefix as previous requests. Since prefix caching is almost a free lunch and won’t change model outputs, it has been widely used by many public endpoints (e.g., OpenAI, Anthropic, etc.) and most open source LLM inference frameworks (e.g., SGLang).
 

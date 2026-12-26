@@ -27,6 +27,13 @@ def snapshot_storage(group: KVCacheGroup) -> SnapshotStorage | None:
     return cls.snapshot_storage if "snapshot_storage" in vars(cls) else None
 
 
+def needs_snapshots(groups: Sequence[KVCacheGroup]) -> bool:
+    """Whether a request can resume only where a state or window was saved. With just
+    full attention and drafters, it can after any block, so block mode is enough."""
+    kinds = {snapshot_storage(group) for group in groups if group.prefix_cacheable}
+    return not kinds <= {"prefix", "tail"}
+
+
 def snapshot_layout_error(groups: Sequence[KVCacheGroup]) -> str | None:
     """Check compatibility before constructing a pool or any group manager."""
     can_resume, kinds = False, set()
@@ -43,12 +50,9 @@ def snapshot_layout_error(groups: Sequence[KVCacheGroup]) -> str | None:
             group.manager_cls, ChunkedLocalAttentionManager
         )
     if not can_resume:
-        return "models without full-attention, sliding-window or Mamba layers"
-    if any(group.host_resident for group in groups):
-        if "checkpoint" not in kinds:
-            return "HiSparse on models without recurrent layers"
-        if len(kinds) > 2:
-            return "HiSparse with sliding-window or drafter groups"
+        return "models with only chunked local attention"
+    if any(group.host_resident for group in groups) and kinds & {"window", "tail"}:
+        return "HiSparse with sliding-window or drafter groups"
     return None
 
 
@@ -143,10 +147,6 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         cache = self.snapshot_cache
         rid = request.request_id
         step = self.layout.alignment
-        if self.layout.ranges:
-            end = round_down(self._num_cached_tokens(rid), step)
-            cache.commit_range(request, end, self.get_blocks(rid), start)
-            return
         checkpoints = self._checkpoints.pop(rid, {})
         start = max(cache.committed_length(request), round_down(start or 0, step))
         positions: Iterable[int] = sorted(checkpoints)
@@ -218,7 +218,7 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         self._end_request(request)
         tables = [m.pop_blocks_for_free(rid) for m in self.single_type_managers]
         if self.layout.tail_groups:
-            # Drafter blocks age with the attention blocks next to them.
+            # Each drafter block ages alone. A hit needs those of every group.
             return self._order_blocks_for_free(tables)
         return list(chain.from_iterable(reversed(trim_null_head(t)) for t in tables))
 

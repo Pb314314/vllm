@@ -1580,8 +1580,8 @@ class VllmConfig:
         ):
             return
         logger.warning_once(
-            "Using block prefix caching: snapshots do not support this drafter "
-            "with %s yet.",
+            "Using block prefix caching with %s: models that need snapshots do not "
+            "support them with this drafter yet.",
             transfer.kv_connector,
         )
         cache.prefix_caching_mode = "block"

@@ -311,8 +311,9 @@ class CacheConfig:
     """How the prefix cache is indexed and evicted:
 
     - "snapshot" (default): match the longest resumable prefix and evict
-      eligible snapshots in LRU order. Setups that snapshots do not support yet
-      use block mode, and the engine logs why. See "Snapshot mode" in
+      eligible snapshots in LRU order. Models with only full attention can resume
+      after every block, so they use block mode. So do setups that snapshots do
+      not support yet, and the engine logs why. See "Snapshot mode" in
       `docs/features/automatic_prefix_caching.md`.
     - "block": opt out of snapshots. Match and evict individual blocks."""
     prefix_cache_retention_interval: int | None = Field(default=0, ge=0)

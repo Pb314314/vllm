@@ -992,21 +992,24 @@ def get_kv_cache_coordinator(
     if enable_caching and prefix_caching_mode == "snapshot":
         from vllm.v1.core.snapshot_kv_cache_coordinator import (
             SnapshotKVCacheCoordinator,
+            needs_snapshots,
             snapshot_layout_error,
         )
 
         groups = kv_cache_config.kv_cache_groups
-        if reason := snapshot_layout_error(groups):
-            logger.warning_once(
-                "Using block prefix caching: snapshots do not support %s yet.", reason
-            )
-        else:
-            logger.info_once("Using snapshot prefix caching.")
-            coordinator_cls = SnapshotKVCacheCoordinator
-            if any(group.host_resident for group in groups):
-                from vllm.v1.hisparse.snapshot import HiSparseSnapshotCoordinator
+        if needs_snapshots(groups):
+            if reason := snapshot_layout_error(groups):
+                logger.warning_once(
+                    "Using block prefix caching: snapshots do not support %s yet.",
+                    reason,
+                )
+            else:
+                logger.info_once("Using snapshot prefix caching.")
+                coordinator_cls = SnapshotKVCacheCoordinator
+                if any(group.host_resident for group in groups):
+                    from vllm.v1.hisparse.snapshot import HiSparseSnapshotCoordinator
 
-                coordinator_cls = HiSparseSnapshotCoordinator
+                    coordinator_cls = HiSparseSnapshotCoordinator
     if not enable_caching:
         return KVCacheCoordinatorNoPrefixCache(
             kv_cache_config,

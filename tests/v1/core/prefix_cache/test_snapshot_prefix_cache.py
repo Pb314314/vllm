@@ -90,22 +90,20 @@ SPARSE = _group(SparseSlidingWindowManager, sliding_window=4, same_step_hits=Fal
 
 # Layouts every snapshot scenario runs on.
 LAYOUTS = {
-    "fa": [FA],
-    "fa2": [FA, FA],
     "mamba": [FA, MAMBA],
+    "fa+fa64+mamba": [FA, _group(FullAttentionManager, 64), MAMBA],
     "swa": [FA, SWA],
     "chunked": [FA, _group(ChunkedLocalAttentionManager, attention_chunk_size=64)],
     "conv": [FA, SWA, _swa(4, same_step_hits=False)],
     "sparse-swa": [FA, SWA, SPARSE],
-    "fa+replay": [FA, _swa(40, bounded_replay=True)],
     "swa+mamba": [FA, SWA, MAMBA],
     # Kimi-K3.1, scaled down. DCP shards only the last group.
     "kimi": [MAMBA, MAMBA, MAMBA, FA],
     # Hits can end inside a Mamba block.
     "mamba32": [FA, _mamba(32)],
-    "dflash": [FA, DFLASH],
     "two drafters": [
         FA,
+        MAMBA,
         DFLASH,
         _group(DFlashSlidingWindowManager, sliding_window=90, num_speculative_tokens=3),
     ],
@@ -118,7 +116,11 @@ LAYOUTS = {
     "swa+dflash-only": [SWA, DFLASH],
 }
 OTHER_LAYOUTS = {
-    "fa+fa64": [FA, _group(FullAttentionManager, 64)],
+    # Attention can resume at every block, so these use block mode.
+    "fa": [FA],
+    "fa2": [FA, FA],
+    "fa+replay": [FA, _swa(40, bounded_replay=True)],
+    "dflash": [FA, DFLASH],
     # MTP-style speculative decoding with two draft tokens.
     "mamba+mtp": [FA, _mamba(BS, 2)],
     "mamba32+mtp": [FA, _mamba(32, 2)],
@@ -290,7 +292,7 @@ def test_a_state_that_comes_back_holds_the_attention_in_use(in_use: bool):
 
 
 @pytest.mark.parametrize("in_use", [False, True])
-@pytest.mark.parametrize("layout", ["fa", "fa2", "mamba", "conv", "kimi", "swa+mamba"])
+@pytest.mark.parametrize("layout", ["mamba", "conv", "kimi", "swa+mamba"])
 def test_lazy_stores_see_every_block_before_its_reuse(layout: str, in_use: bool):
     """A small window must show the first blocks of the full scan, also after a store
     held them to copy them. What is left of a conversation must still form a prefix."""
@@ -320,7 +322,7 @@ def test_lazy_stores_see_every_block_before_its_reuse(layout: str, in_use: bool)
     manager.touch_block_ids(before[limit - 8 : limit])
     manager.free_block_ids(before[limit - 8 : limit])
     assert sorted(offered(num_free)) == sorted(before)
-    gid = _cache(scheduler).layout.kv_group_ids[0]
+    (gid,) = _cache(scheduler).layout.kv_group_ids
     keys = _request(prompt(3000, 64)).block_hashes
     prefix = [manager.get_cached_block_id(key, gid) for key in keys]
     taken = [pool.get_new_blocks(1)[0].block_id for _ in before]
@@ -377,38 +379,6 @@ def test_nodes_are_hidden_from_the_gc_and_form_no_cycle(layout: str, monkeypatch
     # Its heap can still list some of them, until it drops the stale entries.
     _cache(scheduler).eviction.clear()
     assert keys <= set(freed)
-
-
-@pytest.mark.parametrize("mode", ["block", "snapshot"])
-def test_lmcache_stores_idle_blocks_before_eviction(mode: str):
-    """Its lazy offload walks the free queue to see which blocks are reused next."""
-    lazy = pytest.importorskip("lmcache.integration.vllm.lazy_offload_manager")
-    from vllm.distributed.kv_transfer.kv_connector.v1 import lmcache_mp_connector as mp
-
-    scheduler = _scheduler("fa", 8, mode)
-    manager = scheduler.kv_cache_manager
-    offload = lazy.LazyOffloadManager({}, [BS], SimpleNamespace())
-    offload.bind_block_pool(manager.block_pool)
-    request = _start(scheduler, _request(range(65), 2))
-    tracker = mp.LMCacheMPRequestTracker(request)
-    block_ids = manager.get_block_ids(request.request_id)
-    tracker.append_block_ids(block_ids)
-    tracker.increase_num_scheduled_tokens(64)
-    offload.add_store_candidate(
-        mp.LMCacheMPRequestMetadata.GetStoreMetadata(tracker, 2 * BS, [BS])
-    )
-    _run(scheduler)
-    # The more blocks a step takes, the further LMCache looks ahead.
-    scheduler.add_request(_request(range(1000, 1032)))
-    (store,) = offload.on_scheduler_step(_step(scheduler)).stores_to_submit
-    assert store.op.block_ids == [list(block_ids[0][:4])]
-
-
-def test_request_ending_inside_the_tree_refreshes_its_prefix():
-    scheduler = _scheduler("fa2", num_blocks=39)
-    for tokens in ([*range(97)], [5000] * 65, [*range(65)], [9000] * 177):
-        _run(scheduler, _request(tokens))
-    assert (_hit(scheduler, range(66)), _hit(scheduler, [5000] * 66)) == (64, 48)
 
 
 def _split_pools(
@@ -493,7 +463,7 @@ def test_attention_pool_frees_a_conversation_from_its_end(monkeypatch):
 
 def test_a_hit_does_not_visit_the_conversations_that_share_it(monkeypatch):
     """Thousands of conversations can share one system prompt."""
-    scheduler = _scheduler("fa", num_blocks=256)
+    scheduler = _scheduler("mamba", num_blocks=256)
     system_prompt = [*range(4 * BS)]
     for i in range(32):
         _run(scheduler, _request(system_prompt + [1000 + i] * 2 * BS))
@@ -626,7 +596,7 @@ def test_a_prefix_in_use_twice_is_held_once(layout: str):
     assert not _unneeded_copies(scheduler)
 
 
-@pytest.mark.parametrize("layout", ["fa", "swa", "mamba", "kimi", "mamba32"])
+@pytest.mark.parametrize("layout", ["swa", "mamba", "kimi", "mamba32"])
 def test_a_cached_prefix_computed_again_is_held_once(layout: str):
     """Some requests, such as those for prompt logprobs, do not read the cache. The
     cache must not hold the copies that they compute, too."""
@@ -639,7 +609,7 @@ def test_a_cached_prefix_computed_again_is_held_once(layout: str):
     assert set(held.values()) == {1}
 
 
-@pytest.mark.parametrize("layout", ["fa", "swa", "mamba", "kimi", "mamba32"])
+@pytest.mark.parametrize("layout", ["swa", "mamba", "kimi", "mamba32"])
 def test_a_short_request_leaves_the_copy_in_use(layout: str):
     """A request computes a prefix again that another one goes on using. Once it is
     gone, its copies must not stay next to those."""
@@ -1099,121 +1069,6 @@ def test_snapshots_that_lose_the_same_block_go_in_one_pass(num_shared):
     _check(scheduler, quiescent=True)
 
 
-@pytest.mark.parametrize("layout", ["fa", "fa2"])
-def test_requests_that_compute_the_same_share_one_node(layout: str):
-    """Each step, the first of them extends the node that all of them pin. They part
-    in the next turn, inside that node."""
-    scheduler = _scheduler(layout, 256)
-    manager = scheduler.kv_cache_manager
-    requests = [_request(range(33), num_tokens) for num_tokens in (40, 60, 80)]
-    for request in requests:
-        scheduler.add_request(request)
-    while scheduler.requests:
-        _step(scheduler)
-        assert len(_cache(scheduler).nodes) == 1
-        for request in scheduler.running:
-            num_cached = manager.estimate_cached_tokens(request)
-            assert num_cached == request.num_computed_tokens // BS * BS
-    turns = [[*r.all_token_ids, *range(i, i + 40)] for i, r in enumerate(requests)]
-    assert [_hit(scheduler, turn) for turn in turns] == [64, 80, 112]
-    _run(scheduler, *map(_request, turns))
-    ends = [(len(turn) - 1) // BS * BS for turn in turns]
-    assert [_hit(scheduler, turn) for turn in turns] == ends
-
-
-def test_a_request_behind_another_does_not_cut_its_node():
-    """It computes the same prompt and answer some steps later."""
-    scheduler = _scheduler("fa", 256)
-    _start(scheduler, _request(range(65), 200), num_steps=40)
-    late = _start(scheduler, _request(range(65), 120), num_steps=100)
-    assert len(_cache(scheduler).nodes) <= 2
-    _run(scheduler)
-    assert _hit(scheduler, [*late.all_token_ids, 1]) == 176
-    # It resumed at 64 and ended at 176, inside what the first one has.
-    ends = sorted(node.position for node in _cache(scheduler).nodes.values())
-    assert ends[:-1] == [64, 176]
-
-
-def test_a_block_that_lost_its_key_does_not_come_back_with_another():
-    """The end of the prompt is inside the lost block. The block then gets a key for
-    that boundary, which is not the one that a range needs."""
-    fa32 = _group(FullAttentionManager, 32)
-    scheduler = _scheduler([fa32, FA], 128)
-    manager = scheduler.kv_cache_manager
-    _run(scheduler, _request([*range(80), *range(7000, 7040)]))
-    request = _start(scheduler, _request(range(91), 60), num_steps=12)
-    manager.evict_blocks({manager.get_block_ids(request.request_id)[0][2]})
-    _run(scheduler)
-    assert _hit(scheduler, [*request.all_token_ids[:96], 5]) == 64
-
-
-def test_a_request_leaves_a_node_that_others_extended_and_split():
-    """While `b` loads what follows the prompt of `a`, `a` extends the node that both
-    pin, and `c` splits it after that prompt."""
-    a, b = _request(range(65), 40), _request([*range(64), *range(1000, 1033)])
-    c = _request([*range(65), *[7] * 15, 9000])
-    scheduler = _connector_scheduler(
-        "fa", lambda request, _: (32, True) if request is b else (0, False)
-    )
-    _start(scheduler, a)
-    _start(scheduler, b, num_steps=34)
-    assert b.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    scheduler.add_request(c)
-    _step(scheduler, finished_recving={b.request_id})
-    _run(scheduler)
-    hits = [_hit(scheduler, [*r.all_token_ids, 1]) for r in (a, b, c)]
-    assert hits == [96, 96, 80]
-
-
-@pytest.mark.parametrize(
-    ("lost", "computed_again", "left"), [(4, False, 64), (4, True, 128), (0, True, 128)]
-)
-def test_a_request_goes_on_after_it_loses_a_block(lost, computed_again, left):
-    """What is left of its prefix was used last, so an older prompt goes first. If
-    another request computes the block again, all of it can be reused."""
-    scheduler = _scheduler("fa", 40)
-    manager = scheduler.kv_cache_manager
-    old, new = range(1000, 1097), range(97)
-    _run(scheduler, _request(old))
-    request = _start(scheduler, _request(new, 40), num_steps=3)
-    manager.evict_blocks({manager.get_block_ids(request.request_id)[0][lost]})
-    _run(scheduler, *([_request(new)] if computed_again else []))
-    assert _hit(scheduler, [*new, *[7] * 60]) == left
-    _take(manager.block_pool, 6)
-    _check(scheduler, quiescent=True)
-    assert _hit(scheduler, [*old, 7]) == 0
-    assert _hit(scheduler, [*new, *[7] * 60]) == left
-
-
-@pytest.mark.parametrize("layout", ["fa", "fa2"])
-def test_blocks_before_a_pinned_end_are_evicted_in_turn(layout: str):
-    """A connector can still read the end of an old prompt when the pool is full."""
-    num_groups = len(LAYOUTS[layout])
-    scheduler = _scheduler(layout, 40 * num_groups)
-    manager = scheduler.kv_cache_manager
-    old, new = range(1000, 1161), range(161)
-    _run(scheduler, _request(old))
-    groups = manager.get_computed_blocks(_request(old))[0].blocks
-    pinned = [block.block_id for group in groups for block in group[-2:]]
-    manager.touch_block_ids(pinned)
-    _run(scheduler, _request(new))
-    _take(manager.block_pool, 3 * num_groups)
-    _check(scheduler)
-    assert (_hit(scheduler, [*old, 7]), _hit(scheduler, [*new, 7])) == (80, 160)
-    manager.free_block_ids(pinned)
-    _check(scheduler, quiescent=True)
-
-
-def test_a_short_hit_does_not_read_a_long_node():
-    """Prompts often share only their start with a long conversation."""
-    scheduler = _scheduler("fa", 128)
-    _run(scheduler, _request(range(1601)))
-    cache = _cache(scheduler)
-    with patch.object(cache, "_key_at", wraps=cache._key_at) as read:
-        assert _hit(scheduler, [*range(32), *[7] * 1600]) == 32
-    assert read.call_count < 10
-
-
 @pytest.mark.parametrize("layout", ["mamba", "swa"])
 def test_turn_eviction_order(layout: str):
     scheduler = _scheduler(layout, num_blocks=48)
@@ -1266,16 +1121,15 @@ def _prompts(rng: random.Random, num: int) -> list[list[int]]:
 
 
 # (layout, DCP size, --prefix-match-unit) of the cross-mode scenarios: every
-# layout; full attention, Mamba and Kimi's layout under DCP (where block mode hits
+# layout; Mamba and Kimi's layout under DCP (where block mode hits
 # every hash block inside the full-attention block); and a prefix match unit
 # below every block.
 CASES = [
     *((layout, 1, None) for layout in LAYOUTS),
-    *((layout, dcp, None) for layout in ("fa2", "mamba", "kimi") for dcp in (2, 4)),
+    *((layout, dcp, None) for layout in ("mamba", "kimi") for dcp in (2, 4)),
     ("mamba", 1, 8),
     ("kimi", 1, 8),
     ("kimi", 2, 8),
-    ("fa+fa64", 1, None),
 ]
 
 
@@ -1333,28 +1187,17 @@ def test_lookup_does_not_combine_windows_of_two_requests():
 
 
 def test_lookup_skips_positions_that_need_a_missing_draft_block():
-    scheduler = _scheduler("dflash")
-    request = _request(range(97))
-    _run(scheduler, request)
-    pool = scheduler.kv_cache_manager.block_pool
-    lost = pool.get_cached_block_for_group(request.block_hashes[4], 1)
-    pool.evict_blocks({lost.block_id})
-    with _count_lookups(pool) as lookup:
-        assert _hit(scheduler, range(97)) == 64
-    # Two to find the gap, one for the window below it.
-    assert sum(call.args[1] == 1 for call in lookup.call_args_list) == 3
-
-
-def test_a_conversation_with_a_drafter_is_one_node():
-    """One node per block costs several times the scheduler time of block mode."""
-    scheduler = _scheduler("dflash", 128)
-    for num_tokens in (193, 385):
+    scheduler = _scheduler("mamba+dflash")
+    for num_tokens in (49, 97):
         _run(scheduler, _request(range(num_tokens)))
-        assert len(_cache(scheduler).nodes) == 1
-    assert _hit(scheduler, range(400)) == 384
+    assert _hit(scheduler, range(97)) == 96
+    pool = scheduler.kv_cache_manager.block_pool
+    lost = pool.get_cached_block_for_group(_request(range(97)).block_hashes[4], 2)
+    pool.evict_blocks({lost.block_id})
+    assert _hit(scheduler, range(97)) == 48
 
 
-@pytest.mark.parametrize("layout", ["dflash", "swa+dflash", "mamba+dflash"])
+@pytest.mark.parametrize("layout", ["swa+dflash", "mamba+dflash"])
 def test_old_drafter_windows_go_before_the_last_turn(layout: str):
     """A drafter reads only the window before the end of a request, so eviction must
     take the windows of old turns before what the next turn resumes from."""
@@ -1363,15 +1206,6 @@ def test_old_drafter_windows_go_before_the_last_turn(layout: str):
         _run(scheduler, _request(range(num_tokens)))
     _take(scheduler.kv_cache_manager.block_pool, 6)
     assert _hit(scheduler, range(200)) == 192
-
-
-def test_the_end_of_a_conversation_goes_with_its_drafter_blocks():
-    """Without the attention at the end, the drafter blocks there are of no use. They
-    must go before the attention below."""
-    scheduler = _scheduler("dflash")
-    _run(scheduler, _request(range(193)))
-    _take(scheduler.kv_cache_manager.block_pool, 2)
-    assert _hit(scheduler, range(200)) == 176
 
 
 def test_superseded_states_go_before_older_drafter_blocks():
@@ -1383,6 +1217,23 @@ def test_superseded_states_go_before_older_drafter_blocks():
     assert _hit(scheduler, first_turn) == 64
     _take(scheduler.kv_cache_manager.block_pool)
     assert _hit(scheduler, first_turn) == 48
+
+
+def test_reused_drafter_block_is_not_evicted_as_one():
+    """A drafter block loses its key, and a snapshot gets it. When it went idle as a
+    drafter block must not matter any more."""
+    scheduler = _scheduler("mamba+dflash", 64)
+    pool, cache = scheduler.kv_cache_manager.block_pool, _cache(scheduler)
+    _run(scheduler, _request(range(97)))
+    drafts = set(cache.idle_drafts[pool])
+    pool.evict_blocks(drafts)
+    _run(scheduler, _request(range(1000, 1000 + 49 * BS)))
+    held = {
+        b.block_id for n in cache.nodes.values() for group in n.blocks for b in group
+    }
+    assert held & drafts
+    pool.free_blocks(_take(pool, 8))
+    _check(scheduler)
 
 
 @pytest.mark.parametrize("mode", ["snapshot", "block"])
@@ -1443,7 +1294,7 @@ REMOTE = {"extra_args": {"kv_transfer_params": {"do_remote_prefill": True}}}
 )
 @pytest.mark.parametrize(
     "layout",
-    ["fa", "fa2", "mamba", "swa", "kimi", "mamba32", "swa+dflash", "swa+mamba"],
+    ["mamba", "swa", "kimi", "mamba32", "swa+dflash", "swa+mamba"],
 )
 def test_a_failed_load_does_not_cost_others_their_cache(layout: str, case: str):
     """A request loads a prefix that a cached conversation shares, and a third one
@@ -1529,7 +1380,7 @@ def test_connector_with_drafts_selects_the_mode(name, method, supported, monkeyp
     assert warning.called == (not supported)
 
 
-@pytest.mark.parametrize("layout", ["fa", "mamba", "kimi", "mamba32"])
+@pytest.mark.parametrize("layout", ["mamba", "kimi", "mamba32"])
 def test_load_that_ends_inside_a_dcp_block(layout: str):
     """A sharded block spans twice its tokens. Hits are those of block mode."""
     for length, external, max_tokens in ((100, 99, 20), (200, 144, 90)):
@@ -1562,7 +1413,7 @@ def test_pd_decode_evicts_the_previous_state_first():
 
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
-@pytest.mark.parametrize("layout", ["fa", "mamba-only", "swa-only"])
+@pytest.mark.parametrize("layout", ["mamba-only", "swa-only"])
 def test_connector_for_a_single_group(layout: str, mode: str):
     """It gets the blocks of the one group, and what it loads can be hit."""
     scheduler = _connector_scheduler(
@@ -1729,7 +1580,7 @@ def test_full_report_uses_only_the_adopted_prefix(load: bool):
 
 @pytest.mark.parametrize(
     ("layout", "dcp", "starts"),
-    [("fa", 1, [0]), ("kimi", 4, [32] * 4), ("mamba32", 1, [0, 32])],
+    [("kimi", 4, [32] * 4), ("mamba32", 1, [0, 32])],
 )
 def test_full_report_of_a_hit_inside_a_block(layout: str, dcp: int, starts: list[int]):
     scheduler = _scheduler(layout, dcp=dcp)
@@ -1776,11 +1627,11 @@ def _replay(pool: BlockPool, events: list, copies: Counter) -> None:
 
 def _check_hit(cache: SnapshotCache, request: Request) -> None:
     """The blocks of a hit belong to the prompt's prefix. The hit is its longest
-    snapshot. Attention alone and drafters follow other rules, not checked here."""
+    snapshot. Drafters follow other rules, not checked here."""
     layout, hashes = cache.layout, request.block_hashes
     limit = len(hashes) * layout.hash_block_size
     tables, hit, _ = cache.match(hashes, limit, request.num_tokens)
-    if not (layout.ranges or layout.tail_groups):
+    if not layout.tail_groups:
         nodes = [n for n in cache.nodes.values() if n.resumable and n.position <= limit]
         ends = (n.position for n in nodes if n.key == layout.key(hashes, n.position))
         assert hit == max(ends, default=0)
@@ -1961,15 +1812,12 @@ def test_remote_state_cannot_replace_missing_window():
 @pytest.mark.parametrize(
     ("layout", "problem"),
     [
-        *((layout, None) for layout in ("mamba", "swa", "dflash", "sparse-swa")),
+        *((layout, None) for layout in ("mamba", "swa", "mamba+dflash", "sparse-swa")),
         *((layout, None) for layout in ("mamba-only", "swa-only", "swa+mamba-only")),
-        *((layout, None) for layout in ("fa", "fa2", "fa+replay")),
-        ([DFLASH], "without full-attention"),
-        ([_swa(40, bounded_replay=True)], "without full-attention"),
         # A snapshot between two chunks holds no block, so nothing evicts it.
-        (LAYOUTS["chunked"][1:], "without full-attention"),
+        (LAYOUTS["chunked"][1:], "only chunked local attention"),
         ([_group(SinkFullAttentionManager, sink_len=BS)], "SinkFullAttentionManager"),
-        ([FA, HOST], "HiSparse on models without recurrent layers"),
+        ([FA, SWA, HOST], "HiSparse with sliding-window or drafter groups"),
         ([FA, MAMBA, DFLASH, HOST], "HiSparse with sliding-window or drafter groups"),
     ],
 )
@@ -1983,6 +1831,16 @@ def test_layout_selects_the_mode(layout, problem, monkeypatch):
     assert warning.called == (problem is not None)
     assert (problem or "") in str(warning.call_args)
     assert _cache(_scheduler(layout, mode="block")) is None
+
+
+@pytest.mark.parametrize("layout", ["fa", "fa2", "fa+replay", "dflash", [FA, HOST]])
+def test_attention_alone_uses_block_mode(layout, monkeypatch):
+    """It can resume after every block. This is no limit to warn about."""
+    warning = Mock()
+    log = "vllm.v1.core.kv_cache_coordinator.logger.warning_once"
+    monkeypatch.setattr(log, warning)
+    assert _cache(_scheduler(layout, mode="snapshot")) is None
+    assert not warning.called
 
 
 @pytest.mark.parametrize("long_wait", [False, True])
@@ -2054,7 +1912,7 @@ def test_decoding_does_not_retry_old_positions(layout: str):
     assert commit.call_count <= 2 * 840 // BS
 
 
-@pytest.mark.parametrize("layout", ["fa", "swa", "conv", "mamba+mtp"])
+@pytest.mark.parametrize("layout", ["swa", "conv", "mamba+mtp"])
 def test_rejected_draft_is_never_reusable(layout: str):
     """Draft `[7, 13]`, sample `[7, 29]`, around every offset of a block end."""
     for prompt_len in range(28, 45):

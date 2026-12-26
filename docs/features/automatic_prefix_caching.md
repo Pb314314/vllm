@@ -126,24 +126,25 @@ With `--prefix-match-unit`, a request can resume inside a Mamba block, so Replay
 
 ## Snapshot mode
 
-With prefix caching enabled, the engine matches and evicts whole snapshots on supported layouts. A snapshot holds everything the target model needs to resume at one position: the attention KV plus any recurrent state or window. With full attention alone, every common block boundary of the cache groups is such a position, and eviction shortens the least recently used prefix from its end. Snapshots are unrelated to [initialized snapshots](initialized_snapshots.md).
+With prefix caching enabled, the engine matches and evicts whole snapshots on supported layouts. A snapshot holds everything the target model needs to resume at one position: the attention KV plus any recurrent state or window. With only full attention, every block boundary is such a position, so these models use block mode. Snapshots are unrelated to [initialized snapshots](initialized_snapshots.md).
 
 Choose the mode with `--prefix-caching-mode`:
 
-- `snapshot` (default) matches and evicts snapshots. [Setups that are not supported yet](#supported-setups) use block mode, also when you set `snapshot` yourself, and the engine logs a warning with the reason at startup.
+- `snapshot` (default) matches and evicts snapshots. Models with only full attention, with or without a drafter, use block mode, also when you set `snapshot` yourself. [Setups that are not supported yet](#supported-setups) do the same, and the engine logs a warning with the reason at startup.
 - `block` uses block-level matching and eviction in the local cache. Both modes check that remote loads cover all required cache groups.
 
 The mode does not enable prefix caching; `--no-enable-prefix-caching` turns off both.
-In `snapshot` mode, the engine logs the mode in use at startup. The `prefix_caching_mode` label of `vllm:cache_config_info` can show `snapshot` while block mode is in use.
+The engine logs at startup when it uses snapshots. The `prefix_caching_mode` label of `vllm:cache_config_info` can show `snapshot` while block mode is in use.
 
-Without memory pressure, hits usually match block mode. Under pressure the two modes evict different blocks, so a hit can be shorter or longer. On hybrid and sliding-window models, states are also saved and freed at slightly different points. Block mode can also build a sliding window from blocks that different requests saved. Snapshot mode does not, so a request that would need such a window gets a shorter hit. With recurrent states next to the windows, this can last, and with states loaded from another engine there can be no local hit at all. If requests compute the same prefix at the same time, or one skips reading the cache, snapshots hold one copy of it. When eviction or a preemption takes that copy, others hit it again only after a request saves it once more, even if a running request still uses its own copy. Idle snapshot blocks count as free, so admission and `vllm:kv_cache_usage_perc` keep their meaning. `BlockRemoved` is sent when the last cached copy of a key is gone, one event per copy. With `kv_cache_report_mode="full"`, a hit re-sends `BlockStored` without adding a copy.
+Without memory pressure, hits usually match block mode. Under pressure the two modes evict different blocks, so a hit can be shorter or longer. States and windows are also saved and freed at slightly different points. Block mode can also build a sliding window from blocks that different requests saved. Snapshot mode does not, so a request that would need such a window gets a shorter hit. With recurrent states next to the windows, this can last, and with states loaded from another engine there can be no local hit at all. If requests compute the same prefix at the same time, or one skips reading the cache, snapshots hold one copy of it. When eviction or a preemption takes that copy, others hit it again only after a request saves it once more, even if a running request still uses its own copy. Idle snapshot blocks count as free, so admission and `vllm:kv_cache_usage_perc` keep their meaning. `BlockRemoved` is sent when the last cached copy of a key is gone, one event per copy. With `kv_cache_report_mode="full"`, a hit re-sends `BlockStored` without adding a copy.
 
 ### Supported setups
 
+Models with only full attention use block mode, with or without a drafter and the features below. The other rows are for models with sliding windows or recurrent states.
+
 | Setup | Snapshot mode |
 | --- | --- |
-| Full attention alone (one or more groups) | yes |
-| Full attention with bounded window replay | yes, the scheduler still rebuilds the window |
+| Full attention alone (one or more groups), also with bounded window replay | not needed, block mode resumes at every block |
 | Full attention + sparse sliding-window history | yes |
 | Hybrid full attention + Mamba or Gated DeltaNet (e.g. Qwen3.5, Qwen3-Next) | yes |
 | Full attention + sliding-window or chunked local attention, with or without Mamba (e.g. gpt-oss, Llama 4, MiMo) | yes |
@@ -155,7 +156,7 @@ Without memory pressure, hits usually match block mode. Under pressure the two m
 | Decode context parallelism | yes. Neither mode supports it for a target with sliding-window or chunked local attention |
 | KV connectors | yes, except with a DFlash-family drafter (DFlash, DFlash2, DSpark, DSpine, XPress, LiLiCorr) |
 | HiSparse on models with recurrent layers | yes, except with sliding-window groups or a DFlash-family drafter |
-| HiSparse on models without recurrent layers | no |
+| HiSparse on models with sliding windows but no recurrent layers | no |
 | Attention with learned sink tokens (openPangu) or a reference window (R-SWA), and models with only chunked local attention | no |
 
 ## Example workloads

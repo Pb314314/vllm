@@ -20,7 +20,6 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
     pins = Counter(cache.tips.values())
     holds: Counter[int] = Counter()
     roots = set()
-    in_ranges: Counter = Counter()
     for key, node in cache.nodes.items():
         parent = node.parent
         assert node.alive and node.key == key and node.pins == pins[node]
@@ -29,18 +28,6 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         assert all(cache.nodes[child].parent is node for child in node.children)
         if not parent.position:
             roots.add(parent)
-        if layout.ranges:
-            first = parent.position + layout.alignment
-            assert key == cache._key_at(node, first)
-            for gid in layout.kv_group_ids:
-                size = layout.block_sizes[gid]
-                assert node.start[gid] == parent.position // size
-                assert len(node.blocks[gid]) == node.position // size - node.start[gid]
-                # Prompts can share smaller blocks without sharing a boundary.
-                step = layout.alignment // size
-                in_ranges.update(
-                    b.block_hash for b in node.blocks[gid][step - 1 :: step]
-                )
         assert not any(node.blocks[gid] for gid in layout.tail_groups)
         for gid in layout.prefix_group_ids:
             for block in node.blocks[gid]:
@@ -75,7 +62,6 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         if node.queued:
             assert not node.pins or layout.saves_newer_states
             assert node.resumable or not node.children
-    assert set(in_ranges.values()) <= {1}, "two nodes have the same prefix"
     assert roots == set(cache.roots.values())
     assert all(root.key == key for key, root in cache.roots.items())
     if not layout.pending_group_ids:
@@ -90,14 +76,14 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         idle = [b for b in pool.blocks if not (b.ref_cnt or b.is_null)]
         held = [id(block) for block in idle if block.cache_ref_cnt]
         assert sorted(map(id, pool.iter_cached_idle_blocks())) == sorted(held)
-        # Its drafter blocks are listed in the order they went idle.
+        # All its idle drafter blocks are listed, in the order they went idle.
         drafts = {
             block.block_id
             for block in pool.iter_cached_idle_blocks()
             if get_group_id(block.block_hash) in layout.tail_groups
         }
         listed = cache.idle_drafts[pool]
-        assert all(listed[i] == pool.blocks[i].idle_since for i in drafts)
+        assert drafts <= listed.keys()
         assert list(listed.values()) == sorted(listed.values())
         # A lazy store is offered every idle block once.
         num_free = pool.get_num_free_blocks()

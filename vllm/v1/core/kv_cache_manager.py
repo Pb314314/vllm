@@ -1150,7 +1150,7 @@ class KVCacheManager:
 
     def estimate_cached_tokens(self, request: Request) -> int:
         """Estimate the number of tokens cached by the request."""
-        if self.snapshot_cache is not None and not self.snapshot_cache.layout.ranges:
+        if self.snapshot_cache is not None:
             # A detached checkpoint need not be in the request's block table.
             tip = self.snapshot_cache.tips.get(request)
             return tip.position if tip and tip.alive and tip.resumable else 0

@@ -160,7 +160,7 @@ In these models, [KVCacheManager][vllm.v1.core.kv_cache_manager.KVCacheManager] 
 
 ## Prefix caching
 
-This section describes block matching and eviction (`--prefix-caching-mode block`). By default, vLLM uses snapshots, which it matches and evicts as a whole; see [Snapshot mode](../features/automatic_prefix_caching.md#snapshot-mode).
+This section describes block matching and eviction (`--prefix-caching-mode block`). By default, models with sliding-window or recurrent layers use snapshots, which vLLM matches and evicts as a whole; see [Snapshot mode](../features/automatic_prefix_caching.md#snapshot-mode).
 
 For simplicity, we assume `block_size=1` in this section.
 
@@ -225,7 +225,7 @@ The `KVCacheManager` is organized into 3 layers:
 - **[KVCacheManager][vllm.v1.core.kv_cache_manager.KVCacheManager]**: The interface between the scheduler and kv cache management system.
 - **[KVCacheCoordinator][vllm.v1.core.kv_cache_coordinator.KVCacheCoordinator]**: coordinate per-group SingleTypeKVCacheManagers to generate the allocation result of a request. Depending on the model's configuration, one of these coordinators is chosen:
     - **[KVCacheCoordinatorNoPrefixCache][vllm.v1.core.kv_cache_coordinator.KVCacheCoordinatorNoPrefixCache]**: Used when prefix caching is disabled.
-    - **[SnapshotKVCacheCoordinator][vllm.v1.core.snapshot_kv_cache_coordinator.SnapshotKVCacheCoordinator]**: The default with prefix caching. The next two are used in block mode.
+    - **[SnapshotKVCacheCoordinator][vllm.v1.core.snapshot_kv_cache_coordinator.SnapshotKVCacheCoordinator]**: The default with prefix caching for models with sliding-window or recurrent layers. The next two are used in block mode.
     - **[UnitaryKVCacheCoordinator][vllm.v1.core.kv_cache_coordinator.UnitaryKVCacheCoordinator]**: If only one KV cache group. The prefix caching logic is simplified as no intersection is needed.
     - **[HybridKVCacheCoordinator][vllm.v1.core.kv_cache_coordinator.HybridKVCacheCoordinator]**: Handles exactly two KV cache groups (must include one full‑attention group plus one other efficient‑attention group). Other cases are not implemented. You can disable prefix caching to use the KVCacheCoordinatorNoPrefixCache.
 - **[SingleTypeKVCacheManager][vllm.v1.core.single_type_kv_cache_manager.SingleTypeKVCacheManager]**: Each instance manages allocation and prefix caching for one KV cache group, implementing the attention‑type–specific logic (e.g., full attention, sliding window, Mamba).
