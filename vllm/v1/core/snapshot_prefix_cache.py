@@ -229,20 +229,18 @@ class SnapshotCache:
         last = tip if tip is not None and tip.alive else None
         node, start = self._find(request.block_hashes, end, last)
         if node is not None:
-            # If another request is ahead on this path, do not cut it at each block.
-            is_behind = num_cached and start == end < node.position
-            if not is_behind:
-                node = self._split(node, start)
-            if is_behind:
+            if num_cached and start == end < node.position:
+                # Another request is ahead on this path. Do not cut it at each block.
                 return
+            node = self._split(node, start)
         if node is not tip:
             self._move_pin(request, node)
+        if start >= end:
+            return
         new = {
             gid: tables[gid][start // sizes[gid] : end // sizes[gid]]
             for gid in layout.kv_group_ids
         }
-        if start >= end:
-            return
         for gid, blocks in new.items():
             ends = range(start + sizes[gid], end + 1, sizes[gid])
             # A block that lost its key can only have one for a boundary inside it.
