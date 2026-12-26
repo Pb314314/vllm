@@ -13,6 +13,8 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
     """Check the tree, the eviction order and who holds each block."""
     layout = cache.layout
     candidates = Counter(cache.eviction)
+    leaves = {node for node in candidates if not node.children}
+    assert leaves <= cache.eviction.leaves.keys() <= candidates.keys()
     pins = Counter(cache.tips.values())
     holds: Counter[int] = Counter()
     roots = set()

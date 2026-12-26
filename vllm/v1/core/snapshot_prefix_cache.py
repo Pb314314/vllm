@@ -734,9 +734,9 @@ class SnapshotCache:
         state_gids = [gid for gid in gids if gid in self.layout.state_groups]
         node = self.eviction.select(gids, state_gids)
         if node not in self.eviction.deprioritized:
-            held = (node.blocks[gid] for gid in gids) if node else ()
-            blocks = itertools.chain.from_iterable(held)
-            if self._evict_drafts(pool, num_blocks, blocks):
+            lists = [node.blocks[g] for g in gids if node.blocks[g]] if node else []
+            ends = [blocks[i] for blocks in lists for i in (0, -1)]
+            if self._evict_drafts(pool, num_blocks, ends):
                 return
         if node is not None:
             if self.layout.ranges:
@@ -849,6 +849,8 @@ class SnapshotCache:
                 # goes.
                 return
             if parent.resumable:
+                if not parent.children:
+                    self.eviction.add_leaf(parent)
                 return
             if len(parent.children) > 1 and all(
                 old_need[gid] > min(parent.need[gid], parent.start[gid])
