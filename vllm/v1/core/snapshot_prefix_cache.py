@@ -21,7 +21,7 @@ block.
 import itertools
 import sys
 from bisect import bisect_left
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict
 from collections.abc import Container, Iterable, Iterator, Mapping, Sequence, Set
 from functools import partial
 
@@ -59,12 +59,6 @@ class SnapshotCache:
         # Each group's pool. Block IDs are only unique within a pool.
         self.pools: Sequence[BlockPool] = ()
         self.pool_gids: dict[BlockPool, list[int]] = {}
-        # Per pool, when its drafter blocks went idle, oldest first. Each is evicted
-        # by its own last use. Some are in use again.
-        self.idle_drafts: defaultdict[BlockPool, OrderedDict[int, int]] = defaultdict(
-            OrderedDict
-        )
-        self.idle_clock = itertools.count(1)
         self.nodes: dict[BlockHash, Snapshot] = {}
         # Pinned nodes at position 0, by the key of the first boundary below.
         self.roots: dict[BlockHash, Snapshot] = {}
@@ -775,36 +769,25 @@ class SnapshotCache:
         self._trim(node, step * (cdiv(end, step) - cdiv(num_blocks, num_per_step)))
         return True
 
-    def note_idle(self, pool: BlockPool, blocks: Iterable[KVCacheBlock]) -> None:
-        """Remember when `blocks` went idle, in this order."""
-        drafts = self.idle_drafts[pool]
-        for block in blocks:
-            block.idle_since = next(self.idle_clock)
-            assert block.block_hash is not None
-            if get_group_id(block.block_hash) in self.layout.tail_groups:
-                drafts[block.block_id] = block.idle_since
-                drafts.move_to_end(block.block_id)
-
     def _evict_drafts(
         self, pool: BlockPool, num_blocks: int, others: Iterable[KVCacheBlock]
     ) -> bool:
         """Free up to `num_blocks` drafter blocks that went idle before `others`."""
-        drafts = self.idle_drafts[pool]
-        if not drafts:
+        tail_groups = self.layout.tail_groups
+        if not tail_groups:
             return False
-        idle = (block.idle_since for block in others if not block.ref_cnt)
-        end = min(idle, default=sys.maxsize)
-        older: list[KVCacheBlock] = []
-        while drafts and len(older) < num_blocks:
-            block_id, since = next(iter(drafts.items()))
-            if since > end:
-                break
-            del drafts[block_id]
-            block = pool.blocks[block_id]
-            if block.idle_since == since and block.cache_ref_cnt and not block.ref_cnt:
-                older.append(block)
-        self._release({self.pool_gids[pool][0]: older})
-        return bool(older)
+        ids = {block.block_id for block in others}
+        older = itertools.takewhile(
+            lambda block: block.block_id not in ids, pool.iter_cached_idle_blocks()
+        )
+        drafts = (
+            block
+            for block in older
+            if block.block_hash and get_group_id(block.block_hash) in tail_groups
+        )
+        found = list(itertools.islice(drafts, num_blocks))
+        self._release({self.pool_gids[pool][0]: found})
+        return bool(found)
 
     def _release(
         self, blocks: dict[int, list[KVCacheBlock]], keep_keys: bool = False
@@ -1047,6 +1030,6 @@ class SnapshotCache:
         for node in self.nodes.values():
             node.alive = False
         by_request = (self.tips, self.resumed, self.loads)
-        shared = (self.nodes, self.roots, self.idle_drafts, self.pending_loads)
+        shared = (self.nodes, self.roots, self.pending_loads)
         for entries in (*shared, *by_request, self.eviction):
             entries.clear()
