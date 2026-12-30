@@ -417,7 +417,7 @@ def test_chain_outlives_the_states_of_replaced_snapshots(start, window):
     replaces it. With Store chunks smaller than a block, the chunks of its
     partial block are KV of the longer one and must survive that."""
     store = SnapshotStore()
-    instance = start(store, window=window, store_chunk_size=HASH_BLOCK_SIZE)
+    instance = start(store, window=window, store_chunk_size=2 * HASH_BLOCK_SIZE)
     instance.run(_tokens(45))
     instance.run(_tokens(90))
     *replaced, last = store.snapshots.values()
