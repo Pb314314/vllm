@@ -411,6 +411,20 @@ def test_lost_object_shortens_the_hit(start):
     assert instance.run(_tokens(100)) == (0, 80)
 
 
+def test_failed_commits_are_counted(start, monkeypatch):
+    """Without its snapshot a stored prefix cannot be found, so a commit the
+    master rejects must show up in the metrics."""
+    store = SnapshotStore()
+    instance = start(store)
+    monkeypatch.setattr(store, "batch_commit_prefix_snapshot", lambda _: [-704])
+    instance.run(_tokens(45))
+    stats = instance.workers[0].get_kv_connector_stats()
+    assert stats is not None
+    reduced = stats.reduce()
+    assert reduced["snapshot_commit_count"] > 0
+    assert reduced["snapshot_commit_error_count"] == reduced["snapshot_commit_count"]
+
+
 @pytest.mark.parametrize("window", [False, True])
 def test_chain_outlives_the_states_of_replaced_snapshots(start, window):
     """The master evicts the states of a snapshot first once a longer one

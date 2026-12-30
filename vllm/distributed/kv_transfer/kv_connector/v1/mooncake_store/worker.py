@@ -1987,6 +1987,7 @@ class MooncakeStoreWorker:
                 (db.store_layout.block_size, db.chunk_size, sorted(prefixes))
                 for db, prefixes in zip(self.token_dbs, self._lookup_key_prefixes)
             ],
+            record_operation=self._record_kv_connector_operation,
         )
 
     def _setup_store(self, config: MooncakeStoreConfig) -> None:

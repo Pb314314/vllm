@@ -10,6 +10,7 @@ are core's rules (`PrefixHitRules`).
 
 import hashlib
 import itertools
+import time
 from bisect import bisect_right
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -33,7 +34,8 @@ class PrefixSnapshots:
 
     `object_names` gives the Store objects of keys on every rank: those of full
     chunks and those of partial last chunks. `identity` is what the objects of
-    two incompatible deployments differ in.
+    two incompatible deployments differ in. `record_operation` takes one row of
+    telemetry.
     """
 
     def __init__(
@@ -42,10 +44,12 @@ class PrefixSnapshots:
         rules: PrefixHitRules,
         object_names: Callable[[KVKeys], tuple[list[str], list[str]]],
         identity: object,
+        record_operation: Callable[..., None],
     ):
         self._store = store
         self._rules = rules
         self._object_names = object_names
+        self._record_operation = record_operation
         self._namespace = hashlib.sha256(repr(identity).encode()).hexdigest()[:8]
         self._committer = ThreadPoolExecutor(1, "MooncakeSnapshotCommitter")
 
@@ -88,11 +92,19 @@ class PrefixSnapshots:
 
     def _commit_all(self, commits: list[SnapshotCommit]) -> None:
         for commit in commits:
+            start_time = time.perf_counter()
+            code = None
             try:
                 code = self._commit(commit)
             except Exception:
                 logger.exception("Mooncake snapshot commit failed")
-                continue
+            self._record_operation(
+                "snapshot_commit",
+                time.perf_counter() - start_time,
+                1,
+                status="error" if code != 0 else "ok",
+                num_failed_keys=int(code != 0),
+            )
             if code == OBJECT_NOT_FOUND:
                 # A rank failed to store an object, or one is evicted already.
                 logger.debug("Mooncake snapshot at %d lacks KV", commit.num_tokens)
