@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any
 
@@ -919,6 +919,16 @@ class BlockPool:
             self.free_block_queue.num_free_blocks
             + self.cached_idle_queue.num_free_blocks
         )
+
+    def get_num_unheld_free_blocks(self) -> int:
+        """Get the number of free blocks that the prefix cache does not hold."""
+        return self.free_block_queue.num_free_blocks
+
+    def iter_free_blocks(self) -> Iterator[KVCacheBlock]:
+        """Yield all free blocks: first those that the prefix cache does not hold, in
+        eviction order, then the others, in the order they went idle."""
+        yield from self.free_block_queue.iter_blocks_after(None)
+        yield from self.cached_idle_queue.iter_blocks_after(None)
 
     def get_num_uncached_free_blocks(self, limit: int) -> int:
         """Count, up to `limit`, the leading uncached free blocks that

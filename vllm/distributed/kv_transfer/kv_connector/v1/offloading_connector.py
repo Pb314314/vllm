@@ -209,7 +209,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         if not self._bounding_group_ids:
             return None
         assert self._kv_cache_manager is not None
-        if self._kv_cache_manager.snapshot_cache is not None:
+        if self._kv_cache_manager.resumes_only_from_snapshots:
             # A load could end where no snapshot has its window or state.
             return 0
         per_group_hits = self._kv_cache_manager.get_num_cached_tokens_per_group(request)

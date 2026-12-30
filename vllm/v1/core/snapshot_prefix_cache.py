@@ -82,14 +82,24 @@ class SnapshotCache(SnapshotTree):
         self.num_turns_from = [0, 0]
         # Blocks that are kept for themselves, by their pool and block ID.
         self.kept: defaultdict[BlockPool, dict[int, Snapshot]] = defaultdict(dict)
-        # Requests whose synchronous load can still fail, as the scheduler tracks them.
-        # A failure takes their blocks, so others must not come to depend on these.
-        self.pending_loads: dict[str, tuple[list[int], ...]] = {}
+        # Requests whose synchronous load can still fail. A failure takes their blocks,
+        # so others must not come to depend on these.
+        self.pending_loads: set[str] = set()
         # States that running requests keep allocated for others.
         self.held_states: dict[Request, list[KVCacheBlock]] = {}
         # Where prompts part, by the key of the shared prefix. The one used last is
         # at the end. They outlive their snapshots.
         self.forks: OrderedDict[BlockHash, int] = OrderedDict()
+
+    def connect(self, pools: Sequence[BlockPool]) -> None:
+        """Cache the blocks of these pools, one per group. Call again if a group
+        changes pools, before anything is cached."""
+        assert not self.nodes
+        self.pools = pools
+        self.pool_gids.clear()
+        for gid in self.layout.cacheable_group_ids:
+            pools[gid].prefix_cache = self
+            self.pool_gids.setdefault(pools[gid], []).append(gid)
 
     def match(
         self,
@@ -152,7 +162,7 @@ class SnapshotCache(SnapshotTree):
         """Pin the last snapshot of the hit that the scheduler accepted. With
         `is_loading`, a connector supplies the states."""
         if is_loading and is_sync:
-            self.pending_loads[request.request_id] = ()
+            self.pending_loads.add(request.request_id)
         layout = self.layout
         node = self._last_snapshot(request.block_hashes, num_tokens)
         if node is not None:
@@ -177,6 +187,14 @@ class SnapshotCache(SnapshotTree):
                     # Follow the traffic.
                     self.num_turns_from = [n // 2 for n in self.num_turns_from]
 
+    def finish_sync_load(self, request_id: str) -> None:
+        """The request's synchronous load can no longer fail."""
+        self.pending_loads.discard(request_id)
+
+    def pin_last_snapshot(self, request: Request) -> None:
+        """Let the request go on from the last snapshot of its tokens."""
+        self._move_pin(request, self._last_snapshot(request.block_hashes, sys.maxsize))
+
     def _hold_shared_states(self, request: Request, node: Snapshot) -> None:
         """Keep the states at a fork allocated while the request runs. It keeps the
         attention KV up to there, which others cannot use without them."""
@@ -190,14 +208,18 @@ class SnapshotCache(SnapshotTree):
         if len(self.forks) > _MAX_KNOWN_FORKS:
             self.forks.popitem(last=False)
         tables = self.restore(node, self.layout.state_groups)
-        held = self.held_states.setdefault(request, [])
         for gid in self.layout.state_groups:
-            states = trim_null_head(tables[gid])
-            self.pools[gid].touch(states)
-            held += states
+            self.hold_states(request, gid, trim_null_head(tables[gid]))
+
+    def hold_states(
+        self, request: Request, gid: int, states: Sequence[KVCacheBlock]
+    ) -> None:
+        """Keep these states allocated until the request ends or lacks blocks."""
+        self.pools[gid].touch(states)
+        self.held_states.setdefault(request, []).extend(states)
 
     def release_states(self, request: Request) -> None:
-        """Give up the states that the request keeps for others."""
+        """Give up the states that the request keeps allocated."""
         self.pools[0].free_blocks(self.held_states.pop(request, ()))
 
     def _is_left_behind(self, node: Snapshot) -> bool:
@@ -384,13 +406,13 @@ class SnapshotCache(SnapshotTree):
     def make_room(self, pool: BlockPool, num_blocks: int) -> None:
         """Evict snapshots until `pool` can allocate `num_blocks`."""
         victims = self._victims(pool)
-        while (short := num_blocks - pool.free_block_queue.num_free_blocks) > 0:
+        while pool.get_num_unheld_free_blocks() < num_blocks:
             if (node := next(victims, None)) is not None:
                 self._drop(node)
                 continue
             # Requests pin the rest. Give up those with the oldest idle blocks.
-            idle = pool.cached_idle_queue.iter_blocks_after(None)
-            lost = {block.block_id for block in itertools.islice(idle, short)}
+            free = itertools.islice(pool.iter_free_blocks(), num_blocks)
+            lost = {block.block_id for block in free if block.cache_ref_cnt}
             assert lost, "idle blocks out of sync with the cache's holds"
             self.invalidate(pool, lost)
             victims = self._victims(pool)

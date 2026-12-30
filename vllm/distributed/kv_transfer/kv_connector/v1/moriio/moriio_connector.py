@@ -406,10 +406,9 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
                 MoRIIOConnectorScheduler(vllm_config, self.engine_id, kv_cache_config)
             )
             self.connector_worker: MoRIIOConnectorWorker | None = None
-            if self.connector_scheduler.is_producer:
-                self.num_receiver_computed_tokens = (
-                    self.connector_scheduler._write_load_backoff
-                )
+            self.num_receiver_computed_tokens = (
+                self.connector_scheduler.num_receiver_computed_tokens
+            )
         elif role == KVConnectorRole.WORKER:
             self.connector_scheduler = None
             self.connector_worker = MoRIIOConnectorWorker(
@@ -1005,6 +1004,9 @@ class MoRIIOConnectorScheduler:
         # Global DP rank for pinned request ownership check.
         self._global_dp_rank = self.vllm_config.parallel_config.data_parallel_rank
         self.is_producer = self.kv_transfer_config.kv_role == "kv_producer"
+        self.num_receiver_computed_tokens = (
+            self._write_load_backoff if self.is_producer else 0
+        )
         # Requests that need to start recv/send.
         # New requests are added by update_state_after_alloc in
         # the scheduler. Used to make metadata passed to Worker.

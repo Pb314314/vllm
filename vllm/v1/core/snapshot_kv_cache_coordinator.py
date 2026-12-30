@@ -79,21 +79,12 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         self.connect_pools()
 
     def connect_pools(self) -> None:
-        """Cache the blocks of every group's pool. Call again if a group changes
-        pools, before anything is cached."""
-        assert not self.snapshot_cache.nodes
-        pools = [manager.block_pool for manager in self.single_type_managers]
-        cache = self.snapshot_cache
-        cache.pools = pools
-        cache.pool_gids.clear()
-        for gid in self.layout.cacheable_group_ids:
-            pool = pools[gid]
-            pool.prefix_cache = cache
-            cache.pool_gids.setdefault(pool, []).append(gid)
+        """Let the cache use every group's pool. Call again if a group changes pools."""
+        self.snapshot_cache.connect([m.block_pool for m in self.single_type_managers])
 
     def reset_prefix_cache(self) -> bool:
         """Snapshots span pools, so reset either all of them or none."""
-        for pool in self.snapshot_cache.pools:
+        for pool in (manager.block_pool for manager in self.single_type_managers):
             if pool.get_num_free_blocks() != pool.num_gpu_blocks - 1:
                 return pool.reset_prefix_cache()  # Fails and logs why.
         return super().reset_prefix_cache()
@@ -185,11 +176,7 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             manager.cache_blocks_on_free(request)
         self._commit_snapshots(request)
         completed_turn = self._completed_turn(request)
-        # Set by the router. Connectors reset the values, but leave the keys in place.
-        params = request.kv_transfer_params or {}
-        is_remote = not params.get("do_remote_decode") and (
-            "do_remote_prefill" in params or "remote_prefiller" in params
-        )
+        is_remote = request.has_remote_prefill
         if completed_turn and is_remote and self.layout.saves_newer_states:
             # A prefill node supplies the state of the next turn, so attention KV past
             # the last one here saves a part of that transfer.

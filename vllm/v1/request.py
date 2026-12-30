@@ -366,6 +366,15 @@ class Request:
         return min(limit for limit in limits if limit is not None)
 
     @property
+    def has_remote_prefill(self) -> bool:
+        """Whether another node runs the prefill, as the router says. Connectors reset
+        the values, but leave the keys in place."""
+        params = self.kv_transfer_params or {}
+        return not params.get("do_remote_decode") and (
+            "do_remote_prefill" in params or "remote_prefiller" in params
+        )
+
+    @property
     def skip_reading_external_kv(self) -> bool:
         # KV connector hits are not bounded by prefix_cache_hit_limit, so a
         # bounded request reuses only the local prefix cache.

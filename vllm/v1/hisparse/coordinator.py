@@ -1063,11 +1063,13 @@ class HiSparseCoordinator:
             state = self.request_states[request_id]
             while state.num_host_synced_prefix_pages in state.host_synced_pages:
                 state.num_host_synced_prefix_pages += 1
-            publication, snapshots = state.pending_publication, self.snapshots
-            start = snapshots._num_cached_tokens(request_id) if snapshots else 0
+            publication, manager = state.pending_publication, self.host_manager
+            assert manager is not None
+            num_written = manager.num_cached_block.get(request_id, 0)
             self._publish_if_host_synced(request_id)
-            if snapshots is not None and publication is not None:
-                snapshots._commit_snapshots(publication.request, start)
+            if self.snapshots is not None and publication is not None:
+                start = num_written * manager.block_size
+                self.snapshots.commit_written(publication.request, start)
 
     def _publish_finished_prefix(self, state: _HiSparseRequestState) -> None:
         publication = state.pending_publication

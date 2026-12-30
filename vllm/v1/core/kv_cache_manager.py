@@ -376,6 +376,17 @@ class KVCacheManager:
             num_tokens=block.block_hash_num_tokens,
         )
 
+    @property
+    def resumes_only_from_snapshots(self) -> bool:
+        """Whether a prefix that every group has cached can still be no place to
+        resume from."""
+        return self.snapshot_cache is not None
+
+    def finish_sync_load(self, request_id: str) -> None:
+        """Note that the step that loaded KV for this request has been processed."""
+        if self.snapshot_cache is not None:
+            self.snapshot_cache.finish_sync_load(request_id)
+
     def iter_free_block_hashes(self, max_blocks: int) -> Iterator[BlockHashInfo]:
         """Yield hash metadata for up to `max_blocks` free blocks: first those that
         no snapshot holds, in eviction order, then the others, oldest first."""
@@ -383,9 +394,7 @@ class KVCacheManager:
             return
         pool = self.block_pool
         aliases = pool.cached_block_hashes_by_block
-        queues = (pool.free_block_queue, pool.cached_idle_queue)
-        idle = itertools.chain.from_iterable(q.iter_blocks_after(None) for q in queues)
-        for block in itertools.islice(idle, max_blocks):
+        for block in itertools.islice(pool.iter_free_blocks(), max_blocks):
             bid = block.block_id
             secondary = aliases.get(bid) if aliases else None
             yield BlockHashInfo(

@@ -420,8 +420,6 @@ class Scheduler(SchedulerInterface):
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
-            if (cache := self.kv_cache_manager.snapshot_cache) is not None:
-                cache.pending_loads = self._sync_kv_load_blocks
         self.kv_checksum = KVChecksumScheduler.create(
             self.vllm_config, self.kv_cache_manager, self.connector
         )
@@ -2777,6 +2775,7 @@ class Scheduler(SchedulerInterface):
                 r for r in self._sync_kv_load_blocks if r in num_scheduled_tokens
             ]:
                 del self._sync_kv_load_blocks[req_id]
+                self.kv_cache_manager.finish_sync_load(req_id)
         if kv_connector_output and kv_connector_output.invalid_block_ids:
             # These blocks contain externally computed tokens that failed to
             # load. Identify affected requests and adjust their computed token
