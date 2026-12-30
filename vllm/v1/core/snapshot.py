@@ -193,7 +193,7 @@ class SnapshotTree:
         blocks: list[list[KVCacheBlock]] = [[] for _ in layout.block_sizes]
         share = layout.sub_block and not can_fail
         # Up to a fork, `_inherit` moves the others to the new copies instead.
-        share_between = position > shared_end
+        share_between = bool(parent.children) and position > shared_end
         starts = [0] * len(layout.block_sizes)
         need = starts.copy()
         # Windows first: they are the ones that can be missing.
