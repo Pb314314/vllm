@@ -20,6 +20,7 @@ import vllm.v1.core.kv_cache_manager as kv_cache_manager
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from tests.v1.kv_connector.unit.utils import occupy_free_blocks
 from vllm.config import KVTransferConfig, VllmConfig
+from vllm.config.cache import PrefixCachingMode
 from vllm.distributed.kv_events import (
     MEDIUM_CPU,
     MEDIUM_GPU,
@@ -7751,6 +7752,35 @@ def test_full_report_with_dcp_uses_effective_block_size():
         # num_tokens - 1, so only complete prefix blocks are reported.
         assert event.block_hashes == prime_hashes[: len(event.block_hashes)]
         assert len(event.block_hashes) >= 1
+
+
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+def test_full_report_leaves_out_a_partial_block(mode: PrefixCachingMode):
+    """A hit can end inside a block, which has no hash to report yet. With a
+    connector, snapshot mode reports the hit from the same lookup."""
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(16, 32, ["full", "mamba"]),
+        max_model_len=64,
+        enable_caching=True,
+        enable_kv_cache_events=True,
+        hash_block_size=8,
+        prefix_caching_mode=mode,
+    )
+    prime = make_request("prime", list(range(25)), 8, sha256)
+    assert manager.allocate_slots(prime, 24) is not None
+    manager.free(prime)
+    manager.take_events()
+
+    trigger = make_request("trigger", list(range(25)), 8, sha256)
+    trigger.kv_cache_report_mode = "full"
+    lookup = manager.get_computed_blocks
+    if mode == "snapshot":
+        lookup = manager.get_computed_blocks_for_connector
+    assert lookup(trigger)[1] == 24
+    assert [event.token_ids for event in manager.take_events()] == [
+        list(range(16)),
+        list(range(16)),
+    ]
 
 
 @pytest.mark.parametrize("prompt_len", [1, 2, 3, 4, 5])
