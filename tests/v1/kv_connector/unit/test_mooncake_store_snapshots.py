@@ -17,6 +17,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
     MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (
+    LOOKUP_MODE,
+)
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -64,6 +67,8 @@ class PerKeyStore:
     def batch_is_exist(self, keys):
         return [int(key in self.objects) for key in keys]
 
+    batch_probe_key = batch_is_exist
+
     def batch_put_from_multi_buffers(self, keys, *args):
         self.objects.update(keys)
         return [0] * len(keys)
@@ -83,6 +88,7 @@ class SnapshotStore(PerKeyStore):
         super().__init__()
         self.snapshots: dict[str, tuple[str, list[str], list[str], bool]] = {}
         self.commit_codes: list[int] = []
+        self.match_leases: list[bool] = []
 
     def _readable(self, snapshot_id: str, held: set[str]) -> bool:
         """Whether the KV of the snapshot's chain past `held` is here."""
@@ -108,6 +114,7 @@ class SnapshotStore(PerKeyStore):
         return codes
 
     def match_prefix_snapshot(self, ids, id_size, held=0, lease=True):
+        self.match_leases.append(lease)
         candidates = [ids[i : i + id_size] for i in range(0, len(ids), id_size)]
         for i in range(len(candidates) - 1, held - 1, -1):
             if (
@@ -121,9 +128,6 @@ class SnapshotStore(PerKeyStore):
 
 class OldMasterStore(SnapshotStore):
     """A client with the snapshot calls, on a master without them."""
-
-    def batch_commit_prefix_snapshot(self, snapshots):
-        raise AssertionError("committed a snapshot to a master without them")
 
     def match_prefix_snapshot(self, ids, id_size, held=0, lease=True):
         return -900
@@ -430,9 +434,33 @@ def test_falls_back_to_per_key_lookup(start, store_cls):
     assert not getattr(store, "commit_codes", [])
 
 
-def test_failed_match_asks_per_key(start, monkeypatch):
+@pytest.mark.parametrize(
+    "answer", [{"return_value": -900}, {"side_effect": RuntimeError("no master")}]
+)
+def test_failed_match_asks_per_key(start, monkeypatch, answer):
     store = SnapshotStore()
     instance = start(store)
     instance.run(_tokens(45))
-    monkeypatch.setattr(store, "match_prefix_snapshot", lambda *a, **k: -900)
+    monkeypatch.setattr(store, "match_prefix_snapshot", MagicMock(**answer))
     assert instance.run(_tokens(90)) == (0, 44)
+    stats = instance.workers[0].get_kv_connector_stats()
+    assert stats is not None and stats.reduce()["lookup_match_error_count"] > 0
+
+
+@pytest.mark.parametrize("store_cls", [SnapshotStore, OldMasterStore])
+def test_selective_lease_takes_one_call(start, monkeypatch, store_cls):
+    """A match leases what the hit loads, so no lease call follows it. Where
+    snapshots turned themselves off, the lookup leases what it finds."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store = store_cls()
+    instance = start(store)
+    instance.run(_tokens(45))
+    store.match_leases.clear()
+    key_presence = MagicMock(wraps=instance.workers[0].key_presence)
+    monkeypatch.setattr(instance.workers[0], "key_presence", key_presence)
+    assert instance.scheduler.reset_prefix_cache()
+    instance.add(_tokens(90))
+    instance.step()
+    assert [call.args[1] for call in key_presence.call_args_list] == [LOOKUP_MODE]
+    assert store.match_leases == ([True] if store_cls is SnapshotStore else [])
+    assert store.loaded

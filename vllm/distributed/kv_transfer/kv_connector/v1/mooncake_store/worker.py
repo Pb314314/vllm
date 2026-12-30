@@ -83,7 +83,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
     LEASE_MODE,
-    LOOKUP_MODE,
     PRESENCE_MODES,
     PRESENCE_MSG,
     PROBE_MODE,
@@ -1984,7 +1983,8 @@ class MooncakeStoreWorker:
             PrefixHitRules(self._kv_cache_config, vllm_config),
             lambda keys: self._key_objects(keys)[0],
             identity=[
-                (db.store_layout.block_size, db.chunk_size, prefixes)
+                # PP sizes that share objects list them in different orders.
+                (db.store_layout.block_size, db.chunk_size, sorted(prefixes))
                 for db, prefixes in zip(self.token_dbs, self._lookup_key_prefixes)
             ],
         )
@@ -2806,12 +2806,17 @@ class MooncakeStoreWorker:
             walks.append((chunks, len(prefixes)))
         return names, walks
 
-    def _match_snapshot(self, keys: KVKeys, mode: bytes) -> list[bool] | None:
+    def _match_snapshot(self, keys: KVKeys) -> list[bool] | None:
         """`key_presence` from the deepest snapshot past the local hit: core
-        then finds a hit of its length. None without an answer."""
+        then finds a hit of its length. Leases what that hit loads; shorter
+        hits may lack keys this reports. None without an answer."""
         assert self.snapshots is not None
         start_time = time.perf_counter()
-        hit = self.snapshots.match(keys, lease=mode == LOOKUP_MODE)
+        hit = None
+        try:
+            hit = self.snapshots.match(keys, lease=True)
+        except Exception as e:
+            logger.error("Mooncake lookup falls back to per-key checks: %s", e)
         self._record_kv_connector_operation(
             "lookup_match",
             time.perf_counter() - start_time,
@@ -2832,8 +2837,8 @@ class MooncakeStoreWorker:
         """
         if self._capacity_only:
             return [False] * len(keys)
-        if self.snapshots is not None and mode != LEASE_MODE:
-            present = self._match_snapshot(keys, mode)
+        if self.snapshots is not None:
+            present = self._match_snapshot(keys)
             if present is not None:
                 return present
         names, walks = self._key_objects(keys)

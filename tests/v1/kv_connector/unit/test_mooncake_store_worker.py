@@ -3628,10 +3628,12 @@ def pp_stage_worker(tmp_path, monkeypatch, exchange_pp_prefixes):
         *,
         num_layers: int = 2,
         draft_layers: tuple[str, ...] = (),
+        mamba: bool = False,
         **config,
     ):
-        """One attention group holds the model's layers. The draft model's
-        layers run on the last stage, in that group."""
+        """One attention group holds the model's layers, and with `mamba` a
+        second group their states. The draft model's layers run on the last
+        stage, in the attention group."""
         monkeypatch.setattr(
             _FakeModelConfig, "get_total_num_hidden_layers", lambda _: num_layers
         )
@@ -3648,19 +3650,37 @@ def pp_stage_worker(tmp_path, monkeypatch, exchange_pp_prefixes):
         group = make_kv_cache_group(
             [name for layers in stage_layers for name in layers], _PP_ATTENTION
         )
+        groups = [group]
+        if mamba:
+            states = [f"model.layers.{i}.mamba" for i in range(num_layers)]
+            for stage, layers in enumerate(stage_layers):
+                layers += states[
+                    slice(*worker.get_pp_indices(num_layers, stage, pp_size))
+                ]
+            groups.append(
+                make_kv_cache_group(
+                    states,
+                    mamba_layer(
+                        block_size=_PP_ATTENTION.block_size,
+                        shapes=((4, 4),),
+                        dtypes=(torch.float32,),
+                        enable_prefix_caching=True,
+                    ),
+                )
+            )
         kv_cache_config = KVCacheConfig(
             num_blocks=10,
             kv_cache_tensors=[],
-            kv_cache_groups=[group.for_layers(stage_layers[rank])],
+            kv_cache_groups=[g.for_layers(stage_layers[rank]) for g in groups],
         )
         return worker.MooncakeStoreWorker(
             _make_vllm_config(
-                rank=rank,
+                rank=rank * config.get("tensor_parallel_size", 1),
                 pipeline_parallel_size=pp_size,
                 extra_config=extra_config,
                 **config,
             ),
-            as_pipeline_stage(kv_cache_config, [group], stage_layers),
+            as_pipeline_stage(kv_cache_config, groups, stage_layers),
         )
 
     return build
@@ -3828,6 +3848,29 @@ def test_every_pp_stage_looks_up_the_last_stage_with_its_draft_layers(
     exchange_pp_prefixes(stages)
     for stage in stages:
         assert stage._lookup_key_prefixes == pp1._lookup_key_prefixes
+
+
+@pytest.mark.cpu_test
+def test_store_pp_size_shares_snapshots_between_pp_sizes(
+    pp_stage_worker, exchange_pp_prefixes, monkeypatch
+):
+    """Instances that share objects ask the master for the same snapshots."""
+    _patch_worker_runtime(monkeypatch, tp_size=2)
+    config = {"store_pp_size": 2}
+    kwargs = {"mamba": True, "tensor_parallel_size": 2}
+    pp1 = pp_stage_worker(1, 0, config, **kwargs)
+    stages = [pp_stage_worker(2, rank, config, **kwargs) for rank in (0, 1)]
+    exchange_pp_prefixes(stages[:1])
+    keys = KVKeys((), (), (), _hashes(b"h0" * 16), 16, range(16, 17, 16))
+    match = pp1.store.match_prefix_snapshot
+    match.return_value = -1
+    ids = []
+    for w in (pp1, stages[0]):
+        # The rank prefixes of every stage are known only now.
+        w._init_snapshots(_make_vllm_config())
+        w.snapshots.match(keys, lease=False)
+        ids.append(match.call_args.args[0])
+    assert ids[0] == ids[1]
 
 
 @pytest.mark.parametrize("tp_size", [2, 4])

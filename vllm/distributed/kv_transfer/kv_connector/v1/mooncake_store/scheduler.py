@@ -8,6 +8,7 @@
 from collections.abc import Sequence
 
 from vllm.config import VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.store.loads import PrefixHitRules
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
     MooncakeStoreCoordinator,
@@ -176,16 +177,16 @@ class MooncakeStoreScheduler:
         self._kv_cache_manager: KVCacheManager | None = None
         self._num_workers = vllm_config.parallel_config.world_size
         self._next_store_job_id = 0
-        # store_job_id -> (referenced block ids, ranks yet to report completion)
-        self._pinned_saves: dict[int, tuple[list[int], int]] = {}
-        self._prefix_snapshots = kvc_extra_config.get("prefix_snapshots", False)
-        self._hit_alignment = (
-            kv_cache_config.cache_hit_alignment_tokens or self._block_size
-        )
-        # store_job_id -> the snapshots its states complete, and those whose
-        # job every rank has finished, for the next step's metadata.
-        self._saving_snapshots: dict[int, list[SnapshotCommit]] = {}
+        # store_job_id -> (referenced block ids, ranks yet to report completion,
+        # snapshots its states complete)
+        self._pinned_saves: dict[int, tuple[list[int], int, list[SnapshotCommit]]] = {}
+        # Snapshots every rank has stored, for the next step's metadata.
         self._saved_snapshots: list[SnapshotCommit] = []
+        self._snapshot_rules = (
+            PrefixHitRules(kv_cache_config, vllm_config)
+            if kvc_extra_config.get("prefix_snapshots", False)
+            else None
+        )
 
         # Per-request state
         # Save progress starts when a request is scheduled for compute.
@@ -349,28 +350,29 @@ class MooncakeStoreScheduler:
         meta.snapshot_commits, self._saved_snapshots = self._saved_snapshots, []
         return meta
 
-    def _track_snapshots(self, request: Request, req_meta: ReqMeta) -> None:
-        """Note the prefixes that become resumable once every rank has finished
+    def _snapshots(self, request: Request, req_meta: ReqMeta) -> list[SnapshotCommit]:
+        """The prefixes that become resumable once every rank has finished
         `req_meta`: those whose Mamba states it stores."""
-        if not self._prefix_snapshots:
-            return
-        assert req_meta.store_job_id is not None
-        alignment = self._hit_alignment
-        junction = request.shared_prefix_boundary // alignment * alignment
+        rules = self._snapshot_rules
+        if rules is None:
+            return []
+        hash_block_size = self._hash_block_size
+        hit_lengths = rules.hit_lengths(len(req_meta.block_hashes) * hash_block_size)
+        # Empty, or the shared prefix core keeps a state for.
+        junction = rules.hit_lengths(request.shared_prefix_boundary)[-1:]
         ends = {
             put.num_tokens
             for put in req_meta.boundary_puts or []
             if put.group_id in self._boundary_state_group_ids
         }
-        self._saving_snapshots[req_meta.store_job_id] = [
+        return [
             SnapshotCommit(
-                req_meta.block_hashes[: end // self._hash_block_size],
+                req_meta.block_hashes[: end // hash_block_size],
                 end,
-                tip=end != junction,
+                tip=end not in junction,
             )
             for end in sorted(ends)
-            if end % alignment == 0
-            and end // self._hash_block_size <= len(req_meta.block_hashes)
+            if end in hit_lengths
         ]
 
     def _apply_current_save_block_ids(
@@ -455,12 +457,13 @@ class MooncakeStoreScheduler:
             assert NULL_BLOCK_ID not in block_ids
             if not block_ids:
                 continue
-            self._pinned_saves[store_job_id] = (block_ids, self._num_workers)
+            snapshots = (
+                self._snapshots(self._unfinished_requests[req_meta.req_id], req_meta)
+                if req_meta.boundary_puts
+                else []
+            )
+            self._pinned_saves[store_job_id] = (block_ids, self._num_workers, snapshots)
             kv_cache_manager.touch_block_ids(block_ids)
-            if req_meta.boundary_puts:
-                self._track_snapshots(
-                    self._unfinished_requests[req_meta.req_id], req_meta
-                )
 
     def register_finished_lookahead_save(
         self,
@@ -573,11 +576,14 @@ class MooncakeStoreScheduler:
         assert request.request_id not in self._finished_partial_tail_metas
         store_job_id = self._next_store_job_id
         self._next_store_job_id += 1
-        self._pinned_saves[store_job_id] = (pinned_block_ids, self._num_workers)
+        self._pinned_saves[store_job_id] = (
+            pinned_block_ids,
+            self._num_workers,
+            self._snapshots(request, req_meta),
+        )
         kv_cache_manager.touch_block_ids(pinned_block_ids)
 
         req_meta.store_job_id = store_job_id
-        self._track_snapshots(request, req_meta)
         self._finished_partial_tail_metas[request.request_id] = req_meta
         tracker.has_pending_offload = True
         # The store job owns exact block refs, so request cleanup need not wait.
@@ -656,16 +662,16 @@ class MooncakeStoreScheduler:
             if pinned is None:
                 # The job referenced no blocks, so nothing was recorded for it.
                 continue
-            block_ids, remaining = pinned
+            block_ids, remaining, snapshots = pinned
             remaining -= count
             if remaining > 0:
-                self._pinned_saves[store_job_id] = (block_ids, remaining)
+                self._pinned_saves[store_job_id] = (block_ids, remaining, snapshots)
                 continue
             assert remaining == 0, (
                 f"store job {store_job_id} reported by too many ranks"
             )
             del self._pinned_saves[store_job_id]
-            self._saved_snapshots += self._saving_snapshots.pop(store_job_id, ())
+            self._saved_snapshots += snapshots
             # Tail-first, as elsewhere, so the shared prefix is evicted last.
             kv_cache_manager.free_block_ids(reversed(block_ids))
 

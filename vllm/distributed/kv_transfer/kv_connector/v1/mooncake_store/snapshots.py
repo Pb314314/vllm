@@ -44,7 +44,7 @@ class PrefixSnapshots:
         self._store = store
         self._rules = rules
         self._object_names = object_names
-        self._namespace = hashlib.sha256(repr(identity).encode()).hexdigest()[:16]
+        self._namespace = hashlib.sha256(repr(identity).encode()).hexdigest()[:8]
         self._committer = ThreadPoolExecutor(1, "MooncakeSnapshotCommitter")
 
     @staticmethod
@@ -55,14 +55,20 @@ class PrefixSnapshots:
         return match is not None and match("-", 1, lease=False) >= -1
 
     def _ids(self, keys: KVKeys, lengths: Sequence[int]) -> str:
-        """The snapshot ids of `lengths`, back to back."""
-        hashes = [keys.block_hashes[n // keys.hash_block_size - 1] for n in lengths]
+        """The snapshot ids of `lengths`, back to back.
+
+        They are cut short, as a lookup sends one per length. Loads name objects
+        in full, so ids that collide can fail a load but not load wrong KV.
+        """
+        hashes = [
+            keys.block_hashes[n // keys.hash_block_size - 1][:12] for n in lengths
+        ]
         hex_hashes = b"".join(hashes).hex("-", len(hashes[0]))
         return self._namespace + hex_hashes.replace("-", self._namespace)
 
-    def match(self, keys: KVKeys, lease: bool) -> int | None:
+    def match(self, keys: KVKeys, lease: bool) -> int:
         """The longest of `keys.hit_lengths` past the local hit that the store
-        can resume from, 0 if none, or None if the master did not answer."""
+        can resume from, or 0. Raises if the master did not answer."""
         lengths = keys.hit_lengths
         held = bisect_right(lengths, keys.num_local_tokens)
         if held == len(lengths):
@@ -72,7 +78,7 @@ class PrefixSnapshots:
             ids, len(ids) // len(lengths), held, lease
         )
         if index < -1:
-            return None
+            raise RuntimeError(f"Mooncake snapshot match failed: {index}")
         return lengths[index] if index >= held else 0
 
     def submit(self, commits: list[SnapshotCommit]) -> None:
@@ -98,8 +104,6 @@ class PrefixSnapshots:
         parent = self.match(
             replace(shared, hit_lengths=shared.hit_lengths[:-1]), lease=False
         )
-        if parent is None:
-            return 0
         added = tuple(ends[bisect_right(ends, parent) :] for ends in shared.ends)
         (code,) = self._store.batch_commit_prefix_snapshot(
             [
