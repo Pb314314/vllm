@@ -266,6 +266,18 @@ class ReqMeta:
 
 
 @dataclass
+class SnapshotCommit:
+    """A prefix whose states every rank has finished storing, or failed to."""
+
+    # The prefix's chained hashes, up to its end.
+    block_hashes: list[BlockHash]
+    num_tokens: int
+    # Whether the prefix ends one request's chain. False for a junction, which
+    # other requests branch from.
+    tip: bool
+
+
+@dataclass
 class MooncakeStoreWorkerMetadata(KVConnectorWorkerMetadata):
     """Maps `ReqMeta.store_job_id` to the number of ranks done with that job."""
 
@@ -288,6 +300,7 @@ class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
     def __init__(self, preempted_req_ids: set[str]):
         self.requests: list[ReqMeta] = []
         self.loads: list[StoreLoadJob] = []
+        self.snapshot_commits: list[SnapshotCommit] = []
         self.preempted_req_ids = preempted_req_ids
 
     def add_request(self, req_meta: ReqMeta) -> None:

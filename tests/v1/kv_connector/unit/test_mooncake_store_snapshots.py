@@ -1,0 +1,438 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Prefix snapshots of MooncakeStoreConnector: core's scheduler, the connector
+and its workers on CPU blocks, over a store in this process."""
+
+import copy
+import tempfile
+from collections.abc import Callable, Iterator
+from itertools import count
+from unittest.mock import MagicMock
+
+import pytest
+import torch
+
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import worker
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
+    MooncakeStoreConnectorMetadata,
+    MooncakeStoreWorkerMetadata,
+)
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheTensor
+from vllm.v1.request import Request
+
+from .offloading_connector.utils import mamba_layer, sliding_window_layer
+from .test_mooncake_store_worker import (
+    _install_fake_mooncake,
+    _patch_worker_runtime,
+    _write_mooncake_config,
+)
+from .utils import (
+    as_single_stage,
+    create_model_runner_output,
+    create_scheduler,
+    create_vllm_config,
+    make_kv_cache_group,
+)
+
+pytestmark = pytest.mark.cpu_test
+
+NUM_BLOCKS = 64
+BLOCK_SIZE = 16
+HASH_BLOCK_SIZE = 4
+_request_ids = count()
+
+
+class PerKeyStore:
+    """A Mooncake store whose client predates snapshots."""
+
+    def __init__(self) -> None:
+        self.objects: set[str] = set()
+        self.loaded: set[str] = set()
+
+    def setup(self, *args, **kwargs) -> int:
+        return 0
+
+    def register_buffer(self, addr, length) -> int:
+        return 0
+
+    def close(self) -> None:
+        pass
+
+    def batch_is_exist(self, keys):
+        return [int(key in self.objects) for key in keys]
+
+    def batch_put_from_multi_buffers(self, keys, *args):
+        self.objects.update(keys)
+        return [0] * len(keys)
+
+    def batch_get_into_multi_buffers(self, keys, addrs, sizes, *args):
+        self.loaded.update(keys)
+        return [
+            sum(key_sizes) if key in self.objects else -704
+            for key, key_sizes in zip(keys, sizes, strict=True)
+        ]
+
+
+class SnapshotStore(PerKeyStore):
+    """A store with Mooncake's snapshot calls."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.snapshots: dict[str, tuple[str, list[str], list[str], bool]] = {}
+        self.commit_codes: list[int] = []
+
+    def _readable(self, snapshot_id: str, held: set[str]) -> bool:
+        """Whether the KV of the snapshot's chain past `held` is here."""
+        while snapshot_id and snapshot_id not in held:
+            if snapshot_id not in self.snapshots:
+                return False
+            parent, keys, _, _ = self.snapshots[snapshot_id]
+            if not self.objects >= set(keys):
+                return False
+            snapshot_id = parent
+        return True
+
+    def batch_commit_prefix_snapshot(self, snapshots):
+        codes = []
+        for snapshot_id, parent, keys, state_keys, tip in snapshots:
+            stored = self.objects >= {*keys, *state_keys}
+            if stored and self._readable(parent, set()):
+                self.snapshots[snapshot_id] = (parent, keys, state_keys, tip)
+                codes.append(0)
+            else:
+                codes.append(-704)
+        self.commit_codes += codes
+        return codes
+
+    def match_prefix_snapshot(self, ids, id_size, held=0, lease=True):
+        candidates = [ids[i : i + id_size] for i in range(0, len(ids), id_size)]
+        for i in range(len(candidates) - 1, held - 1, -1):
+            if (
+                (snapshot := self.snapshots.get(candidates[i])) is not None
+                and self.objects >= set(snapshot[2])
+                and self._readable(candidates[i], set(candidates[:held]))
+            ):
+                return i
+        return held - 1
+
+
+class OldMasterStore(SnapshotStore):
+    """A client with the snapshot calls, on a master without them."""
+
+    def batch_commit_prefix_snapshot(self, snapshots):
+        raise AssertionError("committed a snapshot to a master without them")
+
+    def match_prefix_snapshot(self, ids, id_size, held=0, lease=True):
+        return -900
+
+
+def _kv_cache_config(window: bool, partial_hits: bool) -> KVCacheConfig:
+    attention = dict(num_kv_heads=2, head_size=4, dtype=torch.float16)
+    layers = {
+        "full": AttentionSpec(block_size=BLOCK_SIZE, **attention),
+        "mamba": mamba_layer(
+            block_size=BLOCK_SIZE,
+            shapes=((4, 4),),
+            dtypes=(torch.float32,),
+            enable_prefix_caching=True,
+        ),
+    }
+    if window:
+        layers["window"] = sliding_window_layer(
+            # Core allows sub-block hits only if windows end on the hash unit.
+            block_size=HASH_BLOCK_SIZE if partial_hits else BLOCK_SIZE,
+            sliding_window=20,
+            **attention,
+        )
+    groups = [make_kv_cache_group([name], layer) for name, layer in layers.items()]
+    return as_single_stage(
+        KVCacheConfig(
+            num_blocks=NUM_BLOCKS,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=NUM_BLOCKS * group.page_size_bytes,
+                    layers=group.layer_names,
+                    layer_stride=NUM_BLOCKS * group.page_size_bytes,
+                    block_stride=group.page_size_bytes,
+                )
+                for group in groups
+            ],
+            kv_cache_groups=groups,
+            cache_hit_alignment_tokens=(
+                HASH_BLOCK_SIZE if partial_hits else BLOCK_SIZE
+            ),
+        )
+    )
+
+
+class Instance:
+    """An engine on the installed Mooncake store: core's scheduler with the
+    connector, and one connector worker per TP rank with its transfer threads."""
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        rpc_dir: str,
+        *,
+        tp_size: int = 1,
+        window: bool = False,
+        partial_hits: bool = True,
+        prefix_snapshots: bool = True,
+    ):
+        monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
+        kv_cache_config = _kv_cache_config(window, partial_hits)
+        vllm_config = create_vllm_config(
+            kv_connector="MooncakeStoreConnector",
+            kv_role="kv_both",
+            max_num_batched_tokens=256,
+            kv_connector_extra_config={
+                "prefix_snapshots": prefix_snapshots,
+                "lookup_timeout_s": 10.0,
+            },
+        )
+        vllm_config.scheduler_config.async_scheduling = False
+        self.hash_block_size = HASH_BLOCK_SIZE if partial_hits else BLOCK_SIZE
+        if partial_hits:
+            vllm_config.cache_config.prefix_match_unit = HASH_BLOCK_SIZE
+        vllm_config.parallel_config.tensor_parallel_size = tp_size
+        vllm_config.parallel_config.world_size = tp_size
+        self.workers = []
+        self._kv_caches = []
+        for rank in range(tp_size):
+            config = copy.deepcopy(vllm_config)
+            config.parallel_config.rank = rank
+            with monkeypatch.context() as patch:
+                _patch_worker_runtime(
+                    patch, tp_rank=rank, tp_size=tp_size, local_ip="127.0.0.1"
+                )
+                rank_worker = worker.MooncakeStoreWorker(config, kv_cache_config)
+            kv_caches = {
+                name: torch.zeros(NUM_BLOCKS, group.page_size_bytes, dtype=torch.int8)
+                for group in kv_cache_config.kv_cache_groups
+                for name in group.layer_names
+            }
+            rank_worker.register_kv_caches(kv_caches)
+            self.workers.append(rank_worker)
+            # A store may use the buffers registered with it until it closes.
+            self._kv_caches.append(kv_caches)
+        self._server = worker.LookupKeyServer(self.workers[0], vllm_config)
+        self.scheduler = create_scheduler(
+            vllm_config,
+            num_blocks=NUM_BLOCKS,
+            kv_cache_config=kv_cache_config,
+            hash_block_size=self.hash_block_size,
+        )
+
+    def step(self, ranks_saving: int | None = None) -> None:
+        """One engine step. Only the first `ranks_saving` ranks report the saves
+        they finished, by default all."""
+        output = self.scheduler.schedule()
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, MooncakeStoreConnectorMetadata)
+        saved: MooncakeStoreWorkerMetadata | None = None
+        received: set[str] = set()
+        for rank_worker in self.workers:
+            rank_worker.start_load_kv(meta)
+            rank_worker.wait_for_save(meta)
+            rank_worker.store_service.load_queue.join()
+            rank_worker.store_service.save_queue.join()
+            if rank_worker.snapshots is not None:
+                rank_worker.snapshots._committer.submit(int).result()
+            received |= rank_worker.get_finished(set(), meta)[1]
+        for rank_worker in self.workers[:ranks_saving]:
+            rank_saved = rank_worker.build_connector_worker_meta()
+            if rank_saved is not None:
+                saved = rank_saved if saved is None else saved.aggregate(rank_saved)
+        requests = [self.scheduler.requests[r] for r in output.num_scheduled_tokens]
+        model_output = create_model_runner_output(
+            requests, finished_recving=received, kv_connector_worker_meta=saved
+        )
+        model_output.sampled_token_ids = [
+            [7] if request.num_computed_tokens >= request.num_tokens else []
+            for request in requests
+        ]
+        self.scheduler.update_from_output(output, model_output)
+
+    def run(self, prompt: list[int], *, reset: bool = True) -> tuple[int, int]:
+        """Run a request until its saves are done, by default from an empty GPU
+        prefix cache. Returns its tokens hit there and in the store."""
+        if reset:
+            assert self.scheduler.reset_prefix_cache()
+        request = self.add(prompt)
+        # The request drops its reference once it reports them.
+        stats = request.prefill_stats
+        assert stats is not None
+        while not request.is_finished():
+            self.step()
+        self.settle()
+        return stats.num_local_cached_tokens, stats.num_external_cached_tokens
+
+    def add(self, prompt: list[int]) -> Request:
+        request = Request(
+            f"r{next(_request_ids)}",
+            prompt,
+            SamplingParams(max_tokens=2, ignore_eos=True),
+            None,
+            block_hasher=get_request_block_hasher(self.hash_block_size, sha256),
+        )
+        self.scheduler.add_request(request)
+        return request
+
+    def settle(self) -> None:
+        while self.scheduler.connector.has_pending_push_work():
+            self.step()
+
+    def close(self) -> None:
+        self._server.running = False
+        for rank_worker in self.workers:
+            rank_worker.close()
+
+
+@pytest.fixture
+def start(monkeypatch, tmp_path) -> Iterator[Callable[..., Instance]]:
+    """Starts instances on a store of this process."""
+    init_none_hash(sha256)
+    # Saves fence on a device event; the blocks here are CPU memory.
+    monkeypatch.setattr(torch, "Event", MagicMock)
+    monkeypatch.setenv(
+        "MOONCAKE_CONFIG_PATH",
+        _write_mooncake_config(
+            tmp_path,
+            {
+                "metadata_server": "",
+                "master_server_address": "",
+                "global_segment_size": 1 << 20,
+                "local_buffer_size": 1 << 20,
+                "protocol": "tcp",
+                "device_name": "",
+            },
+        ),
+    )
+    instances = []
+    with tempfile.TemporaryDirectory(prefix="mc-", dir="/tmp") as rpc_dir:
+
+        def _start(store: PerKeyStore, **kwargs) -> Instance:
+            _install_fake_mooncake(monkeypatch, store)
+            instances.append(Instance(monkeypatch, rpc_dir, **kwargs))
+            return instances[-1]
+
+        yield _start
+        for instance in instances:
+            instance.close()
+
+
+def _tokens(length: int, seed: int = 0) -> list[int]:
+    return [seed * 1000 + i for i in range(length)]
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
+@pytest.mark.parametrize("window", [False, True])
+@pytest.mark.parametrize("partial_hits", [False, True])
+def test_snapshot_hits_equal_per_key_hits(start, tp_size, window, partial_hits):
+    """One match finds the hits the per-key lookup finds, and what it loads is
+    what the matched snapshots name."""
+    turns = [_tokens(n) for n in (45, 90, 90, 150)] + [_tokens(20) + _tokens(60, 1)]
+
+    def run(store: PerKeyStore) -> list[tuple[int, int]]:
+        instance = start(
+            store, tp_size=tp_size, window=window, partial_hits=partial_hits
+        )
+        return [instance.run(turn) for turn in turns]
+
+    store = SnapshotStore()
+    hits = run(store)
+    assert hits == run(PerKeyStore())
+    assert [external > 0 for _, external in hits] == [
+        False,
+        True,
+        True,
+        True,
+        False,
+    ]
+    assert store.commit_codes and not any(store.commit_codes)
+    named = {k for _, kv, own, _ in store.snapshots.values() for k in (*kv, *own)}
+    assert store.loaded and store.loaded <= named
+
+
+def test_commit_waits_for_every_rank(start):
+    store = SnapshotStore()
+    instance = start(store, tp_size=2)
+    request = instance.add(_tokens(45))
+    while not request.is_finished():
+        instance.step(ranks_saving=1)
+    for _ in range(3):
+        instance.step(ranks_saving=1)
+    assert not store.commit_codes
+
+    instance.settle()
+    # Prefill stops at the last block boundary, 32, and the last hash unit, 44.
+    assert store.commit_codes == [0, 0]
+
+
+def test_resume_past_a_gap_the_gpu_covers_repairs_it(start):
+    """A request resumes past blocks only the GPU still has. Its save stores
+    them again, so its snapshot has a whole chain."""
+    store = SnapshotStore()
+    instance = start(store)
+    instance.run(_tokens(45))
+    instance.run(_tokens(90))
+    # The GPU cache holds only the start of the prefix.
+    instance.run(_tokens(45))
+    (root,) = (s for s in store.snapshots.values() if not s[0])
+    gap = root[1][0]
+    store.objects.remove(gap)
+
+    assert instance.run(_tokens(150), reset=False) == (32, 56)
+    assert gap in store.objects
+    assert not any(store.commit_codes)
+    assert instance.run(_tokens(200)) == (0, 148)
+
+
+def test_lost_object_shortens_the_hit(start):
+    store = SnapshotStore()
+    instance = start(store)
+    instance.run(_tokens(45))
+    instance.run(_tokens(90))
+    _, _, states, _ = list(store.snapshots.values())[-1]
+    store.objects.remove(states[0])
+
+    # From 88 tokens to the snapshot before it.
+    assert instance.run(_tokens(100)) == (0, 80)
+
+
+def test_junction_is_not_a_tip(start):
+    """A state other requests branch from must not be evicted once one
+    conversation moves on from it."""
+    store = SnapshotStore()
+    instance = start(store, partial_hits=False)
+    instance.run(_tokens(64) + _tokens(40, seed=1))
+    assert [tip for *_, tip in store.snapshots.values()] == [True]
+
+    instance.run(_tokens(64) + _tokens(40, seed=2), reset=False)
+    parents = {parent for parent, *_ in store.snapshots.values()} - {""}
+    (junction,) = parents
+    assert store.snapshots[junction][3] is False
+    assert instance.run(_tokens(64) + _tokens(40, seed=3)) == (0, 64)
+
+
+@pytest.mark.parametrize("store_cls", [PerKeyStore, OldMasterStore, SnapshotStore])
+def test_falls_back_to_per_key_lookup(start, store_cls):
+    """Without the calls in the client or the master, or with the option off,
+    lookups ask per key and nothing is committed."""
+    store = store_cls()
+    instance = start(store, prefix_snapshots=store_cls is not SnapshotStore)
+    assert instance.workers[0].snapshots is None
+    instance.run(_tokens(45))
+    assert instance.run(_tokens(90)) == (0, 44)
+    assert not getattr(store, "commit_codes", [])
+
+
+def test_failed_match_asks_per_key(start, monkeypatch):
+    store = SnapshotStore()
+    instance = start(store)
+    instance.run(_tokens(45))
+    monkeypatch.setattr(store, "match_prefix_snapshot", lambda *a, **k: -900)
+    assert instance.run(_tokens(90)) == (0, 44)

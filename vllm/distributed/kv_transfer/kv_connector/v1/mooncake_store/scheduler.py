@@ -18,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     MooncakeStoreWorkerMetadata,
     ReqMeta,
     RequestTracker,
+    SnapshotCommit,
     store_group_index,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
@@ -177,6 +178,14 @@ class MooncakeStoreScheduler:
         self._next_store_job_id = 0
         # store_job_id -> (referenced block ids, ranks yet to report completion)
         self._pinned_saves: dict[int, tuple[list[int], int]] = {}
+        self._prefix_snapshots = kvc_extra_config.get("prefix_snapshots", False)
+        self._hit_alignment = (
+            kv_cache_config.cache_hit_alignment_tokens or self._block_size
+        )
+        # store_job_id -> the snapshots its states complete, and those whose
+        # job every rank has finished, for the next step's metadata.
+        self._saving_snapshots: dict[int, list[SnapshotCommit]] = {}
+        self._saved_snapshots: list[SnapshotCommit] = []
 
         # Per-request state
         # Save progress starts when a request is scheduled for compute.
@@ -337,7 +346,32 @@ class MooncakeStoreScheduler:
 
         if not self._capacity_only:
             self._reference_save_blocks(meta.requests)
+        meta.snapshot_commits, self._saved_snapshots = self._saved_snapshots, []
         return meta
+
+    def _track_snapshots(self, request: Request, req_meta: ReqMeta) -> None:
+        """Note the prefixes that become resumable once every rank has finished
+        `req_meta`: those whose Mamba states it stores."""
+        if not self._prefix_snapshots:
+            return
+        assert req_meta.store_job_id is not None
+        alignment = self._hit_alignment
+        junction = request.shared_prefix_boundary // alignment * alignment
+        ends = {
+            put.num_tokens
+            for put in req_meta.boundary_puts or []
+            if put.group_id in self._boundary_state_group_ids
+        }
+        self._saving_snapshots[req_meta.store_job_id] = [
+            SnapshotCommit(
+                req_meta.block_hashes[: end // self._hash_block_size],
+                end,
+                tip=end != junction,
+            )
+            for end in sorted(ends)
+            if end % alignment == 0
+            and end // self._hash_block_size <= len(req_meta.block_hashes)
+        ]
 
     def _apply_current_save_block_ids(
         self,
@@ -423,6 +457,10 @@ class MooncakeStoreScheduler:
                 continue
             self._pinned_saves[store_job_id] = (block_ids, self._num_workers)
             kv_cache_manager.touch_block_ids(block_ids)
+            if req_meta.boundary_puts:
+                self._track_snapshots(
+                    self._unfinished_requests[req_meta.req_id], req_meta
+                )
 
     def register_finished_lookahead_save(
         self,
@@ -539,6 +577,7 @@ class MooncakeStoreScheduler:
         kv_cache_manager.touch_block_ids(pinned_block_ids)
 
         req_meta.store_job_id = store_job_id
+        self._track_snapshots(request, req_meta)
         self._finished_partial_tail_metas[request.request_id] = req_meta
         tracker.has_pending_offload = True
         # The store job owns exact block refs, so request cleanup need not wait.
@@ -626,18 +665,20 @@ class MooncakeStoreScheduler:
                 f"store job {store_job_id} reported by too many ranks"
             )
             del self._pinned_saves[store_job_id]
+            self._saved_snapshots += self._saving_snapshots.pop(store_job_id, ())
             # Tail-first, as elsewhere, so the shared prefix is evicted last.
             kv_cache_manager.free_block_ids(reversed(block_ids))
 
     def has_pending_push_work(self) -> bool:
-        """Keep the engine stepping while any store job still holds block refs.
+        """Keep the engine stepping while any store job still holds block refs
+        or a snapshot is not sent yet.
 
         Completions only reach the scheduler as worker metadata on a step, so an
         engine that quiesced with jobs in flight would leave those references
         held indefinitely. Nothing else keeps it alive now that a finishing
         request no longer defers its own free.
         """
-        return bool(self._pinned_saves)
+        return bool(self._pinned_saves or self._saved_snapshots)
 
     def reset_store(self) -> bool:
         """Trigger a global `remove_all(force=True)` on the Mooncake master.

@@ -229,20 +229,10 @@ class _StoreView(CachedBlockLookup):
         return False
 
 
-class StoreLoadPlanner:
-    """Plans a request's loads from one store with core's prefix-cache rules.
+class PrefixHitRules:
+    """Core's prefix-cache rules for the KV cache groups a store holds."""
 
-    Held by the scheduler for the connector's store side
-    (`SupportsStorePlanner.store_load_backend`).
-    """
-
-    def __init__(
-        self,
-        store: StoreLoadBackend,
-        kv_cache_config: KVCacheConfig,
-        vllm_config: "VllmConfig",
-    ):
-        self.store = store
+    def __init__(self, kv_cache_config: KVCacheConfig, vllm_config: "VllmConfig"):
         groups = kv_cache_config.kv_cache_groups
         dcp_size = vllm_config.parallel_config.max_dcp_size
         self._dcp_world_sizes = tuple(
@@ -276,6 +266,76 @@ class StoreLoadPlanner:
         self._alignment = (
             kv_cache_config.cache_hit_alignment_tokens or self._scheduler_block_size
         )
+
+    def hit_lengths(self, max_tokens: int) -> range:
+        """The lengths a hit of at most `max_tokens` may have."""
+        return range(self._alignment, max_tokens + 1, self._alignment)
+
+    def resume_keys(
+        self, block_hashes: list[BlockHash], num_tokens: int
+    ) -> tuple[KVKeys, KVKeys]:
+        """The keys a hit of `num_tokens` loads: those that every longer hit
+        loads too, and the rest, such as recurrent states, attention windows
+        and a partial last block."""
+        prefix = KVKeys(
+            self._store_group_ids,
+            tuple(self._block_sizes[i] for i in self._store_group_ids),
+            ([],) * len(self._store_group_ids),
+            block_hashes,
+            self._hash_block_size,
+            self.hit_lengths(num_tokens),
+        )
+        # Every block of the prefix counts as cached.
+        view = _StoreView(
+            self._hash_block_size,
+            block_hashes,
+            num_tokens,
+            _Answers(prefix, (), set(), self._downward_closed_group_ids),
+        )
+        hit_blocks, num_hit_tokens, _ = find_prefix_cache_hit(
+            self._lookup_groups,
+            [view] * len(self._dcp_world_sizes),
+            block_hashes,
+            num_tokens,
+            alignment_tokens=self._alignment,
+            dcp_world_sizes=self._dcp_world_sizes,
+            # The shortest request with this hit reads the most blocks.
+            num_request_tokens=num_tokens + 1,
+        )
+        assert num_hit_tokens == num_tokens
+        shared: list[list[int]] = []
+        own: list[list[int]] = []
+        for group_id, block_size in zip(prefix.group_ids, prefix.block_sizes):
+            ends = [
+                min((i + 1) * block_size, num_tokens)
+                for i, block in enumerate(hit_blocks[group_id])
+                if not block.is_null
+            ]
+            num_shared = (
+                num_tokens // block_size
+                if group_id in self._downward_closed_group_ids
+                else 0
+            )
+            shared.append(ends[:num_shared])
+            own.append(ends[num_shared:])
+        return replace(prefix, ends=tuple(shared)), replace(prefix, ends=tuple(own))
+
+
+class StoreLoadPlanner(PrefixHitRules):
+    """Plans a request's loads from one store with core's prefix-cache rules.
+
+    Held by the scheduler for the connector's store side
+    (`SupportsStorePlanner.store_load_backend`).
+    """
+
+    def __init__(
+        self,
+        store: StoreLoadBackend,
+        kv_cache_config: KVCacheConfig,
+        vllm_config: "VllmConfig",
+    ):
+        super().__init__(kv_cache_config, vllm_config)
+        self.store = store
         self._lookups: dict[str, _Lookup] = {}
         # Requests whose last match loads from the store.
         self._loading: set[str] = set()
@@ -350,7 +410,8 @@ class StoreLoadPlanner:
                 ends[bisect_right(ends, num_local_tokens) :]
                 for ends in lookup.keys.ends
             )
-            lookup.asked = (num_local_tokens, replace(lookup.keys, ends=ends))
+            keys = replace(lookup.keys, ends=ends, num_local_tokens=num_local_tokens)
+            lookup.asked = (num_local_tokens, keys)
         return lookup.asked[1]
 
     def _reserve(
@@ -530,6 +591,7 @@ class StoreLoadPlanner:
             tuple(group_ends),
             block_hashes,
             hash_block_size,
+            self.hit_lengths(max_tokens),
         )
         return keys, max_tokens if any(group_ends) else 0
 
