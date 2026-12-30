@@ -373,14 +373,17 @@ class SnapshotTree:
                 stop = node.position // self.layout.block_sizes[gid] - start
                 stop = max(min(stop, len(blocks)), 0)
                 first = min(max(child.need[gid] - start, 0), stop)
-                taken = blocks[first:stop]
+                child.start[gid] -= stop - first
                 if i == len(node.children):
-                    # The last one takes over the holds, as the list can be long.
+                    # The last one takes over the list itself, as it can be long.
                     node.blocks[gid] = blocks[:first] + blocks[stop:]
+                    del blocks[stop:], blocks[:first]
+                    blocks += child.blocks[gid]
+                    child.blocks[gid] = blocks
                 else:
+                    taken = blocks[first:stop]
                     self.pools[gid].hold_for_cache(taken)
-                child.blocks[gid][:0] = taken
-                child.start[gid] -= len(taken)
+                    child.blocks[gid][:0] = taken
         # A prefix goes from its end, or what is left is no use.
         for gid in (*self.layout.state_groups, *self.layout.kv_group_ids):
             self.pools[gid].release_cache_held(reversed(node.blocks[gid]))
