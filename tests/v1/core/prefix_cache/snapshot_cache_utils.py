@@ -34,10 +34,10 @@ def multi_turn_prompts(seed: int, num: int, max_len: int = 400) -> list[list[int
 def check_hit(cache: SnapshotCache, hashes: list[BlockHash], limit: int) -> int:
     """Check that a hit is the longest snapshot of the prompt and holds only blocks
     of it, and return its length."""
-    layout = cache.layout
+    layout, tree = cache.layout, cache.tree
     tables, hit, _ = cache.match(hashes, limit)
-    ends = {node.position for node in cache.nodes.values() if node.position <= limit}
-    longest = max((e for e in ends if layout.key(hashes, e) in cache.nodes), default=0)
+    ends = {node.position for node in tree.nodes.values() if node.position <= limit}
+    longest = max((e for e in ends if layout.key(hashes, e) in tree.nodes), default=0)
     # A drafter block can be missing.
     assert hit == longest or (layout.tail_groups and hit < longest)
     for gid, table in enumerate(tables):
@@ -45,15 +45,15 @@ def check_hit(cache: SnapshotCache, hashes: list[BlockHash], limit: int) -> int:
             if not block.is_null:
                 key = layout.key(hashes, min(i * layout.block_sizes[gid], hit))
                 key = make_block_hash_with_group_id(key, gid)
-                assert key in cache.pools[gid].block_keys(block)
+                assert key in tree.pools[gid].block_keys(block)
     return hit
 
 
 def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
     """Check the tree, the eviction order and who holds each block."""
-    layout = cache.layout
-    kept = [(pool, block_id) for pool, ids in cache.kept.items() for block_id in ids]
-    assert cache.eviction.keys() <= {*cache.nodes.values(), *kept}
+    layout, tree = cache.layout, cache.tree
+    kept = [(pool, block_id) for pool, ids in tree.kept.items() for block_id in ids]
+    assert cache.eviction.keys() <= {*tree.nodes.values(), *kept}
     pins = Counter(node for node in cache.tips.values() if node.alive)
     holds: Counter[int] = Counter()
     for pool, block_id in kept:
@@ -61,18 +61,18 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         holds[id(block)] += 1
         assert block.block_hash
         assert block.ref_cnt or (pool, block_id) in cache.eviction
-    for key, node in cache.nodes.items():
+    for key, node in tree.nodes.items():
         parent = node.parent
         assert node.alive and node.key == key and node.pins == pins[node]
         assert parent is not None and parent.alive and key in parent.children
         assert parent.position < node.position and node.position % layout.alignment == 0
-        assert all(cache.nodes[child].parent is node for child in node.children)
+        assert all(tree.nodes[child].parent is node for child in node.children)
         # One that is not queued frees nothing before a child goes, which queues it.
-        covers = (cache.nodes[child].need == node.need for child in node.children)
+        covers = (tree.nodes[child].need == node.need for child in node.children)
         assert node in cache.eviction or node.pins or any(covers)
         assert not (node in cache.eviction and node.pins) or layout.saves_newer_states
         for gid in layout.prefix_group_ids:
-            size, keys = layout.block_sizes[gid], cache.pools[gid].block_keys
+            size, keys = layout.block_sizes[gid], tree.pools[gid].block_keys
             for i, block in enumerate(node.blocks[gid], node.start[gid] + 1):
                 holds[id(block)] += 1
                 assert get_group_id(block.block_hash) == gid
@@ -81,14 +81,14 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
                 if i * size >= node.position:
                     assert make_block_hash_with_group_id(key, gid) in keys(block)
             # The chain has every block that a hit needs, and the right ones.
-            table = cache.restore(node, [gid])[gid]
+            table = tree.restore(node, [gid])[gid]
             needed = layout.first_needed(gid, node.position)
             assert len(table) == cdiv(node.position, size)
             assert all(b.is_null == (i < needed) for i, b in enumerate(table))
             for i, block in enumerate(table[: node.position // size], 1):
                 if block.block_hash is not None:
                     assert block.block_hash_num_tokens == i * size
-    for pool in dict.fromkeys(cache.pools):
+    for pool in dict.fromkeys(tree.pools):
         assert all(block.cache_ref_cnt == holds[id(block)] for block in pool.blocks)
         idle = [b for b in pool.blocks if not (b.ref_cnt or b.is_null)]
         assert pool.get_num_free_blocks() == len(idle), "lost block"

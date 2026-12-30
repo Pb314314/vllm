@@ -4,6 +4,7 @@
 
 import itertools
 import sys
+from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
@@ -108,11 +109,14 @@ class SnapshotLayout:
         return block_hashes[position // self.hash_block_size - 1]
 
 
+# A cached block that is kept for itself, as its pool and block ID.
+KeptBlock = tuple[BlockPool, int]
+
+
 class SnapshotTree:
-    """The snapshots and the blocks that they hold. Each node holds one cache
-    reference per block it adds; children inherit the parent's blocks. What a
-    snapshot needs comes from the layout. Requests and the order of eviction
-    belong to `SnapshotCache`."""
+    """What the cache holds: snapshots, and blocks kept for themselves. Only the
+    tree takes and releases holds. Each node holds the blocks it adds to its
+    parent's. It knows neither requests nor the order of eviction."""
 
     def __init__(self, layout: SnapshotLayout) -> None:
         self.layout = layout
@@ -120,12 +124,26 @@ class SnapshotTree:
         self.pools: Sequence[BlockPool] = ()
         self.pool_gids: dict[BlockPool, list[int]] = {}
         self.nodes: dict[BlockHash, Snapshot] = {}
+        self.kept: defaultdict[BlockPool, set[int]] = defaultdict(set)
         sizes = layout.block_sizes
         self.root = Snapshot(
             BlockHash(b""), None, 0, [[] for _ in sizes], [0] * len(sizes)
         )
 
-    def _last_snapshot(self, hashes: Sequence[BlockHash], end: int) -> Snapshot | None:
+    def connect(self, pools: Sequence[BlockPool]) -> None:
+        assert not self.nodes
+        self.pools = pools
+        self.pool_gids.clear()
+        for gid in self.layout.cacheable_group_ids:
+            self.pool_gids.setdefault(pools[gid], []).append(gid)
+
+    def clear(self) -> None:
+        """Forget everything. The pools have dropped the holds."""
+        self.root.children.clear()
+        self.nodes.clear()
+        self.kept.clear()
+
+    def last_snapshot(self, hashes: Sequence[BlockHash], end: int) -> Snapshot | None:
         """The last snapshot of this prefix up to `end`."""
         key, step = self.layout.key, self.layout.alignment
         # A load can end where the last hash is not known yet.
@@ -158,17 +176,74 @@ class SnapshotTree:
             blocks[gid] += itertools.chain.from_iterable(reversed(parts))
         return blocks
 
-    def _add(self, node: Snapshot, is_shared: bool) -> None:
-        """Hold the blocks of `node`. With `is_shared`, others that continue this
-        prefix go below it."""
-        for gid, group in enumerate(node.blocks):
+    def add(
+        self,
+        parent: Snapshot,
+        hashes: Sequence[BlockHash],
+        position: int,
+        tables: Sequence[list[KVCacheBlock]],
+        states: Mapping[int, KVCacheBlock] | None,
+        shared_end: int,
+        can_fail: bool,
+    ) -> Snapshot | None:
+        """Add a snapshot at `position` below `parent`, of the blocks in `tables` or
+        cached copies. None if one is missing. Others continue the prefix up to
+        `shared_end`. With `can_fail`, a failed load can still take the blocks."""
+        layout = self.layout
+        blocks: list[list[KVCacheBlock]] = [[] for _ in layout.block_sizes]
+        share = layout.sub_block and not can_fail
+        # Up to a fork, `_inherit` moves the others to the new copies instead.
+        share_between = position > shared_end
+        starts = [0] * len(layout.block_sizes)
+        need = starts.copy()
+        # Windows first: they are the ones that can be missing.
+        for gid in (*layout.state_groups, *layout.kv_group_ids):
+            size = layout.block_sizes[gid]
+            need[gid] = layout.first_needed(gid, position)
+            start = starts[gid] = max(need[gid], parent.position // size)
+            stop = cdiv(position, size)
+            ends = [*range((start + 1) * size, position, size)]
+            if start < stop:
+                ends.append(position)  # This block can be partial.
+            own = tables[gid][start:stop]
+            if states and gid in states:
+                own = [states[gid]]
+            joins = share or (share_between and size < layout.alignment)
+            if not joins and [block.block_hash_num_tokens for block in own] == ends:
+                blocks[gid] = own  # Mostly, and they can be thousands.
+                continue
+            for end, block in zip(ends, own, strict=True):
+                is_own = block.block_hash_num_tokens == end
+                # Prefixes can also differ from where snapshots can be. No snapshot
+                # then ends at the shared part, so share its blocks: all of them, or
+                # those that end between two snapshots.
+                if not is_own or (
+                    (share or (share_between and end % layout.alignment))
+                    and not block.cache_ref_cnt
+                ):
+                    key = layout.key(hashes, end)
+                    copies = self.pools[gid].get_cached_block(key, [gid])
+                    # A window or state that nothing holds can stem from a failed load.
+                    if copies and (
+                        copies[0].cache_ref_cnt
+                        or (
+                            not is_own
+                            and (states is None or gid in layout.kv_group_ids)
+                        )
+                    ):
+                        block = copies[0]
+                    elif not is_own:
+                        return None
+                blocks[gid].append(block)
+        key = layout.key(hashes, position)
+        node = Snapshot(key, parent, position, blocks, starts, need)
+        for gid, group in enumerate(blocks):
             self.pools[gid].hold_for_cache(gc_untrack(group))
-        parent = node.parent
-        assert parent is not None
-        parent.children.append(node.key)
-        self.nodes[node.key] = node
-        if is_shared:
+        parent.children.append(key)
+        self.nodes[key] = node
+        if position <= shared_end and not can_fail:
             self._inherit(node, parent)
+        return node
 
     def _inherit(self, node: Snapshot, parent: Snapshot) -> None:
         """Move the children of `parent` that continue the path of `node` below it."""
@@ -193,6 +268,14 @@ class SnapshotTree:
                     child.start[g] = end
                     self.pools[g].release_cache_held(reversed(stale))
 
+    def keep(self, pool: BlockPool, blocks: list[KVCacheBlock]) -> None:
+        """Hold each cached block for itself."""
+        kept = self.kept[pool]
+        for block in blocks:
+            if block.block_hash is not None and block.block_id not in kept:
+                pool.hold_for_cache([block])
+                kept.add(block.block_id)
+
     def rehome(self, block: KVCacheBlock, copy: KVCacheBlock) -> None:
         """Move the cache holds to a copy. The request keeps the source."""
         assert block.ref_cnt and block.block_hash is not None
@@ -205,7 +288,17 @@ class SnapshotTree:
                 node.blocks[gid][-1] = copy
         assert not block.cache_ref_cnt
 
-    def _frees_idle_blocks(self, node: Snapshot, pool: BlockPool) -> bool:
+    def is_covered(self, node: Snapshot | KeptBlock) -> bool:
+        """Whether the only child needs all that `node` holds, as with a window that
+        starts at the same block, or requests use a kept block."""
+        if not isinstance(node, Snapshot):
+            pool, block_id = node
+            return pool.blocks[block_id].ref_cnt > 0
+        if len(node.children) != 1 or self.layout.sub_block:
+            return False
+        return self.nodes[node.children[0]].need == node.need
+
+    def frees_idle_blocks(self, node: Snapshot, pool: BlockPool) -> bool:
         """Whether idle blocks of `pool` go with `node`, maybe only once older
         snapshots go, too. Requests use a prefix from its start and leave a window
         from there, so if any of these blocks is idle, the first or the last one is."""
@@ -235,8 +328,13 @@ class SnapshotTree:
                     return True
         return False
 
-    def _drop(self, node: Snapshot) -> None:
+    def drop(self, node: Snapshot | KeptBlock) -> None:
         """Stop resuming at `node`. Each snapshot below takes over what it needs."""
+        if not isinstance(node, Snapshot):
+            pool, block_id = node
+            self.kept[pool].remove(block_id)
+            pool.release_cache_held([pool.blocks[block_id]])
+            return
         node.alive = False
         del self.nodes[node.key]
         parent = node.parent

@@ -302,7 +302,7 @@ def test_freed_request_ages_its_previous_turns_only_once():
     turns = []
     for _ in range(3):
         engine.run(prompt, max_tokens=2 * BS)
-        turns.append(max(node.position for node in engine.cache.nodes.values()))
+        turns.append(max(node.position for node in engine.cache.tree.nodes.values()))
         prompt = prompt + [7] * 2 * BS + [len(turns)] * BS
     old = [node.position for node, used in engine.cache.eviction.items() if used < 0]
     assert old and max(old) <= turns[0]

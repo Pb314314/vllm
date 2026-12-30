@@ -185,7 +185,9 @@ def _turn(scheduler: Scheduler, tokens: Sequence[int], **params) -> Snapshot:
     """Run a request to completion; return its deepest snapshot."""
     request = _request(tokens, **params)
     _run(scheduler, request)
-    return _cache(scheduler).nodes[request.block_hashes[(len(tokens) - 1) // BS - 1]]
+    return _cache(scheduler).tree.nodes[
+        request.block_hashes[(len(tokens) - 1) // BS - 1]
+    ]
 
 
 def _hit(scheduler: Scheduler, tokens: Sequence[int]) -> int:
@@ -291,7 +293,7 @@ def test_cache_under_pressure(layout, dcp, match_unit):
         probe = request(rng.choice(prompts))
         check_hit(cache, probe.block_hashes, probe.num_tokens)
         # The nodes are many, so GC pauses must not grow with them.
-        assert not any(map(gc.is_tracked, cache.nodes.values()))
+        assert not any(map(gc.is_tracked, cache.tree.nodes.values()))
         held = [b.block_id for b in pool.blocks if b.cache_ref_cnt]
         if held and rng.random() < 0.1:
             pool.evict_blocks(set(rng.choices(held, k=rng.randrange(1, 4))))
@@ -406,7 +408,7 @@ def _eviction_order(scheduler: Scheduler, labels: dict[Snapshot, str]) -> list[s
     pool = scheduler.kv_cache_manager.block_pool
     order = []
     _take(pool, 0)
-    while _cache(scheduler).nodes:
+    while _cache(scheduler).tree.nodes:
         live = {n for n in labels if n.alive}
         pool.get_new_blocks(1)
         check_cache(_cache(scheduler))
@@ -517,8 +519,8 @@ def test_eviction_skips_snapshots_that_a_child_covers(monkeypatch):
     took most of the step."""
     scheduler = _scheduler([FA, _swa(64 * BS)], 256, retention_interval=None)
     cache = _cache(scheduler)
-    visits = Mock(wraps=cache._frees_idle_blocks)
-    monkeypatch.setattr(cache, "_frees_idle_blocks", visits)
+    visits = Mock(wraps=cache.tree.frees_idle_blocks)
+    monkeypatch.setattr(cache.tree, "frees_idle_blocks", visits)
     _turn(scheduler, range(40 * BS))
     pool = scheduler.kv_cache_manager.block_pool
     _take(pool, 0)
@@ -541,7 +543,7 @@ def test_attention_pool_takes_the_partial_block_of_an_older_turn():
     for n in range(4, 8):
         _turn(scheduler, range(n * BS + 1))
     _take(kv_pool, 2)
-    left = {node.position for node in _cache(scheduler).nodes.values()}
+    left = {node.position for node in _cache(scheduler).tree.nodes.values()}
     assert left == {4 * BS, 7 * BS}
 
 
@@ -565,7 +567,7 @@ def test_decode_node(fails: bool, monkeypatch):
     scheduler.add_request(request)
     output = scheduler.schedule()
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    assert not cache.nodes
+    assert not cache.tree.nodes
     result = ModelRunnerOutput([], [])
     ids = {request.request_id}
     result.kv_connector_output = KVConnectorOutput(
@@ -573,7 +575,7 @@ def test_decode_node(fails: bool, monkeypatch):
     )
     scheduler.update_from_output(output, result)
     if fails:
-        assert not cache.nodes and _hit(scheduler, range(4 * BS + 5)) == 0
+        assert not cache.tree.nodes and _hit(scheduler, range(4 * BS + 5)) == 0
         return
     _run(scheduler)
     pool = scheduler.kv_cache_manager.block_pool

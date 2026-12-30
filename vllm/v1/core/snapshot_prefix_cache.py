@@ -14,17 +14,17 @@ block.
 import itertools
 import sys
 from bisect import bisect_left
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence, Set
 
-from vllm.utils.math_utils import cdiv, round_down
+from vllm.utils.math_utils import round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
     trim_null_head,
 )
-from vllm.v1.core.snapshot import Snapshot, SnapshotLayout, SnapshotTree
+from vllm.v1.core.snapshot import KeptBlock, Snapshot, SnapshotLayout, SnapshotTree
 from vllm.v1.request import Request
 
 # `match` compares a prompt with each of them, which takes about 10 us.
@@ -34,10 +34,6 @@ _MAX_KNOWN_FORKS = 128
 # many times its blocks (see `_is_left_behind`). Chosen by replays: 2 does as well.
 # With 4 or more, chats whose clients drop the answers could hit less than block mode.
 _MIN_STATE_WORTH = 3
-
-
-# A cached block that is kept for itself, as its pool and block ID.
-KeptBlock = tuple[BlockPool, int]
 
 
 class SnapshotLRU(OrderedDict[Snapshot | KeptBlock, int]):
@@ -71,21 +67,20 @@ class SnapshotLRU(OrderedDict[Snapshot | KeptBlock, int]):
             self.add_first(old)
 
 
-class SnapshotCache(SnapshotTree):
+class SnapshotCache:
     """Track reusable prefixes independently of request block tables. Pins
     affect eviction order only, not block reference counts."""
 
     def __init__(self, layout: SnapshotLayout) -> None:
-        super().__init__(layout)
-        self.root.pins = 1  # It is never evicted.
+        self.layout = layout
+        self.tree = SnapshotTree(layout)
+        self.tree.root.pins = 1  # It is never evicted.
         self.eviction = SnapshotLRU()
         # The deepest node on each request's path, which the request pins.
         self.tips: dict[Request, Snapshot] = {}
         # How many of the last turns resumed at the end of the prompt of the turn
         # before, and how many behind it, in the answer.
         self.num_turns_from = [0, 0]
-        # The IDs of the blocks that are kept for themselves.
-        self.kept: defaultdict[BlockPool, set[int]] = defaultdict(set)
         # Requests whose synchronous load can still fail. A failure takes their blocks,
         # so others must not come to depend on these.
         self.pending_loads: set[str] = set()
@@ -98,12 +93,9 @@ class SnapshotCache(SnapshotTree):
     def connect(self, pools: Sequence[BlockPool]) -> None:
         """Cache the blocks of these pools, one per group. Call again if a group
         changes pools, before anything is cached."""
-        assert not self.nodes
-        self.pools = pools
-        self.pool_gids.clear()
+        self.tree.connect(pools)
         for gid in self.layout.cacheable_group_ids:
             pools[gid].prefix_cache = self
-            self.pool_gids.setdefault(pools[gid], []).append(gid)
 
     def match(
         self,
@@ -124,15 +116,15 @@ class SnapshotCache(SnapshotTree):
             if end < position <= limit and block_hashes[position // size - 1] == key
         )
         shared = max(forks, default=end)
-        while node := self._last_snapshot(block_hashes, end):
+        while node := self.tree.last_snapshot(block_hashes, end):
             position = end = node.position
-            blocks = self.restore(node, layout.prefix_group_ids)
+            blocks = self.tree.restore(node, layout.prefix_group_ids)
             for gid, manager in layout.tail_groups.items():
                 (blocks[gid],), length = manager.find_longest_cache_hit(
                     block_hashes,
                     position,
                     [gid],
-                    self.pools[gid],
+                    self.tree.pools[gid],
                     manager.block_size,
                     manager.manager_config,
                     layout.alignment,
@@ -148,7 +140,7 @@ class SnapshotCache(SnapshotTree):
         layout = self.layout
         gid = layout.kv_group_ids[0]
         size = layout.block_sizes[gid]
-        pool = self.pools[gid]
+        pool = self.tree.pools[gid]
 
         def missing(end: int) -> bool:
             key = layout.key(hashes, end)
@@ -168,13 +160,13 @@ class SnapshotCache(SnapshotTree):
         if is_loading and is_sync:
             self.pending_loads.add(request.request_id)
         layout = self.layout
-        node = self._last_snapshot(request.block_hashes, num_tokens)
+        node = self.tree.last_snapshot(request.block_hashes, num_tokens)
         if node is not None:
             if not is_loading:
                 # Admission counted its states.
                 self._hold_shared_states(request, node)
             self._move_pin(request, node)
-            children = (self.nodes[key] for key in node.children)
+            children = (self.tree.nodes[key] for key in node.children)
             # At a fork, others are not the next turn of the same conversation.
             if (
                 layout.saves_newer_states
@@ -197,7 +189,8 @@ class SnapshotCache(SnapshotTree):
 
     def pin_last_snapshot(self, request: Request) -> None:
         """Let the request go on from the last snapshot of its tokens."""
-        self._move_pin(request, self._last_snapshot(request.block_hashes, sys.maxsize))
+        node = self.tree.last_snapshot(request.block_hashes, sys.maxsize)
+        self._move_pin(request, node)
 
     def _hold_shared_states(self, request: Request, node: Snapshot) -> None:
         """Keep the states at a fork allocated while the request runs. It keeps the
@@ -211,7 +204,7 @@ class SnapshotCache(SnapshotTree):
         self.forks.move_to_end(node.key)
         if len(self.forks) > _MAX_KNOWN_FORKS:
             self.forks.popitem(last=False)
-        tables = self.restore(node, self.layout.state_groups)
+        tables = self.tree.restore(node, self.layout.state_groups)
         for gid in self.layout.state_groups:
             self.hold_states(request, gid, trim_null_head(tables[gid]))
 
@@ -219,12 +212,12 @@ class SnapshotCache(SnapshotTree):
         self, request: Request, gid: int, states: Sequence[KVCacheBlock]
     ) -> None:
         """Keep these states allocated until the request ends or lacks blocks."""
-        self.pools[gid].touch(states)
+        self.tree.pools[gid].touch(states)
         self.held_states.setdefault(request, []).extend(states)
 
     def release_states(self, request: Request) -> None:
         """Give up the states that the request keeps allocated."""
-        self.pools[0].free_blocks(self.held_states.pop(request, ()))
+        self.tree.pools[0].free_blocks(self.held_states.pop(request, ()))
 
     def _is_left_behind(self, node: Snapshot) -> bool:
         """Whether the state at the end of a running prompt can go like that of an
@@ -276,90 +269,36 @@ class SnapshotCache(SnapshotTree):
     ) -> None:
         """Advance this request to the snapshot ending at `position`, if its blocks
         are cached. `states` are those published for it, None to look them up."""
-        parent = self.tips.get(request, self.root)
+        parent = self.tips.get(request, self.tree.root)
         if not parent.alive:
             # It lost blocks that others computed. Go on with the request's own.
             hashes = request.block_hashes
-            parent = self._last_snapshot(hashes, position - 1) or self.root
+            parent = self.tree.last_snapshot(hashes, position - 1) or self.tree.root
         layout = self.layout
         key = layout.key(request.block_hashes, position)
-        node = self.nodes.get(key)
+        node = self.tree.nodes.get(key)
         if node is None:
             for gid in layout.kv_group_ids if layout.sub_block else ():
                 size = layout.block_sizes[gid]
                 if position % size:
                     block = tables[gid][position // size]
-                    self.pools[gid].cache_partial_block(
+                    self.tree.pools[gid].cache_partial_block(
                         request, block, position, gid, size
                     )
-            new = self._collect(request, position, parent, tables, states)
-            if new is None:
+            node = self.tree.add(
+                parent,
+                request.block_hashes,
+                position,
+                tables,
+                states,
+                shared_end=request.shared_prefix_boundary,
+                can_fail=request.request_id in self.pending_loads,
+            )
+            if node is None:
                 return
-            node = new
-            is_shared = position <= request.shared_prefix_boundary
-            self._add(node, is_shared and request.request_id not in self.pending_loads)
         if position == request.shared_prefix_boundary:
             self._hold_shared_states(request, node)
         self._move_pin(request, node)
-
-    def _collect(
-        self,
-        request: Request,
-        position: int,
-        parent: Snapshot,
-        tables: Sequence[list[KVCacheBlock]],
-        states: Mapping[int, KVCacheBlock] | None,
-    ) -> Snapshot | None:
-        """Make a snapshot at `position` of the blocks it adds to `parent`: the
-        request's own, or a cached copy. None if one is missing."""
-        layout = self.layout
-        blocks: list[list[KVCacheBlock]] = [[] for _ in layout.block_sizes]
-        share = layout.sub_block and request.request_id not in self.pending_loads
-        # Up to a fork, `_inherit` moves the others to the new copies instead.
-        share_between = position > request.shared_prefix_boundary
-        starts = [0] * len(layout.block_sizes)
-        need = starts.copy()
-        # Windows first: they are the ones that can be missing.
-        for gid in (*layout.state_groups, *layout.kv_group_ids):
-            size = layout.block_sizes[gid]
-            need[gid] = layout.first_needed(gid, position)
-            start = starts[gid] = max(need[gid], parent.position // size)
-            stop = cdiv(position, size)
-            ends = [*range((start + 1) * size, position, size)]
-            if start < stop:
-                ends.append(position)  # This block can be partial.
-            own = tables[gid][start:stop]
-            if states and gid in states:
-                own = [states[gid]]
-            joins = share or (share_between and size < layout.alignment)
-            if not joins and [block.block_hash_num_tokens for block in own] == ends:
-                blocks[gid] = own  # Mostly, and they can be thousands.
-                continue
-            for end, block in zip(ends, own, strict=True):
-                is_own = block.block_hash_num_tokens == end
-                # Prefixes can also differ from where snapshots can be. No snapshot
-                # then ends at the shared part, so share its blocks: all of them, or
-                # those that end between two snapshots.
-                if not is_own or (
-                    (share or (share_between and end % layout.alignment))
-                    and not block.cache_ref_cnt
-                ):
-                    key = layout.key(request.block_hashes, end)
-                    copies = self.pools[gid].get_cached_block(key, [gid])
-                    # A window or state that nothing holds can stem from a failed load.
-                    if copies and (
-                        copies[0].cache_ref_cnt
-                        or (
-                            not is_own
-                            and (states is None or gid in layout.kv_group_ids)
-                        )
-                    ):
-                        block = copies[0]
-                    elif not is_own:
-                        return None
-                blocks[gid].append(block)
-        name = layout.key(request.block_hashes, position)
-        return Snapshot(name, parent, position, blocks, starts, need)
 
     def finish_request(
         self, request: Request, completed_turn: bool = False, is_remote: bool = False
@@ -391,15 +330,15 @@ class SnapshotCache(SnapshotTree):
 
     def keep(self, gid: int, blocks: list[KVCacheBlock]) -> None:
         """Hold each cached block for itself. `note_idle` queues it for eviction."""
-        pool = self.pools[gid]
-        for block in blocks:
-            if block.block_hash is not None and block.block_id not in self.kept[pool]:
-                pool.hold_for_cache([block])
-                self.kept[pool].add(block.block_id)
+        self.tree.keep(self.tree.pools[gid], blocks)
+
+    def rehome(self, block: KVCacheBlock, copy: KVCacheBlock) -> None:
+        """Move the cache holds to a copy. The request keeps the source."""
+        self.tree.rehome(block, copy)
 
     def note_idle(self, pool: BlockPool, blocks: list[KVCacheBlock]) -> None:
         """Requests have used these blocks until now, in this order."""
-        if kept := self.kept[pool]:
+        if kept := self.tree.kept[pool]:
             for block in blocks:
                 if block.block_id in kept:
                     self.eviction.add((pool, block.block_id))
@@ -426,7 +365,7 @@ class SnapshotCache(SnapshotTree):
         while part := tuple(itertools.islice(queue, num_kept, 2 * num_kept + 32)):
             for victim in part:
                 size, last_use = len(queue), queue[victim]
-                if self._is_covered(victim):
+                if self.tree.is_covered(victim):
                     # It frees nothing before it is queued again.
                     del queue[victim]
                 elif not isinstance(victim, Snapshot):
@@ -437,46 +376,30 @@ class SnapshotCache(SnapshotTree):
                     for node in victim.chain():
                         if queue.get(node, sys.maxsize) > last_use:
                             break
-                        if not self._frees_idle_blocks(node, pool):
+                        if not self.tree.frees_idle_blocks(node, pool):
                             break
                         yield node
                 num_kept += 1 + len(queue) - size
 
-    def _is_covered(self, node: Snapshot | KeptBlock) -> bool:
-        """Whether the only child needs all that `node` holds, as with a window that
-        starts at the same block, or requests use a kept block."""
-        if not isinstance(node, Snapshot):
-            pool, block_id = node
-            return pool.blocks[block_id].ref_cnt > 0
-        if len(node.children) != 1 or self.layout.sub_block:
-            return False
-        return self.nodes[node.children[0]].need == node.need
-
     def _drop(self, node: Snapshot | KeptBlock) -> None:
         self.eviction.pop(node, None)
-        if not isinstance(node, Snapshot):
-            pool, block_id = node
-            self.kept[pool].remove(block_id)
-            pool.release_cache_held([pool.blocks[block_id]])
-            return
-        super()._drop(node)
-        parent = node.parent
-        assert parent is not None
-        if not parent.pins and parent not in self.eviction:
+        self.tree.drop(node)
+        parent = node.parent if isinstance(node, Snapshot) else None
+        if parent is not None and not parent.pins and parent not in self.eviction:
             self.eviction.add_first(parent)
 
     def invalidate(self, pool: BlockPool, lost: Set[int]) -> None:
         """Drop what needs a lost block of `pool`, given the block IDs. The other blocks
         can stay cached without a snapshot."""
-        for block_id in lost & self.kept[pool]:
+        for block_id in lost & self.tree.kept[pool]:
             self._drop((pool, block_id))
-        gids = self.pool_gids[pool]
+        gids = self.tree.pool_gids[pool]
         # Those below take over a lost block that they need, and go next.
-        for node in sorted(self.nodes.values(), key=lambda n: n.position):
+        for node in sorted(self.tree.nodes.values(), key=lambda n: n.position):
             if any(b.block_id in lost for gid in gids for b in node.blocks[gid]):
                 self._drop(node)
 
     def clear(self) -> None:
-        self.root.children.clear()
-        for entries in (self.nodes, self.tips, self.eviction, self.kept):
-            entries.clear()
+        self.tree.clear()
+        self.tips.clear()
+        self.eviction.clear()
