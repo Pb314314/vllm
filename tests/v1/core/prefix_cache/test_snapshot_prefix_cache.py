@@ -614,6 +614,46 @@ def test_load_of_a_shared_prefix_into_a_full_pool(layout, num_taken, monkeypatch
     check_cache(_cache(scheduler))
 
 
+@pytest.mark.parametrize("layout", ["mamba", "swa", "kimi", "swa+mamba"])
+def test_load_past_a_shared_prefix_takes_what_admission_counted(layout, monkeypatch):
+    """A synchronous load brings its own states. Those of the prefix stay free."""
+    scheduler, load = _connected(layout, monkeypatch, kv_connector="ExampleConnector")
+    monkeypatch.setattr(scheduler, "_connector_finished", lambda _: (False, None))
+    shared = range(4 * BS)
+    _run(scheduler, *(_request([*shared, *[100 + i] * 40]) for i in range(3)))
+    load.side_effect = lambda _, num_local: (10 * BS - num_local, False)
+    manager, counted = scheduler.kv_cache_manager, []
+    count = manager.coordinator.get_num_blocks_to_allocate
+    monkeypatch.setattr(
+        manager.coordinator,
+        "get_num_blocks_to_allocate",
+        lambda *args, **kwargs: counted.append(count(*args, **kwargs)) or counted[-1],
+    )
+    num_free = manager.block_pool.get_num_free_blocks()
+    scheduler.add_request(_request([*shared, *[90] * 160], **REMOTE))
+    scheduler.schedule()
+    assert num_free - manager.block_pool.get_num_free_blocks() == counted[-1]
+
+
+@pytest.mark.parametrize("layout", ["mamba", "kimi", "swa"])
+def test_loaded_request_goes_on_from_the_end_of_its_prompt(layout, monkeypatch):
+    """Its last token is computed again, but a snapshot at the end is there. Other
+    traffic would evict it first if the request went back to an earlier one."""
+    scheduler, load = _connected(layout, monkeypatch, num_blocks=128)
+    shared = range(4 * BS)
+    _run(scheduler, _request([*shared, 5]))
+    load.side_effect = lambda request, num_local: (request.num_tokens - num_local, True)
+    request = _request([*shared, *[90] * (6 * BS)], 60, **REMOTE)
+    _start(scheduler, request)
+    load.side_effect = None
+    _end_load(scheduler, request)
+    _step(scheduler)
+    assert request.status == RequestStatus.RUNNING
+    assert _cache(scheduler).tips[request].position == 10 * BS
+    _run(scheduler)
+    check_cache(_cache(scheduler), quiescent=True)
+
+
 def _load_shared_prefix(
     layout: str, num_blocks: int, request: Request, monkeypatch
 ) -> Scheduler:
