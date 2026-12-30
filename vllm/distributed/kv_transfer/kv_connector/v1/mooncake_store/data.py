@@ -272,7 +272,7 @@ class SnapshotCommit:
     # The prefix's chained hashes, up to its end.
     block_hashes: list[BlockHash]
     num_tokens: int
-    # The request's `shared_prefix_boundary`.
+    # The request's, where other requests may branch off; 0 if unknown.
     shared_prefix_boundary: int
 
 
