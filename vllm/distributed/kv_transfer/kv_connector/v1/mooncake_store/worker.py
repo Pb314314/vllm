@@ -2833,7 +2833,7 @@ class MooncakeStoreWorker:
         its Store chunks; None if the store could not answer.
 
         LOOKUP_MODE and LEASE_MODE lease what they find, PROBE_MODE leases
-        nothing.
+        nothing. A snapshot match leases what its hit loads in any mode.
         """
         if self._capacity_only:
             return [False] * len(keys)
