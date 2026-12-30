@@ -19,7 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     StoreLoadBackend,
     StoreLoadJob,
 )
-from vllm.utils.math_utils import cdiv, round_down, round_up
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import CachedBlockLookup
 from vllm.v1.core.kv_cache_coordinator import (
@@ -536,11 +536,12 @@ class StoreLoadPlanner(PrefixHitRules):
         block_sizes: list[int] = []
         group_ends: list[list[int]] = []
         num_hashed_tokens = len(block_hashes) * hash_block_size
-        max_tokens = 0
+        hit_lengths = range(0)
         if not request.skip_reading_external_kv:
-            max_tokens = round_down(
-                request.get_max_cache_hit_length(num_hashed_tokens), self._alignment
+            hit_lengths = self.hit_lengths(
+                request.get_max_cache_hit_length(num_hashed_tokens)
             )
+        max_tokens = hit_lengths[-1] if hit_lengths else 0
         partial_hits = self._alignment < self._scheduler_block_size
         for group in self._lookup_groups if max_tokens else ():
             manager_cls = group.manager_cls
@@ -587,7 +588,7 @@ class StoreLoadPlanner(PrefixHitRules):
             tuple(group_ends),
             block_hashes,
             hash_block_size,
-            self.hit_lengths(max_tokens),
+            hit_lengths,
         )
         return keys, max_tokens if any(group_ends) else 0
 
