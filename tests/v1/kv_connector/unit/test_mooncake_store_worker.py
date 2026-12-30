@@ -3863,7 +3863,7 @@ def test_store_pp_size_shares_snapshots_between_pp_sizes(
     exchange_pp_prefixes(stages[:1])
     keys = KVKeys((), (), (), _hashes(b"h0" * 16), 16, range(16, 17, 16))
     match = pp1.store.match_prefix_snapshot
-    match.return_value = -1
+    match.return_value = 0
     ids = []
     for w in (pp1, stages[0]):
         # The rank prefixes of every stage are known only now.

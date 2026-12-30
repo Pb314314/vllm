@@ -58,7 +58,7 @@ class PrefixSnapshots:
         """Whether the installed client and the master have snapshots: an older
         master answers the unknown request with an error."""
         match = getattr(store, "match_prefix_snapshot", None)
-        return match is not None and match("-", 1, lease=False) >= -1
+        return match is not None and match("-", 1, lease=False) >= 0
 
     def _ids(self, keys: KVKeys, lengths: Sequence[int]) -> str:
         """The snapshot ids of `lengths`, back to back.
@@ -80,18 +80,21 @@ class PrefixSnapshots:
         if held == len(lengths):
             return 0
         ids = self._ids(keys, lengths)
-        index = self._store.match_prefix_snapshot(
+        count = self._store.match_prefix_snapshot(
             ids, len(ids) // len(lengths), held, lease
         )
-        if index < -1:
-            raise RuntimeError(f"Mooncake snapshot match failed: {index}")
-        return lengths[index] if index >= held else 0
+        if count < 0:
+            raise RuntimeError(f"Mooncake snapshot match failed: {count}")
+        return lengths[count - 1] if count > held else 0
 
     def submit(self, commits: list[SnapshotCommit]) -> None:
         self._committer.submit(self._commit_all, commits)
 
     def _commit_all(self, commits: list[SnapshotCommit]) -> None:
         for commit in commits:
+            num_tokens = commit.num_tokens
+            if num_tokens not in self._rules.hit_lengths(num_tokens):
+                continue  # no hit ends there
             start_time = time.perf_counter()
             code = None
             try:
@@ -107,7 +110,7 @@ class PrefixSnapshots:
             )
             if code == OBJECT_NOT_FOUND:
                 # A rank failed to store an object, or one is evicted already.
-                logger.debug("Mooncake snapshot at %d lacks KV", commit.num_tokens)
+                logger.debug("Mooncake snapshot at %d lacks KV", num_tokens)
             elif code:
                 logger.warning("Mooncake snapshot commit failed: %d", code)
 
@@ -119,10 +122,12 @@ class PrefixSnapshots:
             replace(full, hit_lengths=full.hit_lengths[:-1]), lease=False
         )
         added = tuple(ends[bisect_right(ends, parent) :] for ends in full.ends)
-        # Longer prefixes load the full chunks of a partial block too. As states
-        # they would be evicted once a longer snapshot replaces this one.
+        # Longer prefixes load the full chunks of a partial block too, so they
+        # are KV of the chain, not states of this point.
         kv, tails = self._object_names(replace(full, ends=added))
         states = itertools.chain(tails, *self._object_names(rest))
+        # Empty, or the shared prefix core keeps a state for: others branch there.
+        junction = self._rules.hit_lengths(commit.shared_prefix_boundary)[-1:]
         (code,) = self._store.batch_commit_prefix_snapshot(
             [
                 (
@@ -130,7 +135,7 @@ class PrefixSnapshots:
                     self._ids(full, [parent]) if parent else "",
                     kv,
                     list(states),
-                    commit.tip,
+                    commit.num_tokens not in junction,
                 )
             ]
         )

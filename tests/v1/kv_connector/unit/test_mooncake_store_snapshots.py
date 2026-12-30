@@ -122,8 +122,8 @@ class SnapshotStore(PerKeyStore):
                 and self.objects >= set(snapshot[2])
                 and self._readable(candidates[i], set(candidates[:held]))
             ):
-                return i
-        return held - 1
+                return i + 1
+        return held
 
 
 class OldMasterStore(SnapshotStore):

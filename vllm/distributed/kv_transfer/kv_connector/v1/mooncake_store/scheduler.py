@@ -8,7 +8,6 @@
 from collections.abc import Sequence
 
 from vllm.config import VllmConfig
-from vllm.distributed.kv_transfer.kv_connector.store.loads import PrefixHitRules
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
     MooncakeStoreCoordinator,
@@ -182,11 +181,7 @@ class MooncakeStoreScheduler:
         self._pinned_saves: dict[int, tuple[list[int], int, list[SnapshotCommit]]] = {}
         # Snapshots every rank has stored, for the next step's metadata.
         self._saved_snapshots: list[SnapshotCommit] = []
-        self._snapshot_rules = (
-            PrefixHitRules(kv_cache_config, vllm_config)
-            if kvc_extra_config.get("prefix_snapshots", False)
-            else None
-        )
+        self._prefix_snapshots = kvc_extra_config.get("prefix_snapshots", False)
 
         # Per-request state
         # Save progress starts when a request is scheduled for compute.
@@ -353,13 +348,8 @@ class MooncakeStoreScheduler:
     def _snapshots(self, request: Request, req_meta: ReqMeta) -> list[SnapshotCommit]:
         """The prefixes that become resumable once every rank has finished
         `req_meta`: those whose Mamba states it stores."""
-        rules = self._snapshot_rules
-        if rules is None:
+        if not self._prefix_snapshots:
             return []
-        hash_block_size = self._hash_block_size
-        hit_lengths = rules.hit_lengths(len(req_meta.block_hashes) * hash_block_size)
-        # Empty, or the shared prefix core keeps a state for.
-        junction = rules.hit_lengths(request.shared_prefix_boundary)[-1:]
         ends = {
             put.num_tokens
             for put in req_meta.boundary_puts or []
@@ -367,12 +357,12 @@ class MooncakeStoreScheduler:
         }
         return [
             SnapshotCommit(
-                req_meta.block_hashes[: end // hash_block_size],
+                req_meta.block_hashes[: end // self._hash_block_size],
                 end,
-                tip=end not in junction,
+                request.shared_prefix_boundary,
             )
             for end in sorted(ends)
-            if end in hit_lengths
+            if end <= len(req_meta.block_hashes) * self._hash_block_size
         ]
 
     def _apply_current_save_block_ids(

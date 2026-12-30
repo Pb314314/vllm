@@ -272,9 +272,8 @@ class SnapshotCommit:
     # The prefix's chained hashes, up to its end.
     block_hashes: list[BlockHash]
     num_tokens: int
-    # Whether the prefix ends one request's chain. False for a junction, which
-    # other requests branch from.
-    tip: bool
+    # The request's `shared_prefix_boundary`.
+    shared_prefix_boundary: int
 
 
 @dataclass
