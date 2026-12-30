@@ -27,6 +27,7 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 OBJECT_NOT_FOUND = -704
+RPC_FAILED = -900
 
 
 class PrefixSnapshots:
@@ -55,10 +56,11 @@ class PrefixSnapshots:
 
     @staticmethod
     def supported(store: Any) -> bool:
-        """Whether the installed client and the master have snapshots: an older
-        master answers the unknown request with an error."""
+        """Whether the installed client and the master have the calls: the
+        request fails on an older master. One that refuses it for now may take
+        it after a restart."""
         match = getattr(store, "match_prefix_snapshot", None)
-        return match is not None and match("-", 1, lease=False) >= 0
+        return match is not None and match("-", 1, lease=False) != RPC_FAILED
 
     def _ids(self, keys: KVKeys, lengths: Sequence[int]) -> str:
         """The snapshot ids of `lengths`, back to back.
@@ -100,7 +102,7 @@ class PrefixSnapshots:
             try:
                 code = self._commit(commit)
             except Exception as e:
-                logger.error_once("Mooncake snapshot commits fail: %s", str(e))
+                logger.error_once("Mooncake snapshot commits fail: %s", repr(e))
             self._record_operation(
                 "snapshot_commit",
                 time.perf_counter() - start_time,

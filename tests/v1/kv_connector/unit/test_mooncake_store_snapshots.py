@@ -480,6 +480,19 @@ def test_failed_match_asks_per_key(start, monkeypatch, answer):
     assert stats is not None and stats.reduce()["lookup_match_error_count"] > 0
 
 
+def test_master_that_refuses_at_start_is_used_later(start):
+    """A master that took over from another refuses snapshots until one starts
+    empty. An instance started meanwhile must not stay without them."""
+    store = SnapshotStore()
+    with pytest.MonkeyPatch.context() as takeover:
+        refuse = MagicMock(return_value=-1010)
+        takeover.setattr(store, "match_prefix_snapshot", refuse)
+        instance = start(store)
+    instance.run(_tokens(45))
+    assert store.snapshots
+    assert instance.run(_tokens(90)) == (0, 44)
+
+
 @pytest.mark.parametrize("store_cls", [SnapshotStore, OldMasterStore])
 def test_selective_lease_takes_one_call(start, monkeypatch, store_cls):
     """A match leases what the hit loads, so no lease call follows it. Where

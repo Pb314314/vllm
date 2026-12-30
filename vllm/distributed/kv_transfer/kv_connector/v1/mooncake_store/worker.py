@@ -1979,25 +1979,25 @@ class MooncakeStoreWorker:
         if reason is not None:
             logger.warning("Mooncake prefix snapshots are off: %s", reason)
             return
+        # TP sizes that share objects may differ in block size, which only counts
+        # where it changes the chunks a hit loads.
+        identity: list[tuple[list[int], list[str]]] = []
+        for g_idx, (group, db, prefixes) in enumerate(
+            zip(self._kv_cache_groups, self.token_dbs, self._lookup_key_prefixes)
+        ):
+            if g_idx in self.coord.mamba_group_ids:
+                sizes = []  # one state
+            elif issubclass(group.manager_cls, FullAttentionManager):
+                sizes = [db.chunk_size]
+            else:
+                sizes = [db.chunk_size, group.block_size]
+            # PP sizes that share objects list them in different orders.
+            identity.append((sizes, sorted(prefixes)))
         self.snapshots = PrefixSnapshots(
             self.store,
             PrefixHitRules(self._kv_cache_config, vllm_config),
             self._chunk_objects,
-            identity=[
-                # PP sizes that share objects list them in different orders. TP
-                # sizes that do differ in the block size of full attention, which
-                # does not change the chunks a hit loads.
-                (
-                    None
-                    if issubclass(group.manager_cls, FullAttentionManager)
-                    else group.block_size,
-                    db.chunk_size,
-                    sorted(prefixes),
-                )
-                for group, db, prefixes in zip(
-                    self._kv_cache_groups, self.token_dbs, self._lookup_key_prefixes
-                )
-            ],
+            identity=identity,
             record_operation=self._record_kv_connector_operation,
         )
 
@@ -2843,7 +2843,7 @@ class MooncakeStoreWorker:
             hit = self.snapshots.match(keys, lease=True)
         except Exception as e:
             logger.error_once(
-                "Mooncake lookups fall back to per-key checks: %s", str(e)
+                "Mooncake lookups fall back to per-key checks: %s", repr(e)
             )
         self._record_kv_connector_operation(
             "lookup_match",

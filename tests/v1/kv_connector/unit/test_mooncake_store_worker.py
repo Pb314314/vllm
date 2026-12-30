@@ -537,7 +537,7 @@ def _make_pp2_kv_cache_config(pp_rank: int) -> KVCacheConfig:
 
 
 def _make_hybrid_gdn_kv_cache_config(
-    tp_size: int, conv_layout: str = "DS"
+    tp_size: int, conv_layout: str = "DS", gdn_block_size: int = 16
 ) -> KVCacheConfig:
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
@@ -553,7 +553,7 @@ def _make_hybrid_gdn_kv_cache_config(
         conv_shape = conv_shape[::-1]
     gdn = mamba_layer(
         spec_cls=gdn_spec,
-        block_size=16,
+        block_size=gdn_block_size,
         shapes=(conv_shape, (local_factor, 2, 2)),
         conv_dim=int(conv_layout == "SD"),
         dtypes=(torch.uint8, torch.uint8),
@@ -3216,8 +3216,9 @@ def test_worker_enables_store_tp_layout(
 
 @pytest.mark.parametrize("with_scratch", [False, True])
 @pytest.mark.parametrize("conv_layout", ["DS", "SD"])
+@pytest.mark.parametrize("gdn_block_grows", [False, True])
 def test_hybrid_gdn_workers_share_group_aware_store_tp_namespace(
-    tmp_path, monkeypatch, conv_layout, with_scratch
+    tmp_path, monkeypatch, conv_layout, with_scratch, gdn_block_grows
 ):
     store = MagicMock()
     store.setup.return_value = 0
@@ -3245,7 +3246,9 @@ def test_hybrid_gdn_workers_share_group_aware_store_tp_namespace(
             tensor_parallel_size=tp_size,
             prefix_match_unit=16,
         )
-        kv_cache_config = _make_hybrid_gdn_kv_cache_config(tp_size, conv_layout)
+        kv_cache_config = _make_hybrid_gdn_kv_cache_config(
+            tp_size, conv_layout, 1600 // tp_size if gdn_block_grows else 16
+        )
         if with_scratch:
             kv_cache_config.kv_cache_groups.append(
                 make_kv_cache_group(
