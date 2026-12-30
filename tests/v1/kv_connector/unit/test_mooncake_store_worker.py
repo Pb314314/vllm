@@ -3236,11 +3236,12 @@ def test_hybrid_gdn_workers_share_group_aware_store_tp_namespace(
         ),
     )
 
+    store.match_prefix_snapshot.return_value = 0
     workers = []
     for tp_size, tp_rank in ((2, 0), (4, 1)):
         _patch_worker_runtime(monkeypatch, tp_size=tp_size, tp_rank=tp_rank)
         config = _make_vllm_config(
-            extra_config={"store_tp_size": 4},
+            extra_config={"store_tp_size": 4, "prefix_snapshots": True},
             tensor_parallel_size=tp_size,
             prefix_match_unit=16,
         )
@@ -3282,6 +3283,13 @@ def test_hybrid_gdn_workers_share_group_aware_store_tp_namespace(
     assert "@group:1" in gdn_key_tp2
     assert "@store_format:attention_head_major" in full_key_tp2
     assert "@store_format:mamba_state" in gdn_key_tp2
+    # Shared objects are only found through shared snapshots.
+    store.match_prefix_snapshot.reset_mock()
+    prefix = KVKeys((), (), (), [BlockHash(b"h")], 16, range(16, 17))
+    for store_worker in workers:
+        store_worker.snapshots.match(prefix, lease=False)
+    asked_tp2, asked_tp4 = store.match_prefix_snapshot.call_args_list
+    assert asked_tp2 == asked_tp4
 
 
 @pytest.mark.parametrize(("store_tp_size", "prefix_match_unit"), [(6, 16), (4, None)])

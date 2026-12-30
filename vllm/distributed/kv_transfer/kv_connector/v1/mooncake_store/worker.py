@@ -112,6 +112,7 @@ from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
     resolve_kv_cache_block_sizes,
 )
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -1983,9 +1984,19 @@ class MooncakeStoreWorker:
             PrefixHitRules(self._kv_cache_config, vllm_config),
             self._chunk_objects,
             identity=[
-                # PP sizes that share objects list them in different orders.
-                (db.store_layout.block_size, db.chunk_size, sorted(prefixes))
-                for db, prefixes in zip(self.token_dbs, self._lookup_key_prefixes)
+                # PP sizes that share objects list them in different orders. TP
+                # sizes that do differ in the block size of full attention, which
+                # does not change the chunks a hit loads.
+                (
+                    None
+                    if issubclass(group.manager_cls, FullAttentionManager)
+                    else group.block_size,
+                    db.chunk_size,
+                    sorted(prefixes),
+                )
+                for group, db, prefixes in zip(
+                    self._kv_cache_groups, self.token_dbs, self._lookup_key_prefixes
+                )
             ],
             record_operation=self._record_kv_connector_operation,
         )
