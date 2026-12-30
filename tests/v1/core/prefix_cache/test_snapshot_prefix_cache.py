@@ -609,6 +609,56 @@ def test_load_at_a_fork_takes_no_more_than_admitted(layout, num_taken, monkeypat
     check_cache(_cache(scheduler))
 
 
+def _load_at_fork(scheduler: Scheduler, request: Request, monkeypatch) -> None:
+    """Two others compute the prefix that `request` loads and end before it arrives."""
+    connector, shared = scheduler.connector, request.prompt_token_ids[: 4 * BS]
+    monkeypatch.setattr(scheduler, "_connector_finished", lambda _: (False, None))
+    monkeypatch.setattr(connector, "update_state_after_alloc", lambda *_: None)
+    monkeypatch.setattr(connector, "build_connector_meta", lambda *_: None)
+    load = Mock(return_value=(0, False))
+    monkeypatch.setattr(connector, "get_num_new_matched_tokens", load)
+    monkeypatch.setattr(
+        type(connector), "supports_divergent_local_hybrid_hits", False, raising=False
+    )
+    _run(scheduler, _request([*shared, *[50] * 70]))
+    load.side_effect = lambda _, num_local: (4 * BS - num_local, num_local < 4 * BS)
+    _start(scheduler, request)
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    load.side_effect = None
+    for i in (60, 61):
+        other = _start(scheduler, _request([*shared, *[i] * 20]), num_steps=20)
+        assert other.is_finished()
+    output, result = scheduler.schedule(), ModelRunnerOutput([], [])
+    result.kv_connector_output = KVConnectorOutput(
+        finished_recving={request.request_id}
+    )
+    scheduler.update_from_output(output, result)
+
+
+@pytest.mark.parametrize(("layout", "num_blocks"), [("swa", 29), ("swa+mamba", 32)])
+def test_loaded_request_does_not_wait_for_its_own_holds(
+    layout: str, num_blocks: int, monkeypatch
+):
+    """It needs nearly the whole pool, so it must not hold the others' states."""
+    scheduler = _scheduler(layout, num_blocks, kv_connector="NixlConnector")
+    request = _request([*range(4 * BS), *[90] * 160], 4, **REMOTE)
+    _load_at_fork(scheduler, request, monkeypatch)
+    _run(scheduler)
+
+
+@pytest.mark.parametrize("layout", ["mamba", "swa", "swa+mamba"])
+def test_loaded_request_keeps_the_states_at_a_fork(layout: str, monkeypatch):
+    """With room for them, other traffic does not evict them while it runs."""
+    scheduler = _scheduler(layout, 64, kv_connector="NixlConnector")
+    shared = [*range(4 * BS)]
+    request = _request([*shared, *[90] * 40], 150, **REMOTE)
+    _load_at_fork(scheduler, request, monkeypatch)
+    for i in range(9):
+        _start(scheduler, _request([2000 + i] * (12 * BS)), num_steps=8)
+    assert request.status == RequestStatus.RUNNING
+    assert _hit(scheduler, [*shared, *[7] * 40]) == 4 * BS
+
+
 @pytest.mark.parametrize("layout", ["mamba", "mamba32", "swa", "swa+fa32"])
 def test_failed_synchronous_load_costs_others_nothing(layout: str, monkeypatch):
     """A chat keeps its hit if a request that parts from it loads the shared prefix
@@ -693,7 +743,7 @@ def test_load_can_end_where_the_last_hash_is_missing():
     cache = _cache(_scheduler("swa", lookahead=2))
     request = _request(range(4 * BS + 1), lookahead=2)
     assert len(request.block_hashes) == 3
-    cache.acquire(request, 4 * BS, is_loading=True, is_sync=False)
+    cache.acquire(request, 4 * BS, can_fail=False)
     assert not cache.tips
 
 

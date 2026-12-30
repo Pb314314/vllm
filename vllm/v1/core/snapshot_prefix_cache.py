@@ -28,7 +28,7 @@ from vllm.v1.core.kv_cache_utils import (
     trim_null_head,
 )
 from vllm.v1.core.snapshot import KeptBlock, Snapshot, SnapshotLayout, SnapshotTree
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 # `match` compares a prompt with each of them, which takes about 10 us.
 _MAX_KNOWN_FORKS = 128
@@ -252,22 +252,19 @@ class SnapshotCache:
         tails = range(last, end, -layout.alignment)
         return next((tail for tail in tails if not missing(tail)), end)
 
-    def acquire(
-        self, request: Request, num_tokens: int, is_loading: bool, is_sync: bool
-    ) -> None:
-        """Pin the last snapshot of the hit that the scheduler accepted. With
-        `is_loading`, a connector supplies the states."""
-        if is_loading and is_sync:
+    def acquire(self, request: Request, num_tokens: int, can_fail: bool) -> None:
+        """Pin the last snapshot of the tokens that an admitted request has. With
+        `can_fail`, a connector loads more in this step."""
+        if can_fail:
             self.pending_loads.add(request.request_id)
         node = self.tree.last_snapshot(request.block_hashes, num_tokens)
-        if node is not None:
-            if not is_loading:
-                # Admission counted its states.
-                self._hold_shared_states(request, node)
-            self._move_pin(request, node)
-            if node.key not in self.forks:
-                # At a fork, others are not the next turn of the same conversation.
-                self.eviction.note_next_turn(node)
+        tip = self.tips.get(request)
+        if node is None or (tip and tip.alive and tip.position >= node.position):
+            return  # What it has loaded can already go further.
+        self._move_pin(request, node)
+        if not self._is_fork(node):
+            # At a fork, others are not the next turn of the same conversation.
+            self.eviction.note_next_turn(node)
 
     def finish_sync_load(self, request_id: str) -> None:
         """The request's synchronous load can no longer fail."""
@@ -278,14 +275,20 @@ class SnapshotCache:
         node = self.tree.last_snapshot(request.block_hashes, sys.maxsize)
         self._move_pin(request, node)
 
-    def _hold_shared_states(self, request: Request, node: Snapshot) -> None:
-        """Keep the states at a fork allocated while the request runs. It keeps the
-        attention KV up to there, which others cannot use without them."""
+    def _is_fork(self, node: Snapshot) -> bool:
+        """Whether others part at `node`, which a request pins."""
         # A single other user can be the last turn of the same conversation.
-        is_fork = len(node.children) + node.pins > 1 or node.key in self.forks
-        # A streaming session would keep them while it is paused.
-        if not is_fork or request.resumable:
+        return len(node.children) + node.pins > 2 or node.key in self.forks
+
+    def hold_fork(self, request: Request) -> None:
+        """Keep the states at a fork allocated while the request runs, once it has its
+        own blocks. It keeps the attention KV up to there, which others cannot use
+        without them."""
+        node = self.tips.get(request)
+        if node is None or not node.alive or not self._is_fork(node):
             return
+        if request.resumable:
+            return  # A streaming session would keep them while it is paused.
         self.forks[node.key] = node.position
         self.forks.move_to_end(node.key)
         if len(self.forks) > _MAX_KNOWN_FORKS:
@@ -355,9 +358,11 @@ class SnapshotCache:
             )
             if node is None:
                 return
-        if position == request.shared_prefix_boundary:
-            self._hold_shared_states(request, node)
         self._move_pin(request, node)
+        # One whose load has just arrived waits to be admitted.
+        is_waiting = request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        if position == request.shared_prefix_boundary and not is_waiting:
+            self.hold_fork(request)
 
     def finish_request(
         self, request: Request, completed_turn: bool = False, is_remote: bool = False

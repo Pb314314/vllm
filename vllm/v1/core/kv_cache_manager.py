@@ -858,17 +858,17 @@ class KVCacheManager:
         ):
             return None
 
+        is_admission = request.status != RequestStatus.RUNNING
+        if self.snapshot_cache is not None and is_admission:
+            self.snapshot_cache.acquire(
+                request,
+                num_local_computed_tokens,
+                can_fail=num_external_computed_tokens > 0 and not delay_cache_blocks,
+            )
         if (
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
         ):
-            if self.snapshot_cache is not None:
-                self.snapshot_cache.acquire(
-                    request,
-                    num_local_computed_tokens,
-                    is_loading=num_external_computed_tokens > 0,
-                    is_sync=not delay_cache_blocks,
-                )
             # Append the new computed blocks to the request blocks until now to
             # avoid the case where the new blocks cannot be allocated.
             self.coordinator.allocate_new_computed_blocks(
@@ -903,6 +903,13 @@ class KVCacheManager:
                     prefill_end=prefill_end,
                     retention_interval=self.coordinator.retention_interval,
                 )
+
+        # One that starts a load has its states behind the fork, so those at the fork
+        # were not counted. Once a load has arrived they are not either, but others
+        # that load the same prefix need them. It gives them up if it lacks blocks.
+        is_loading = num_external_computed_tokens > 0
+        if self.snapshot_cache is not None and is_admission and not is_loading:
+            self.snapshot_cache.hold_fork(request)
 
         # NOTE(woosuk): We want to commit (cache) up to num_local_computed_tokens
         # + num_external_computed_tokens + num_new_tokens, but must exclude
