@@ -1981,7 +1981,7 @@ class MooncakeStoreWorker:
         self.snapshots = PrefixSnapshots(
             self.store,
             PrefixHitRules(self._kv_cache_config, vllm_config),
-            lambda keys: self._key_objects(keys)[0],
+            self._chunk_objects,
             identity=[
                 # PP sizes that share objects list them in different orders.
                 (db.store_layout.block_size, db.chunk_size, sorted(prefixes))
@@ -2805,6 +2805,20 @@ class MooncakeStoreWorker:
                     names.append(PoolKey.build_key_string(key_prefix, hash_hex))
             walks.append((chunks, len(prefixes)))
         return names, walks
+
+    def _chunk_objects(self, keys: KVKeys) -> tuple[list[str], list[str]]:
+        """`_key_objects` of the full chunks and of the partial last chunks."""
+        names, walks = self._key_objects(keys)
+        full: list[str] = []
+        partial: list[str] = []
+        begin = 0
+        for chunks, num_objects in walks:
+            split = begin + num_objects * len(chunks.full_ends)
+            stop = split + num_objects * len(chunks.tail_ends)
+            full += names[begin:split]
+            partial += names[split:stop]
+            begin = stop
+        return full, partial
 
     def _match_snapshot(self, keys: KVKeys) -> list[bool] | None:
         """`key_presence` from the deepest snapshot past the local hit: core

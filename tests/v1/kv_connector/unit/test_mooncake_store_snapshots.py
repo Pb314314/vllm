@@ -185,6 +185,7 @@ class Instance:
         window: bool = False,
         partial_hits: bool = True,
         prefix_snapshots: bool = True,
+        store_chunk_size: int | None = None,
     ):
         monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
         kv_cache_config = _kv_cache_config(window, partial_hits)
@@ -213,6 +214,9 @@ class Instance:
                     patch, tp_rank=rank, tp_size=tp_size, local_ip="127.0.0.1"
                 )
                 rank_worker = worker.MooncakeStoreWorker(config, kv_cache_config)
+            if store_chunk_size is not None:
+                # What Store TP sharding does to attention blocks.
+                rank_worker.token_dbs[0].chunk_size = store_chunk_size
             kv_caches = {
                 name: torch.zeros(NUM_BLOCKS, group.page_size_bytes, dtype=torch.int8)
                 for group in kv_cache_config.kv_cache_groups
@@ -405,6 +409,21 @@ def test_lost_object_shortens_the_hit(start):
 
     # From 88 tokens to the snapshot before it.
     assert instance.run(_tokens(100)) == (0, 80)
+
+
+@pytest.mark.parametrize("window", [False, True])
+def test_chain_outlives_the_states_of_replaced_snapshots(start, window):
+    """The master evicts the states of a snapshot first once a longer one
+    replaces it. With Store chunks smaller than a block, the chunks of its
+    partial block are KV of the longer one and must survive that."""
+    store = SnapshotStore()
+    instance = start(store, window=window, store_chunk_size=HASH_BLOCK_SIZE)
+    instance.run(_tokens(45))
+    instance.run(_tokens(90))
+    *replaced, last = store.snapshots.values()
+    for _, _, states, _ in replaced:
+        store.objects -= set(states) - set(last[2])
+    assert instance.run(_tokens(150)) == (0, 88)
 
 
 def test_junction_is_not_a_tip(start):

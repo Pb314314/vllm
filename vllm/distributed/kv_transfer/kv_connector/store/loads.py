@@ -274,9 +274,9 @@ class PrefixHitRules:
     def resume_keys(
         self, block_hashes: list[BlockHash], num_tokens: int
     ) -> tuple[KVKeys, KVKeys]:
-        """The keys a hit of `num_tokens` loads: those that every longer hit
-        loads too, and the rest, such as recurrent states, attention windows
-        and a partial last block."""
+        """The keys a hit of `num_tokens` loads: those of full attention, whose
+        blocks longer hits need too, and the rest, such as recurrent states and
+        attention windows."""
         prefix = KVKeys(
             self._store_group_ids,
             tuple(self._block_sizes[i] for i in self._store_group_ids),
@@ -303,22 +303,18 @@ class PrefixHitRules:
             num_request_tokens=num_tokens + 1,
         )
         assert num_hit_tokens == num_tokens
-        shared: list[list[int]] = []
-        own: list[list[int]] = []
+        full: list[list[int]] = []
+        rest: list[list[int]] = []
         for group_id, block_size in zip(prefix.group_ids, prefix.block_sizes):
             ends = [
                 min((i + 1) * block_size, num_tokens)
                 for i, block in enumerate(hit_blocks[group_id])
                 if not block.is_null
             ]
-            num_shared = (
-                num_tokens // block_size
-                if group_id in self._downward_closed_group_ids
-                else 0
-            )
-            shared.append(ends[:num_shared])
-            own.append(ends[num_shared:])
-        return replace(prefix, ends=tuple(shared)), replace(prefix, ends=tuple(own))
+            is_full = group_id in self._downward_closed_group_ids
+            full.append(ends if is_full else [])
+            rest.append([] if is_full else ends)
+        return replace(prefix, ends=tuple(full)), replace(prefix, ends=tuple(rest))
 
 
 class StoreLoadPlanner(PrefixHitRules):

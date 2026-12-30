@@ -9,6 +9,7 @@ are core's rules (`PrefixHitRules`).
 """
 
 import hashlib
+import itertools
 from bisect import bisect_right
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -30,15 +31,16 @@ OBJECT_NOT_FOUND = -704
 class PrefixSnapshots:
     """Matches and commits snapshots for all ranks, on worker rank 0.
 
-    `object_names` gives the Store objects of keys on every rank. `identity`
-    is what the objects of two incompatible deployments differ in.
+    `object_names` gives the Store objects of keys on every rank: those of full
+    chunks and those of partial last chunks. `identity` is what the objects of
+    two incompatible deployments differ in.
     """
 
     def __init__(
         self,
         store: Any,
         rules: PrefixHitRules,
-        object_names: Callable[[KVKeys], list[str]],
+        object_names: Callable[[KVKeys], tuple[list[str], list[str]]],
         identity: object,
     ):
         self._store = store
@@ -98,20 +100,24 @@ class PrefixSnapshots:
                 logger.warning("Mooncake snapshot commit failed: %d", code)
 
     def _commit(self, commit: SnapshotCommit) -> int:
-        shared, own = self._rules.resume_keys(commit.block_hashes, commit.num_tokens)
+        full, rest = self._rules.resume_keys(commit.block_hashes, commit.num_tokens)
         # Asking for the parent each time needs no record of past commits, which
         # the master may have dropped.
         parent = self.match(
-            replace(shared, hit_lengths=shared.hit_lengths[:-1]), lease=False
+            replace(full, hit_lengths=full.hit_lengths[:-1]), lease=False
         )
-        added = tuple(ends[bisect_right(ends, parent) :] for ends in shared.ends)
+        added = tuple(ends[bisect_right(ends, parent) :] for ends in full.ends)
+        # Longer prefixes load the full chunks of a partial block too. As states
+        # they would be evicted once a longer snapshot replaces this one.
+        kv, tails = self._object_names(replace(full, ends=added))
+        states = itertools.chain(tails, *self._object_names(rest))
         (code,) = self._store.batch_commit_prefix_snapshot(
             [
                 (
-                    self._ids(shared, [commit.num_tokens]),
-                    self._ids(shared, [parent]) if parent else "",
-                    self._object_names(replace(shared, ends=added)),
-                    self._object_names(own),
+                    self._ids(full, [commit.num_tokens]),
+                    self._ids(full, [parent]) if parent else "",
+                    kv,
+                    list(states),
                     commit.tip,
                 )
             ]
