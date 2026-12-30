@@ -82,11 +82,23 @@ class SnapshotEviction(OrderedDict[Snapshot | KeptBlock, int]):
             self.add(node)
 
     def remove(self, node: Snapshot | KeptBlock) -> None:
-        """The cache drops `node`. The snapshot above it goes next."""
+        """The cache drops `node`. Those next to it may free something now: they go
+        next, the one above first."""
         self.pop(node, None)
-        parent = node.parent if isinstance(node, Snapshot) else None
-        if parent is not None and not parent.pins and parent not in self:
-            self._add_first(parent)
+        if not isinstance(node, Snapshot) or node.parent is None:
+            return
+        nodes, parent = self.tree.nodes, node.parent
+        near = [parent, *(nodes[key] for key in node.children)]
+        if not node.children and len(parent.children) == 2:
+            # No fork any more, so it covers nothing on the branch that is left.
+            other = parent
+            while other is parent or len(other.children) == 1:
+                key = next(key for key in other.children if key != node.key)
+                other = nodes[key]
+                near.append(other)
+        for other in reversed(near):
+            if not other.pins and other not in self:
+                self._add_first(other)
 
     def note_next_turn(self, node: Snapshot) -> None:
         """Count where a turn resumes, if `node` is from the turn before."""

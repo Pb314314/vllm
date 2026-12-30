@@ -67,9 +67,21 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         assert parent is not None and parent.alive and key in parent.children
         assert parent.position < node.position and node.position % layout.alignment == 0
         assert all(tree.nodes[child].parent is node for child in node.children)
-        # One that is not queued frees nothing before a child goes, which queues it.
-        covers = (tree.nodes[child].need == node.need for child in node.children)
-        assert node in cache.eviction or node.pins or any(covers)
+        # One that is not queued frees nothing before a neighbor goes, which queues it:
+        # its children, or those above that stay for now, need each of its states, too.
+        users = [tree.nodes[child] for child in node.children]
+        users += [
+            n
+            for n in node.chain()
+            if n is not node and (len(n.children) > 1 or n.pins or n in cache.eviction)
+        ]
+        is_covered = node.children and all(
+            any(i < n.position // size and n.need[gid] <= i for n in users)
+            for gid, size in enumerate(layout.block_sizes)
+            if gid in layout.state_groups
+            for i in range(node.need[gid], node.position // size)
+        )
+        assert node in cache.eviction or node.pins or is_covered
         assert not (node in cache.eviction and node.pins) or layout.saves_newer_states
         for gid in layout.prefix_group_ids:
             size, keys = layout.block_sizes[gid], tree.pools[gid].block_keys

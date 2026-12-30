@@ -300,14 +300,26 @@ class SnapshotTree:
                 yield node
 
     def is_covered(self, node: Snapshot | KeptBlock) -> bool:
-        """Whether the only child needs all that `node` holds, as with a window that
-        starts at the same block, or requests use a kept block."""
+        """Whether others need all that `node` needs: its only child, or snapshots at
+        forks above, as windows overlap. Or whether requests use a kept block."""
         if not isinstance(node, Snapshot):
             pool, block_id = node
             return pool.blocks[block_id].ref_cnt > 0
         if len(node.children) != 1 or self.layout.sub_block:
             return False
-        return self.nodes[node.children[0]].need == node.need
+        child = self.nodes[node.children[0]]
+        for gid in self.layout.state_groups:
+            num_full = node.position // self.layout.block_sizes[gid]
+            last = min(child.need[gid], num_full) - 1
+            if last < node.need[gid]:
+                continue
+            # Up to the one that holds the block.
+            above = node
+            while len(above.children) == 1:
+                if above.start[gid] <= last or above.parent is None:
+                    return False
+                above = above.parent
+        return True
 
     def frees_idle_blocks(self, node: Snapshot, pool: BlockPool) -> bool:
         """Whether idle blocks of `pool` go with `node`, maybe only once older
