@@ -5,7 +5,7 @@
 from collections.abc import Sequence
 
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 from vllm.v1.core.snapshot_kv_cache_coordinator import SnapshotKVCacheCoordinator
 from vllm.v1.request import Request
 
@@ -13,6 +13,30 @@ from vllm.v1.request import Request
 class HiSparseSnapshotCoordinator(SnapshotKVCacheCoordinator):
     """Attention KV gets its keys once it is on the host. Only then a snapshot is made,
     if its states are still cached: a running request keeps its own until it ends."""
+
+    def find_longest_cache_hit(
+        self,
+        block_hashes: list[BlockHash],
+        max_cache_hit_length: int,
+        num_request_tokens: int | None = None,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+        """Add the host pages that are cached past the hit. A load that covers them
+        shares them, and `allocate_slots` leaves out the others."""
+        blocks, num_tokens, num_uncached = super().find_longest_cache_hit(
+            block_hashes, max_cache_hit_length, num_request_tokens
+        )
+        limit = min(max_cache_hit_length, len(block_hashes) * self.hash_block_size)
+        for gid, manager in enumerate(self.single_type_managers):
+            if manager.retains_longer_hit:
+                pool, size, pages = manager.block_pool, manager.block_size, blocks[gid]
+                for end in range((len(pages) + 1) * size, limit + 1, size):
+                    page = pool.get_cached_block(
+                        self.layout.key(block_hashes, end), [gid]
+                    )
+                    if page is None:
+                        break
+                    pages += page
+        return blocks, num_tokens, num_uncached
 
     def _commit_snapshots(self, request: Request, start: int = 0) -> None:
         rid, cache = request.request_id, self.snapshot_cache

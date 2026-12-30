@@ -305,6 +305,29 @@ def test_remote_kv_serves_hits_once_it_has_arrived(fails: bool, monkeypatch):
     engine.check_idle()
 
 
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+@pytest.mark.parametrize("layers", ["mamba", "swa"])
+def test_load_reuses_the_host_pages_that_are_cached(
+    layers: str, mode: str, monkeypatch
+):
+    """Others took the states of a prefix, so it is loaded again. Its host pages are
+    still cached and must not be allocated a second time."""
+    engine = Engine(mode, gpu=128, host=400, delay=1, layers=layers)
+    prompt = list(range(20 * BS + 1))
+    (first,) = engine.run(prompt)
+    pages = [
+        engine.host_pool.get_cached_block(block_hash, [0])[0]
+        for block_hash in first.block_hashes
+    ]
+    _reuse_all_free_blocks(engine.manager.block_pool)
+    assert engine.hit(prompt) == 0
+    _mock_load(engine, monkeypatch, 20 * BS)
+    request = engine.add(prompt)
+    engine.step()
+    table = engine.manager.get_blocks(request.request_id).blocks[0]
+    assert len(pages) == 20 and list(table[:20]) == pages
+
+
 def test_failed_load_leaves_no_key_on_its_blocks(monkeypatch):
     """The states and host pages of a longer prefix are still cached, but not the
     indexer block that it ends in. The one of the failed load has no data."""
