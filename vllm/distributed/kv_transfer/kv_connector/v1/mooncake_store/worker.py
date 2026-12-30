@@ -2842,7 +2842,9 @@ class MooncakeStoreWorker:
         try:
             hit = self.snapshots.match(keys, lease=True)
         except Exception as e:
-            logger.error("Mooncake lookup falls back to per-key checks: %s", e)
+            logger.error_once(
+                "Mooncake lookups fall back to per-key checks: %s", str(e)
+            )
         self._record_kv_connector_operation(
             "lookup_match",
             time.perf_counter() - start_time,

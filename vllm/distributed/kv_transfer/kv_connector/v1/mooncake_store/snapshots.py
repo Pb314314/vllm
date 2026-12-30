@@ -99,8 +99,8 @@ class PrefixSnapshots:
             code = None
             try:
                 code = self._commit(commit)
-            except Exception:
-                logger.exception("Mooncake snapshot commit failed")
+            except Exception as e:
+                logger.error_once("Mooncake snapshot commits fail: %s", str(e))
             self._record_operation(
                 "snapshot_commit",
                 time.perf_counter() - start_time,
@@ -112,7 +112,7 @@ class PrefixSnapshots:
                 # A rank failed to store an object, or one is evicted already.
                 logger.debug("Mooncake snapshot at %d lacks KV", num_tokens)
             elif code:
-                logger.warning("Mooncake snapshot commit failed: %d", code)
+                logger.error_once("Mooncake snapshot commits fail: %d", code)
 
     def _commit(self, commit: SnapshotCommit) -> int:
         full, rest = self._rules.resume_keys(commit.block_hashes, commit.num_tokens)
