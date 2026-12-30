@@ -160,6 +160,17 @@ class Engine:
         assert not self.scheduler.requests, "stuck"
         return requests
 
+    def end_load(self, request: Request, fails: bool = False) -> None:
+        is_loading = request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert is_loading or request.is_finished()
+        # HiSparse looks for failed loads among the finished ones.
+        ids = {request.request_id}
+        result = ModelRunnerOutput([], [])
+        result.kv_connector_output = KVConnectorOutput(
+            finished_recving=ids, failed_recving=ids if fails else set()
+        )
+        self.scheduler.update_from_output(self.scheduler.schedule(), result)
+
     def hit(self, prompt: list[int]) -> int:
         probe = self._request(prompt)
         if isinstance(self.coordinator, HiSparseSnapshotCoordinator):
@@ -171,6 +182,15 @@ class Engine:
         check_cache(self.cache, quiescent=True)
         for pool in (self.manager.block_pool, self.host_pool):
             assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
+
+
+def _mock_load(engine: Engine, monkeypatch, num_tokens: int) -> Mock:
+    """As on a decode node, another connector fills the host pages and the states. It
+    offers `num_tokens` to every request, or nothing if that is 0."""
+    load = Mock(return_value=(num_tokens, num_tokens > 0))
+    connector = engine.scheduler.connector
+    monkeypatch.setattr(connector, "get_num_new_matched_tokens", load)
+    return load
 
 
 def _reuse_all_free_blocks(pool: BlockPool) -> None:
@@ -196,7 +216,7 @@ def test_snapshot_waits_for_its_attention_kv(delay: int, mixed: bool, pages: int
     engine.check_idle()
 
 
-def test_state_serves_again_when_its_attention_kv_is_back():
+def test_state_is_reused_once_its_attention_kv_is_recomputed():
     """The host pool ran out, the GPU pool did not. Recomputing the KV for a longer
     prompt makes the old state reusable, without computing it again."""
     engine = Engine("snapshot", gpu=400, host=64, delay=1)
@@ -270,23 +290,14 @@ def test_request_can_end_where_its_last_hash_is_missing():
 
 @pytest.mark.parametrize("fails", [False, True])
 def test_remote_kv_serves_hits_once_it_has_arrived(fails: bool, monkeypatch):
-    """As on a decode node: another connector fills the host pages and the states."""
     engine = Engine("snapshot", gpu=400, host=400, delay=1)
     prompt = list(range(4 * BS + 1))
-    load = Mock(return_value=(4 * BS, True))
-    connector = engine.scheduler.connector
-    monkeypatch.setattr(connector, "get_num_new_matched_tokens", load)
+    load = _mock_load(engine, monkeypatch, 4 * BS)
     request = engine.add(prompt, max_tokens=5)
     engine.step()
-    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert engine.hit(prompt) == 0
     load.return_value = (0, False)
-    ids = {request.request_id}
-    result = ModelRunnerOutput([], [])
-    result.kv_connector_output = KVConnectorOutput(
-        finished_recving=ids, failed_recving=ids if fails else set()
-    )
-    engine.scheduler.update_from_output(engine.scheduler.schedule(), result)
+    engine.end_load(request, fails)
     check_cache(engine.cache)
     assert not fails or engine.hit(prompt) == 0
     engine.run()
@@ -304,18 +315,11 @@ def test_failed_load_leaves_no_key_on_its_blocks(monkeypatch):
     pool = indexer.block_pool
     (block,) = pool.get_cached_block(engine._request(prompt).block_hashes[5], [1])
     pool.evict_blocks({block.block_id})
-    connector = engine.scheduler.connector
-    load = Mock(side_effect=lambda r, local: (r.num_prompt_tokens - 1 - local, True))
-    monkeypatch.setattr(connector, "get_num_new_matched_tokens", load)
+    load = _mock_load(engine, monkeypatch, 0)
+    load.side_effect = lambda _, num_local: (6 * BS - num_local, True)
     request = engine.add(prompt)
     engine.step()
-    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    result = ModelRunnerOutput([], [])
-    ids = {request.request_id}
-    result.kv_connector_output = KVConnectorOutput(
-        finished_recving=ids, failed_recving=ids
-    )
-    engine.scheduler.update_from_output(engine.scheduler.schedule(), result)
+    engine.end_load(request, fails=True)
     assert request.is_finished()
     assert engine.hit(prompt) < 6 * BS
 
@@ -335,51 +339,39 @@ def test_ended_load_leaves_no_key_on_its_state(
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
     tokens = list(request.all_token_ids)
     end = (len(tokens) - 1) // BS * BS
-    load = Mock(return_value=(end, True))
-    monkeypatch.setattr(scheduler.connector, "get_num_new_matched_tokens", load)
+    load = _mock_load(engine, monkeypatch, end)
     while request.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
         engine.step()
     load.return_value = (0, False)
     if is_aborted:
         scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
-    result, ids = ModelRunnerOutput([], []), {request.request_id}
-    result.kv_connector_output = KVConnectorOutput(
-        finished_recving=ids, failed_recving=ids
-    )
-    scheduler.update_from_output(scheduler.schedule(), result)
+    engine.end_load(request, fails=True)
     assert request.is_finished()
     # The next request computes the attention KV, but saves its state further on.
     engine.run(tokens + [1] * 3 * BS)
     assert engine.hit(tokens[:end] + [99] * 5) < end
 
 
-def test_loaded_request_takes_no_more_than_admitted(monkeypatch):
+def test_loaded_request_that_fills_the_gpu_pool_runs(monkeypatch):
     """Two others compute the loaded prefix and end before the load arrives. Taking
     their idle states then would need blocks that admission did not count."""
     engine = Engine("snapshot", gpu=33, host=400, delay=0, layers="swa+mamba")
     prompt = list(range(2 * BS))
-    load = Mock(return_value=(2 * BS, True))
-    connector = engine.scheduler.connector
-    monkeypatch.setattr(connector, "get_num_new_matched_tokens", load)
+    load = _mock_load(engine, monkeypatch, 2 * BS)
     request = engine.add(prompt + [90] * 100, max_tokens=4)
     engine.step()
-    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     load.return_value = (0, False)
     for i in (50, 60):
         other = engine.add(prompt + [i] * 20)
         for _ in range(12):
             engine.step()
         assert other.is_finished()
-    result = ModelRunnerOutput([], [])
-    result.kv_connector_output = KVConnectorOutput(
-        finished_recving={request.request_id}
-    )
-    engine.scheduler.update_from_output(engine.scheduler.schedule(), result)
+    engine.end_load(request)
     engine.run()
     engine.check_idle()
 
 
-def test_freed_request_ages_its_previous_turns_only_once():
+def test_waiting_for_a_write_back_is_not_a_turn():
     """Waiting for the last write-back must not count as a turn of its own: the
     previous turn stays for a rollback, the one before it goes first."""
     engine = Engine("snapshot", gpu=400, host=400, delay=3)

@@ -233,7 +233,7 @@ def test_other_layouts_use_block_mode(layout):
 
 
 @pytest.mark.parametrize(("layout", "dcp", "match_unit"), CASES)
-def test_match_equals_block_mode_finder(layout, dcp, match_unit):
+def test_hits_equal_block_mode(layout, dcp, match_unit):
     """The hit and the shared prefix behind it equal those of block mode's finder on
     the same pool, unless a known fork is further on. With speculative decoding,
     every decode step rejects a draft."""
@@ -350,7 +350,7 @@ def test_a_shared_prefix_in_use_stays_reusable(layout: str, evict: bool):
 
 
 @pytest.mark.parametrize("layout", ["mamba", "kimi", "swa"])
-def test_states_held_for_others_never_cost_the_last_blocks(layout: str):
+def test_request_that_fills_the_pool_is_not_preempted(layout: str):
     """A request that needs nearly the whole pool takes back what it holds, so that
     it does not preempt itself for that, again and again."""
 
@@ -365,7 +365,7 @@ def test_states_held_for_others_never_cost_the_last_blocks(layout: str):
 
 
 @pytest.mark.parametrize("layout", ["mamba", "kimi", "mamba32"])
-def test_a_fork_is_saved_again_after_its_eviction(layout: str, monkeypatch):
+def test_an_evicted_shared_prefix_is_cached_again(layout: str, monkeypatch):
     """The first request that computes the shared prefix again saves the states at
     the fork. Only the forks used last are remembered."""
     monkeypatch.setattr("vllm.v1.core.snapshot_prefix_cache._MAX_KNOWN_FORKS", 2)
@@ -379,7 +379,7 @@ def test_a_fork_is_saved_again_after_its_eviction(layout: str, monkeypatch):
         assert _hit(scheduler, prefix + [90] * 40) == hit
 
 
-def test_a_fork_outlives_its_branches():
+def test_a_shared_prefix_is_evicted_after_its_branches():
     """Each turn of a branch counts as a use of the fork, where new ones start."""
     scheduler = _scheduler("swa", num_blocks=256)
     context = list(range(97))
@@ -392,7 +392,7 @@ def test_a_fork_outlives_its_branches():
 
 
 @pytest.mark.parametrize("layout", ["mamba32", "swa+fa32"])
-def test_conversations_share_blocks_that_no_snapshot_ends_at(layout: str):
+def test_no_shared_block_is_kept_twice(layout: str):
     """The shared prefix ends inside a block of the other group, so no snapshot is
     there. The conversations must still not hold a copy of its last block each."""
     scheduler = _scheduler(layout, num_blocks=128)
@@ -431,7 +431,7 @@ def test_turn_eviction_order(layout: str, expected: str):
 
 
 @pytest.mark.parametrize(("layout", "first"), [("mamba", 1), ("mamba+dflash", 0)])
-def test_decode_node_keeps_one_turn(layout: str, first: int):
+def test_decode_node_evicts_the_turn_before_the_last_first(layout: str, first: int):
     """The prefill node serves rollbacks, so the turn before the last goes first. With
     a drafter it stays: the last turn can lack the drafter's window."""
     scheduler = _scheduler(layout, num_blocks=48)
@@ -450,7 +450,7 @@ def test_decode_node_keeps_one_turn(layout: str, first: int):
     ],
 )
 @pytest.mark.parametrize(("layout", "num_states"), [("mamba", 2), ("kimi", 4)])
-def test_an_idle_chat_or_the_prompt_end_of_a_running_one_goes_first(
+def test_idle_chat_or_end_of_a_running_prompt_goes_first(
     layout, num_states, length, keep_answers, num_questions, expected
 ):
     """The state at the end of a running prompt only serves clients that drop the
@@ -477,7 +477,7 @@ def test_an_idle_chat_or_the_prompt_end_of_a_running_one_goes_first(
 
 
 @pytest.mark.parametrize(("layout", "num_states"), [("mamba", 1), ("kimi", 3)])
-def test_a_state_left_behind_goes_before_chats_that_ended(layout: str, num_states: int):
+def test_older_states_of_chats_go_before_their_newest(layout: str, num_states: int):
     """Two chats end, and each has saved a newer state than the one at the end of its
     prompt. As clients have kept the answers, the older states of both go before either
     newer one."""
@@ -495,7 +495,7 @@ def test_a_state_left_behind_goes_before_chats_that_ended(layout: str, num_state
 
 
 @pytest.mark.parametrize("extended", [False, True])
-def test_sparse_replay_eviction(extended: bool):
+def test_repeated_prompt_keeps_the_snapshot_it_resumes_from(extended: bool):
     """The same prompt again resumes one block before its end, an extension at its
     end. Of these two snapshots, the one that the last request did not use goes
     first, by default the one at the end."""
@@ -513,7 +513,7 @@ def test_sparse_replay_eviction(extended: bool):
     assert hits() == ((0, 128) if extended else (112, 112))
 
 
-def test_eviction_skips_snapshots_that_a_child_covers(monkeypatch):
+def test_eviction_does_not_scan_a_whole_prompt(monkeypatch):
     """Until the window of a prompt starts to move, each snapshot holds only what the
     next one needs, too. Looking at the blocks of all of them, for each allocation,
     took most of the step."""
@@ -536,7 +536,7 @@ def test_a_hit_can_end_inside_an_attention_block():
     assert [_hit(scheduler, range(n * BS + 1)) for n in (6, 9)] == [6 * BS, 9 * BS]
 
 
-def test_attention_pool_takes_the_partial_block_of_an_older_turn():
+def test_partial_block_of_an_older_turn_goes_first():
     """A turn that ends inside an attention block has that block to itself, so it
     goes before a newer turn. The first turn ends with a complete block."""
     scheduler, kv_pool, _ = _split_pools("tails", gid=2, match_unit=BS)
@@ -547,112 +547,107 @@ def test_attention_pool_takes_the_partial_block_of_an_older_turn():
     assert left == {4 * BS, 7 * BS}
 
 
-@pytest.mark.parametrize("fails", [False, True])
-def test_decode_node(fails: bool, monkeypatch):
-    """A decode node takes over what a prefill node computed once it has arrived. It
-    keeps the attention KV of a turn too short to save a state, so that the next one
-    loads only the state and the new part, also if others used every free block."""
-    scheduler = _scheduler("mamba", kv_connector="NixlConnector")
-    cache, connector = _cache(scheduler), scheduler.connector
-    offers: list[tuple[int, int]] = []
-
-    def load(request, num_local):
-        offers.append((num_local, request.num_prompt_tokens - 1 - num_local))
-        return offers[-1][1], True
-
-    monkeypatch.setattr(connector, "get_num_new_matched_tokens", load)
+def _connected(
+    layout: str, monkeypatch, num_blocks: int = 64, **kwargs
+) -> tuple[Scheduler, Mock]:
+    """A scheduler whose connector transfers nothing, and the mock that tells how many
+    tokens a request loads and whether it waits for them."""
+    kwargs = {"kv_connector": "NixlConnector"} | kwargs
+    scheduler = _scheduler(layout, num_blocks, **kwargs)
+    connector, load = scheduler.connector, Mock(return_value=(0, False))
     monkeypatch.setattr(connector, "update_state_after_alloc", lambda *_: None)
     monkeypatch.setattr(connector, "build_connector_meta", lambda *_: None)
-    request = _request(range(4 * BS + 5), max_tokens=3, **REMOTE)
-    scheduler.add_request(request)
-    output = scheduler.schedule()
+    monkeypatch.setattr(connector, "get_num_new_matched_tokens", load)
+    return scheduler, load
+
+
+def _all_but_last_token(request: Request, num_local: int) -> tuple[int, bool]:
+    return request.num_prompt_tokens - 1 - num_local, True
+
+
+def _end_load(scheduler: Scheduler, request: Request, fails: bool = False) -> None:
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    assert not cache.tree.nodes
-    result = ModelRunnerOutput([], [])
-    ids = {request.request_id}
+    output, result = scheduler.schedule(), ModelRunnerOutput([], [])
     result.kv_connector_output = KVConnectorOutput(
-        **{"failed_recving" if fails else "finished_recving": ids}
+        **{"failed_recving" if fails else "finished_recving": {request.request_id}}
     )
     scheduler.update_from_output(output, result)
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_remote_kv_serves_hits_once_it_has_arrived(fails: bool, monkeypatch):
+    """The decode node also keeps the attention KV of a turn too short to save a state,
+    so that the next one loads only the state and the new part, even if others used
+    every free block."""
+    scheduler, load = _connected("mamba", monkeypatch)
+    load.side_effect = _all_but_last_token
+    request = _request(range(4 * BS + 5), max_tokens=3, **REMOTE)
+    scheduler.add_request(request)
+    scheduler.schedule()
+    assert not _cache(scheduler).tree.nodes
+    _end_load(scheduler, request, fails)
     if fails:
-        assert not cache.tree.nodes and _hit(scheduler, range(4 * BS + 5)) == 0
+        assert _hit(scheduler, range(4 * BS + 5)) == 0
         return
     _run(scheduler)
     pool = scheduler.kv_cache_manager.block_pool
     pool.free_blocks(pool.get_new_blocks(pool.free_block_queue.num_free_blocks))
-    turn = [*request.all_token_ids]
-    scheduler.add_request(_request([*turn, *range(BS)], **REMOTE))
+    next_turn = _request([*request.all_token_ids, *range(BS)], **REMOTE)
+    scheduler.add_request(next_turn)
     scheduler.schedule()
-    assert offers[-1][0] == 4 * BS
-    check_cache(cache)
+    load.assert_called_with(next_turn, 4 * BS)
+    check_cache(_cache(scheduler))
 
 
 @pytest.mark.parametrize("layout", ["mamba", "swa", "kimi"])
 @pytest.mark.parametrize("num_taken", range(26, 34))
-def test_load_at_a_fork_takes_no_more_than_admitted(layout, num_taken, monkeypatch):
-    """Others share the prefix that the loading request resumes from. Keeping the
-    states there for them would take blocks that admission did not count."""
-    scheduler = _scheduler(layout, num_blocks=40, kv_connector="NixlConnector")
-    connector, shared = scheduler.connector, range(4 * BS)
-    monkeypatch.setattr(scheduler, "_connector_finished", lambda _: (False, None))
-    monkeypatch.setattr(connector, "update_state_after_alloc", lambda *_: None)
-    monkeypatch.setattr(connector, "build_connector_meta", lambda *_: None)
+def test_load_of_a_shared_prefix_into_a_full_pool(layout, num_taken, monkeypatch):
+    """Keeping the states of the prefix for others would take blocks that admission did
+    not count."""
+    scheduler, load = _connected(layout, monkeypatch, num_blocks=40)
+    shared = range(4 * BS)
     _run(scheduler, *(_request([*shared, *[100 + i] * 40]) for i in range(3)))
-
-    def load(request, num_local):
-        return request.num_prompt_tokens - 1 - num_local, True
-
-    monkeypatch.setattr(connector, "get_num_new_matched_tokens", load)
+    load.side_effect = _all_but_last_token
     scheduler.kv_cache_manager.block_pool.get_new_blocks(num_taken)
     scheduler.add_request(_request([*shared, *[9] * 24], **REMOTE))
     scheduler.schedule()
     check_cache(_cache(scheduler))
 
 
-def _load_at_fork(scheduler: Scheduler, request: Request, monkeypatch) -> None:
-    """Two others compute the prefix that `request` loads and end before it arrives."""
-    connector, shared = scheduler.connector, request.prompt_token_ids[: 4 * BS]
-    monkeypatch.setattr(scheduler, "_connector_finished", lambda _: (False, None))
-    monkeypatch.setattr(connector, "update_state_after_alloc", lambda *_: None)
-    monkeypatch.setattr(connector, "build_connector_meta", lambda *_: None)
-    load = Mock(return_value=(0, False))
-    monkeypatch.setattr(connector, "get_num_new_matched_tokens", load)
+def _load_shared_prefix(
+    layout: str, num_blocks: int, request: Request, monkeypatch
+) -> Scheduler:
+    """Load the first 4 blocks of `request`. Two others compute the same prefix and end
+    before the load does."""
+    scheduler, load = _connected(layout, monkeypatch, num_blocks)
     monkeypatch.setattr(
-        type(connector), "supports_divergent_local_hybrid_hits", False, raising=False
+        type(scheduler.connector), "supports_divergent_local_hybrid_hits", False
     )
+    shared = request.all_token_ids[: 4 * BS]
     _run(scheduler, _request([*shared, *[50] * 70]))
     load.side_effect = lambda _, num_local: (4 * BS - num_local, num_local < 4 * BS)
     _start(scheduler, request)
-    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     load.side_effect = None
     for i in (60, 61):
         other = _start(scheduler, _request([*shared, *[i] * 20]), num_steps=20)
         assert other.is_finished()
-    output, result = scheduler.schedule(), ModelRunnerOutput([], [])
-    result.kv_connector_output = KVConnectorOutput(
-        finished_recving={request.request_id}
-    )
-    scheduler.update_from_output(output, result)
+    _end_load(scheduler, request)
+    return scheduler
 
 
 @pytest.mark.parametrize(("layout", "num_blocks"), [("swa", 29), ("swa+mamba", 32)])
-def test_loaded_request_does_not_wait_for_its_own_holds(
-    layout: str, num_blocks: int, monkeypatch
-):
-    """It needs nearly the whole pool, so it must not hold the others' states."""
-    scheduler = _scheduler(layout, num_blocks, kv_connector="NixlConnector")
+def test_loaded_request_that_fills_the_pool_runs(layout, num_blocks, monkeypatch):
+    """It must not wait for blocks that it holds itself, for others."""
     request = _request([*range(4 * BS), *[90] * 160], 4, **REMOTE)
-    _load_at_fork(scheduler, request, monkeypatch)
-    _run(scheduler)
+    _run(_load_shared_prefix(layout, num_blocks, request, monkeypatch))
 
 
 @pytest.mark.parametrize("layout", ["mamba", "swa", "swa+mamba"])
-def test_loaded_request_keeps_the_states_at_a_fork(layout: str, monkeypatch):
-    """With room for them, other traffic does not evict them while it runs."""
-    scheduler = _scheduler(layout, 64, kv_connector="NixlConnector")
+def test_loaded_request_keeps_the_shared_prefix_reusable(layout: str, monkeypatch):
+    """Other traffic does not evict its states while the request runs."""
     shared = [*range(4 * BS)]
     request = _request([*shared, *[90] * 40], 150, **REMOTE)
-    _load_at_fork(scheduler, request, monkeypatch)
+    scheduler = _load_shared_prefix(layout, 64, request, monkeypatch)
     for i in range(9):
         _start(scheduler, _request([2000 + i] * (12 * BS)), num_steps=8)
     assert request.status == RequestStatus.RUNNING
@@ -660,25 +655,21 @@ def test_loaded_request_keeps_the_states_at_a_fork(layout: str, monkeypatch):
 
 
 @pytest.mark.parametrize("layout", ["mamba", "mamba32", "swa", "swa+fa32"])
-def test_failed_synchronous_load_costs_others_nothing(layout: str, monkeypatch):
+def test_failed_synchronous_load_leaves_other_hits(layout: str, monkeypatch):
     """A chat keeps its hit if a request that parts from it loads the shared prefix
     and the load fails."""
-    scheduler = _scheduler(
-        layout, kv_connector="ExampleConnector", kv_load_failure_policy="recompute"
+    scheduler, load = _connected(
+        layout,
+        monkeypatch,
+        kv_connector="ExampleConnector",
+        kv_load_failure_policy="recompute",
     )
-    connector = scheduler.connector
     monkeypatch.setattr(scheduler, "_connector_finished", lambda _: (False, None))
-    monkeypatch.setattr(connector, "update_state_after_alloc", lambda *_: None)
-    monkeypatch.setattr(connector, "build_connector_meta", lambda *_: None)
     chat = range(8 * BS + 1)
     _turn(scheduler, chat)
     hit = _hit(scheduler, chat)
     assert hit
-
-    def load(request, num_local):
-        return 4 * BS - num_local, False
-
-    monkeypatch.setattr(connector, "get_num_new_matched_tokens", load)
+    load.side_effect = lambda _, num_local: (4 * BS - num_local, False)
     request = _request([*range(4 * BS), 90], max_tokens=2)
     scheduler.add_request(request)
     output = scheduler.schedule()
@@ -692,7 +683,7 @@ def test_failed_synchronous_load_costs_others_nothing(layout: str, monkeypatch):
     assert _hit(scheduler, chat) == hit
 
 
-def test_an_offer_ends_when_its_block_gets_a_state_of_the_same_length():
+def test_a_reused_state_block_is_offered_once():
     """A connector would store the new state under the prompt of the old one."""
     scheduler = _scheduler("mamba")
     pool = scheduler.kv_cache_manager.block_pool
@@ -708,7 +699,7 @@ def test_an_offer_ends_when_its_block_gets_a_state_of_the_same_length():
 
 
 @pytest.mark.parametrize("layout", ["swa", "swa+fa32"])
-def test_a_snapshot_takes_no_window_block_that_nothing_holds(layout: str):
+def test_a_snapshot_leaves_out_an_abandoned_window_block(layout: str):
     """A request that was aborted while it loaded can leave such a block behind. If the
     load then fails, only the loaded blocks lose their keys."""
     scheduler = _scheduler(layout, retention_interval=None)
@@ -728,7 +719,7 @@ def test_a_snapshot_takes_no_window_block_that_nothing_holds(layout: str):
     assert not stray.cache_ref_cnt
 
 
-def test_lazy_stores_are_offered_every_idle_block():
+def test_lazy_offloading_sees_every_idle_block():
     """Those that snapshots hold come after the free ones."""
     scheduler = _scheduler("mamba")
     _turn(scheduler, range(4 * BS + 1))
@@ -738,7 +729,7 @@ def test_lazy_stores_are_offered_every_idle_block():
     assert offered[0] is None and offered[-1] is not None
 
 
-def test_load_can_end_where_the_last_hash_is_missing():
+def test_load_can_end_before_its_last_hash_is_known():
     """Some drafters need more than one token after a block for its hash."""
     cache = _cache(_scheduler("swa", lookahead=2))
     request = _request(range(4 * BS + 1), lookahead=2)
