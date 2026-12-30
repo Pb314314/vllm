@@ -176,16 +176,17 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             RequestStatus.FINISHED_LENGTH_CAPPED,
             RequestStatus.FINISHED_REPETITION,
         )
-        is_remote = request.has_remote_prefill
-        if (
-            completed_turn
-            and is_remote
+        is_remote = (
+            request.has_remote_prefill
             and self.can_load_only_states
             and self.layout.saves_newer_states
-        ):
-            # A prefill node supplies the state of the next turn, so attention KV past
-            # the last one here saves a part of that transfer.
-            start = self.snapshot_cache.committed_length(request)
+        )
+        if completed_turn and is_remote:
+            # A prefill node can supply the states of the next turn, so attention KV
+            # saves a part of that transfer without a snapshot. With a drafter, a hit
+            # can need the last one, so keep only what is past it.
+            committed = self.snapshot_cache.committed_length(request)
+            start = committed if self.layout.tail_groups else 0
             for gid in self.layout.kv_group_ids:
                 table = self.single_type_managers[gid].req_to_blocks[rid]
                 first = start // self.group_block_sizes[gid]

@@ -136,12 +136,12 @@ class SnapshotEviction(OrderedDict[Snapshot | KeptBlock, int]):
             self._touch(tip.parent)
         if is_turn:
             tip.prompt_end = round_down(num_prompt_tokens, layout.alignment)
-            # The turn before this one serves rollbacks, unless a prefill node does. A
-            # drafter can lack its window here. Then that turn serves the hit.
-            num_kept = 1 if is_remote and not layout.tail_groups else 2
+            # The turn before this one serves rollbacks, or the hit if a drafter lacks
+            # its window here. A prefill node sends the states, so none has to stay.
+            num_kept = 0 if is_remote and not layout.tail_groups else 2
             turns = (node for node in tip.chain() if node.prompt_end is not None)
             old = next(itertools.islice(turns, num_kept, None), None)
-            if old is not None and old in self and len(old.children) == 1:
+            if old is not None and old in self and len(old.children) <= 1:
                 self._add_first(old)
 
     def _is_left_behind(self, node: Snapshot) -> bool:

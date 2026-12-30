@@ -442,13 +442,30 @@ def test_turn_eviction_order(layout: str, expected: str):
     assert _eviction_order(scheduler, labels) == expected.split()
 
 
-@pytest.mark.parametrize(("layout", "first"), [("mamba", 1), ("mamba+dflash", 0)])
-def test_decode_node_evicts_the_turn_before_the_last_first(layout: str, first: int):
-    """The prefill node serves rollbacks, so the turn before the last goes first. With
-    a drafter it stays: the last turn can lack the drafter's window."""
+@pytest.mark.parametrize(
+    ("layout", "last", "first"),
+    [
+        ("mamba", {}, 0),
+        ("mamba", REMOTE, 2),
+        # A hit can need a snapshot, as the last turn can lack the drafter's window.
+        ("mamba+dflash", REMOTE, 0),
+    ],
+)
+def test_decode_node_evicts_states_first(layout: str, last: dict, first: int):
+    """The prefill node of a turn also sends the states of the next one. The attention
+    KV stays, which saves a part of that transfer."""
     scheduler = _scheduler(layout, num_blocks=48)
-    turns = [_turn(scheduler, range(end), **REMOTE) for end in (37, 53, 69)]
-    assert next(iter(_cache(scheduler).eviction)) is turns[first]
+    turns = [_turn(scheduler, range(end), **REMOTE) for end in (37, 53)]
+    turns.append(_turn(scheduler, range(69), **last))
+    cache = _cache(scheduler)
+    assert next(iter(cache.eviction)) is turns[first]
+    pool = scheduler.kv_cache_manager.block_pool
+    _take(pool)
+    assert not turns[first].alive
+    _take(pool)  # This also takes all that the first one freed.
+    hashes = _request(range(69)).block_hashes
+    assert cache._shared_end(hashes, 64) == 64
+    check_cache(cache)
 
 
 @pytest.mark.parametrize(
