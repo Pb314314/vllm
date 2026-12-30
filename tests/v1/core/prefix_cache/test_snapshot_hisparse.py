@@ -328,6 +328,19 @@ def test_load_reuses_the_host_pages_that_are_cached(
     assert len(pages) == 20 and list(table[:20]) == pages
 
 
+def test_decode_node_keeps_no_pages_past_the_last_snapshot():
+    """HiSparse cannot load only the states, so no hit can end there. The pages would
+    push out other conversations."""
+    engine = Engine("snapshot", gpu=400, host=400, delay=0, mixed=True)
+    prompt = [*range(4 * BS + 1)]
+    request = engine.add(prompt, max_tokens=3 * BS)
+    request.kv_transfer_params = {"do_remote_prefill": True}
+    engine.run()
+    assert engine.hit(prompt) == 4 * BS
+    held = [block for block in engine.host_pool.blocks if block.cache_ref_cnt]
+    assert len(held) == 4
+
+
 def test_failed_load_leaves_no_key_on_its_blocks(monkeypatch):
     """The states and host pages of a longer prefix are still cached, but not the
     indexer block that it ends in. The one of the failed load has no data."""

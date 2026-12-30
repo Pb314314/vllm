@@ -56,6 +56,9 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
     """Prefix caching by snapshot: one cache over every prefix-cacheable
     group, classified by `snapshot_storage`."""
 
+    # Whether a load can supply only the states behind attention KV cached here.
+    can_load_only_states = True
+
     def verify_and_split_kv_cache_groups(self) -> None:
         super().verify_and_split_kv_cache_groups()
         # Per request and position, the states that its managers published.
@@ -174,7 +177,12 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             RequestStatus.FINISHED_REPETITION,
         )
         is_remote = request.has_remote_prefill
-        if completed_turn and is_remote and self.layout.saves_newer_states:
+        if (
+            completed_turn
+            and is_remote
+            and self.can_load_only_states
+            and self.layout.saves_newer_states
+        ):
             # A prefill node supplies the state of the next turn, so attention KV past
             # the last one here saves a part of that transfer.
             start = self.snapshot_cache.committed_length(request)

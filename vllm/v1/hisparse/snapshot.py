@@ -14,6 +14,8 @@ class HiSparseSnapshotCoordinator(SnapshotKVCacheCoordinator):
     """Attention KV gets its keys once it is on the host. Only then a snapshot is made,
     if its states are still cached: a running request keeps its own until it ends."""
 
+    can_load_only_states = False
+
     def find_longest_cache_hit(
         self,
         block_hashes: list[BlockHash],
