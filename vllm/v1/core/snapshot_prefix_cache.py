@@ -36,7 +36,11 @@ _MAX_KNOWN_FORKS = 128
 _MIN_STATE_WORTH = 3
 
 
-class SnapshotLRU(OrderedDict[Snapshot, int]):
+# A cached block that is kept for itself, as its pool and block ID.
+KeptBlock = tuple[BlockPool, int]
+
+
+class SnapshotLRU(OrderedDict[Snapshot | KeptBlock, int]):
     """The time of the last use of each snapshot, least recent first. Superseded ones
     go to the front. Only the cache edits the tree or releases blocks."""
 
@@ -44,7 +48,7 @@ class SnapshotLRU(OrderedDict[Snapshot, int]):
         super().__init__()
         self.clock = itertools.count(1)
 
-    def add(self, node: Snapshot) -> None:
+    def add(self, node: Snapshot | KeptBlock) -> None:
         self[node] = next(self.clock)
         self.move_to_end(node)
 
@@ -80,8 +84,8 @@ class SnapshotCache(SnapshotTree):
         # How many of the last turns resumed at the end of the prompt of the turn
         # before, and how many behind it, in the answer.
         self.num_turns_from = [0, 0]
-        # Blocks that are kept for themselves, by their pool and block ID.
-        self.kept: defaultdict[BlockPool, dict[int, Snapshot]] = defaultdict(dict)
+        # The IDs of the blocks that are kept for themselves.
+        self.kept: defaultdict[BlockPool, set[int]] = defaultdict(set)
         # Requests whose synchronous load can still fail. A failure takes their blocks,
         # so others must not come to depend on these.
         self.pending_loads: set[str] = set()
@@ -390,25 +394,22 @@ class SnapshotCache(SnapshotTree):
         pool = self.pools[gid]
         for block in blocks:
             if block.block_hash is not None and block.block_id not in self.kept[pool]:
-                table: list[list[KVCacheBlock]] = [[] for _ in self.pools]
-                table[gid].append(block)
                 pool.hold_for_cache([block])
-                node = Snapshot(BlockHash(b""), None, 0, table, [0] * len(table))
-                self.kept[pool][block.block_id] = node
+                self.kept[pool].add(block.block_id)
 
     def note_idle(self, pool: BlockPool, blocks: list[KVCacheBlock]) -> None:
         """Requests have used these blocks until now, in this order."""
         if kept := self.kept[pool]:
             for block in blocks:
-                if (node := kept.get(block.block_id)) is not None:
-                    self.eviction.add(node)
+                if block.block_id in kept:
+                    self.eviction.add((pool, block.block_id))
 
     def make_room(self, pool: BlockPool, num_blocks: int) -> None:
         """Evict snapshots until `pool` can allocate `num_blocks`."""
         victims = self._victims(pool)
         while pool.get_num_unheld_free_blocks() < num_blocks:
-            if (node := next(victims, None)) is not None:
-                self._drop(node)
+            if (victim := next(victims, None)) is not None:
+                self._drop(victim)
                 continue
             # Requests pin the rest. Give up those with the oldest idle blocks.
             free = itertools.islice(pool.iter_free_blocks(), num_blocks)
@@ -417,8 +418,8 @@ class SnapshotCache(SnapshotTree):
             self.invalidate(pool, lost)
             victims = self._victims(pool)
 
-    def _victims(self, pool: BlockPool) -> Iterator[Snapshot]:
-        """The snapshots that free idle blocks of `pool`, in one pass."""
+    def _victims(self, pool: BlockPool) -> Iterator[Snapshot | KeptBlock]:
+        """What frees idle blocks of `pool`, in one pass."""
         queue = self.eviction
         num_kept = 0
         # In growing parts: each victim changes the queue, and few of it are needed.
@@ -428,6 +429,9 @@ class SnapshotCache(SnapshotTree):
                 if self._is_covered(victim):
                     # It frees nothing before it is queued again.
                     del queue[victim]
+                elif not isinstance(victim, Snapshot):
+                    if victim[0] is pool:
+                        yield victim
                 else:
                     # Without it, those above that were used before can free more.
                     for node in victim.chain():
@@ -438,33 +442,34 @@ class SnapshotCache(SnapshotTree):
                         yield node
                 num_kept += 1 + len(queue) - size
 
-    def _is_covered(self, node: Snapshot) -> bool:
+    def _is_covered(self, node: Snapshot | KeptBlock) -> bool:
         """Whether the only child needs all that `node` holds, as with a window that
-        starts at the same block, or requests use a block kept for itself."""
-        if node.parent is None:
-            return any(block.ref_cnt for group in node.blocks for block in group)
+        starts at the same block, or requests use a kept block."""
+        if not isinstance(node, Snapshot):
+            pool, block_id = node
+            return pool.blocks[block_id].ref_cnt > 0
         if len(node.children) != 1 or self.layout.sub_block:
             return False
         return self.nodes[node.children[0]].need == node.need
 
-    def _drop(self, node: Snapshot) -> None:
+    def _drop(self, node: Snapshot | KeptBlock) -> None:
         self.eviction.pop(node, None)
-        parent = node.parent
-        if parent is None:
-            for pool, blocks in zip(self.pools, node.blocks):
-                for block in blocks:
-                    del self.kept[pool][block.block_id]
-                pool.release_cache_held(blocks)
+        if not isinstance(node, Snapshot):
+            pool, block_id = node
+            self.kept[pool].remove(block_id)
+            pool.release_cache_held([pool.blocks[block_id]])
             return
         super()._drop(node)
+        parent = node.parent
+        assert parent is not None
         if not parent.pins and parent not in self.eviction:
             self.eviction.add_first(parent)
 
     def invalidate(self, pool: BlockPool, lost: Set[int]) -> None:
         """Drop what needs a lost block of `pool`, given the block IDs. The other blocks
         can stay cached without a snapshot."""
-        for block_id in lost & self.kept[pool].keys():
-            self._drop(self.kept[pool][block_id])
+        for block_id in lost & self.kept[pool]:
+            self._drop((pool, block_id))
         gids = self.pool_gids[pool]
         # Those below take over a lost block that they need, and go next.
         for node in sorted(self.nodes.values(), key=lambda n: n.position):

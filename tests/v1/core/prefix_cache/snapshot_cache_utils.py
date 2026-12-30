@@ -4,7 +4,6 @@
 
 import random
 from collections import Counter
-from itertools import chain
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import (
@@ -53,14 +52,15 @@ def check_hit(cache: SnapshotCache, hashes: list[BlockHash], limit: int) -> int:
 def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
     """Check the tree, the eviction order and who holds each block."""
     layout = cache.layout
-    kept = [node for nodes in cache.kept.values() for node in nodes.values()]
+    kept = [(pool, block_id) for pool, ids in cache.kept.items() for block_id in ids]
     assert cache.eviction.keys() <= {*cache.nodes.values(), *kept}
     pins = Counter(node for node in cache.tips.values() if node.alive)
     holds: Counter[int] = Counter()
-    for node in kept:
-        (block,) = chain.from_iterable(node.blocks)
+    for pool, block_id in kept:
+        block = pool.blocks[block_id]
         holds[id(block)] += 1
-        assert block.block_hash and (block.ref_cnt or node in cache.eviction)
+        assert block.block_hash
+        assert block.ref_cnt or (pool, block_id) in cache.eviction
     for key, node in cache.nodes.items():
         parent = node.parent
         assert node.alive and node.key == key and node.pins == pins[node]

@@ -22,8 +22,7 @@ from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
 
 class Snapshot:
     """A position to resume from. It holds only the blocks that its parent's
-    chain lacks. Without a parent, it is no such position but one block that is kept
-    for itself. Nodes are hidden from the cyclic GC, so a node holds its parent and
+    chain lacks. Nodes are hidden from the cyclic GC, so a node holds its parent and
     its children's keys, never its children: no cycles."""
 
     __slots__ = (
