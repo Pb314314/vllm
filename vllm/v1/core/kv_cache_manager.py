@@ -728,7 +728,7 @@ class KVCacheManager:
 
         if new_computed_blocks is not None:
             new_computed_block_list = new_computed_blocks.blocks
-            if self.retained_hit_group_ids:
+            if self.retained_hit_group_ids and any(new_computed_block_list):
                 # Only retain the prefix covered by the local and external hits.
                 reused = num_new_computed_tokens + num_external_computed_tokens
                 groups = list(new_computed_block_list)

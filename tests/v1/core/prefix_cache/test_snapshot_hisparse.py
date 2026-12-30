@@ -353,6 +353,32 @@ def test_ended_load_leaves_no_key_on_its_state(
     assert engine.hit(tokens[:end] + [99] * 5) < end
 
 
+def test_loaded_request_takes_no_more_than_admitted(monkeypatch):
+    """Two others compute the loaded prefix and end before the load arrives. Taking
+    their idle states then would need blocks that admission did not count."""
+    engine = Engine("snapshot", gpu=33, host=400, delay=0, layers="swa+mamba")
+    prompt = list(range(2 * BS))
+    load = Mock(return_value=(2 * BS, True))
+    connector = engine.scheduler.connector
+    monkeypatch.setattr(connector, "get_num_new_matched_tokens", load)
+    request = engine.add(prompt + [90] * 100, max_tokens=4)
+    engine.step()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    load.return_value = (0, False)
+    for i in (50, 60):
+        other = engine.add(prompt + [i] * 20)
+        for _ in range(12):
+            engine.step()
+        assert other.is_finished()
+    result = ModelRunnerOutput([], [])
+    result.kv_connector_output = KVConnectorOutput(
+        finished_recving={request.request_id}
+    )
+    engine.scheduler.update_from_output(engine.scheduler.schedule(), result)
+    engine.run()
+    engine.check_idle()
+
+
 def test_freed_request_ages_its_previous_turns_only_once():
     """Waiting for the last write-back must not count as a turn of its own: the
     previous turn stays for a rollback, the one before it goes first."""
