@@ -5,7 +5,7 @@
 import itertools
 import sys
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
 from typing import Any
 
 from vllm.utils.gc_utils import gc_untrack, untracked_list
@@ -287,6 +287,17 @@ class SnapshotTree:
                 self.pools[gid].release_cache_held([block])
                 node.blocks[gid][-1] = copy
         assert not block.cache_ref_cnt
+
+    def holders(
+        self, pool: BlockPool, lost: Set[int]
+    ) -> Iterator[Snapshot | KeptBlock]:
+        """What holds a lost block of `pool`, given the block IDs. Drop each before the
+        next: those below take over a lost block that they need, and follow."""
+        yield from [(pool, block_id) for block_id in lost & self.kept[pool]]
+        gids = self.pool_gids[pool]
+        for node in sorted(self.nodes.values(), key=lambda n: n.position):
+            if any(b.block_id in lost for gid in gids for b in node.blocks[gid]):
+                yield node
 
     def is_covered(self, node: Snapshot | KeptBlock) -> bool:
         """Whether the only child needs all that `node` holds, as with a window that
