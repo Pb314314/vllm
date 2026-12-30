@@ -3679,6 +3679,8 @@ class Scheduler(SchedulerInterface):
                 )
                 self.finished_recving_kv_req_ids.discard(request.request_id)
                 self.failed_recving_kv_req_ids.discard(request.request_id)
+                # This still counts the load. Its blocks may never have been written.
+                request.num_computed_tokens = 0
 
             request.status = finished_status
             self._free_request(request, delay_free_blocks=delay_free_blocks)

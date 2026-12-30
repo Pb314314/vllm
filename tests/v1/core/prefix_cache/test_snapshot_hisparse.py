@@ -294,6 +294,65 @@ def test_remote_kv_serves_hits_once_it_has_arrived(fails: bool, monkeypatch):
     engine.check_idle()
 
 
+def test_failed_load_leaves_no_key_on_its_blocks(monkeypatch):
+    """The states and host pages of a longer prefix are still cached, but not the
+    indexer block that it ends in. The one of the failed load has no data."""
+    engine = Engine("snapshot", gpu=400, host=400, delay=0, mixed=True)
+    prompt = list(range(6 * BS + 1))
+    engine.run(prompt)
+    indexer = engine.coordinator.single_type_managers[1]
+    pool = indexer.block_pool
+    (block,) = pool.get_cached_block(engine._request(prompt).block_hashes[5], [1])
+    pool.evict_blocks({block.block_id})
+    connector = engine.scheduler.connector
+    load = Mock(side_effect=lambda r, local: (r.num_prompt_tokens - 1 - local, True))
+    monkeypatch.setattr(connector, "get_num_new_matched_tokens", load)
+    request = engine.add(prompt)
+    engine.step()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    result = ModelRunnerOutput([], [])
+    ids = {request.request_id}
+    result.kv_connector_output = KVConnectorOutput(
+        finished_recving=ids, failed_recving=ids
+    )
+    engine.scheduler.update_from_output(engine.scheduler.schedule(), result)
+    assert request.is_finished()
+    assert engine.hit(prompt) < 6 * BS
+
+
+@pytest.mark.parametrize("is_aborted", [False, True])
+@pytest.mark.parametrize("mode", ["block", "snapshot"])
+def test_ended_load_leaves_no_key_on_its_state(
+    mode: str, is_aborted: bool, monkeypatch
+):
+    """A preempted request loads its KV again, past its prompt, but fails or is aborted
+    before that arrives. Others must not resume from its state."""
+    engine = Engine(mode, gpu=400, host=400, delay=0)
+    scheduler = engine.scheduler
+    request = engine.add([*range(BS + 1)], max_tokens=200)
+    for _ in range(5 * BS):
+        engine.step()
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    tokens = list(request.all_token_ids)
+    end = (len(tokens) - 1) // BS * BS
+    load = Mock(return_value=(end, True))
+    monkeypatch.setattr(scheduler.connector, "get_num_new_matched_tokens", load)
+    while request.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
+        engine.step()
+    load.return_value = (0, False)
+    if is_aborted:
+        scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    result, ids = ModelRunnerOutput([], []), {request.request_id}
+    result.kv_connector_output = KVConnectorOutput(
+        finished_recving=ids, failed_recving=ids
+    )
+    scheduler.update_from_output(scheduler.schedule(), result)
+    assert request.is_finished()
+    # The next request computes the attention KV, but saves its state further on.
+    engine.run(tokens + [1] * 3 * BS)
+    assert engine.hit(tokens[:end] + [99] * 5) < end
+
+
 def test_freed_request_ages_its_previous_turns_only_once():
     """Waiting for the last write-back must not count as a turn of its own: the
     previous turn stays for a rollback, the one before it goes first."""
