@@ -162,20 +162,17 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             self.snapshot_cache.keep(gid, manager.req_to_blocks[rid][first:stop])
         self._commit_snapshots(request, start)
 
-    def _completed_turn(self, request: Request) -> bool:
-        return bool(self.layout.pending_group_ids) and request.status in (
-            RequestStatus.FINISHED_STOPPED,
-            RequestStatus.FINISHED_LENGTH_CAPPED,
-            RequestStatus.FINISHED_REPETITION,
-        )
-
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
         # Finish cache bookkeeping while the managers still hold the blocks.
         rid = request.request_id
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
         self._commit_snapshots(request)
-        completed_turn = self._completed_turn(request)
+        completed_turn = bool(self.layout.pending_group_ids) and request.status in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_REPETITION,
+        )
         is_remote = request.has_remote_prefill
         if completed_turn and is_remote and self.layout.saves_newer_states:
             # A prefill node supplies the state of the next turn, so attention KV past

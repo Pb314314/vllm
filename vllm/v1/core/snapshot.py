@@ -159,7 +159,7 @@ class SnapshotTree:
         layout = self.layout
         blocks: list[list[KVCacheBlock]] = [[] for _ in layout.block_sizes]
         for gid in gids:
-            first = layout.first_needed(gid, node.position)
+            first = node.need[gid]
             end = cdiv(node.position, layout.block_sizes[gid])
             parts = []
             n: Snapshot | None = node
