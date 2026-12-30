@@ -88,14 +88,17 @@ class SnapshotEviction(OrderedDict[Snapshot | KeptBlock, int]):
         if not isinstance(node, Snapshot) or node.parent is None:
             return
         nodes, parent = self.tree.nodes, node.parent
-        near = [parent, *(nodes[key] for key in node.children)]
-        if not node.children and len(parent.children) == 2:
-            # No fork any more, so it covers nothing on the branch that is left.
-            other = parent
-            while other is parent or len(other.children) == 1:
-                key = next(key for key in other.children if key != node.key)
-                other = nodes[key]
-                near.append(other)
+        branches = [nodes[key] for key in node.children]
+        if not branches and len(parent.children) == 2:
+            branches = [nodes[key] for key in parent.children if key != node.key]
+        near = [parent, *branches]
+        if len(node.children) != 1:
+            # A fork is gone, so it covers nothing on its branches any more.
+            fork = node if node.children else parent
+            for other in branches:
+                while len(other.children) == 1 and self.tree.needs_from(other, fork):
+                    other = nodes[other.children[0]]
+                    near.append(other)
         for other in reversed(near):
             if not other.pins and other not in self:
                 self._add_first(other)

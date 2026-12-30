@@ -321,6 +321,12 @@ class SnapshotTree:
                 above = above.parent
         return True
 
+    def needs_from(self, node: Snapshot, fork: Snapshot) -> bool:
+        """Whether a window of `node` starts before `fork` ends."""
+        sizes = self.layout.block_sizes
+        groups = self.layout.state_groups
+        return any(node.need[gid] * sizes[gid] < fork.position for gid in groups)
+
     def frees_idle_blocks(self, node: Snapshot, pool: BlockPool) -> bool:
         """Whether idle blocks of `pool` go with `node`, maybe only once older
         snapshots go, too. Requests use a prefix from its start and leave a window

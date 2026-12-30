@@ -300,6 +300,18 @@ def test_cache_under_pressure(layout, dcp, match_unit):
     assert scheduler.reset_prefix_cache()
 
 
+def test_dropped_fork_queues_what_it_covered():
+    """A window can reach past many snapshots into a fork. When the fork goes, all
+    those on its branches can free blocks again."""
+    scheduler = _scheduler([FA, _swa(4 * BS)], 36, retention_interval=None)
+    prefix = [*range(4 * BS)]
+    _start(scheduler, _request([*prefix, *[100] * 3 * BS], 4))
+    _start(scheduler, _request([*prefix, *[101] * 9 * BS], 2))
+    # It lacks blocks, so the fork at the end of the prefix goes.
+    _start(scheduler, _request([102] * 6 * BS, 1))
+    check_cache(_cache(scheduler))
+
+
 @pytest.mark.parametrize("layout", ["swa", "mamba+mtp"])
 def test_rejected_draft_is_never_reusable(layout: str):
     """Draft `[7, 13]`, sample `[7, 29]`, around every offset of a block end."""
