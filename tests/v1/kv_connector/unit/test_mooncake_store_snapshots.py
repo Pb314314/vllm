@@ -130,7 +130,7 @@ class OldMasterStore(SnapshotStore):
     """A client with the snapshot calls, on a master without them."""
 
     def match_prefix_snapshot(self, ids, id_size, held=0, lease=True):
-        return -900
+        return -902  # RPC_NOT_SUPPORTED
 
 
 def _kv_cache_config(window: bool, partial_hits: bool) -> KVCacheConfig:
@@ -294,6 +294,7 @@ class Instance:
             self.step()
 
     def close(self) -> None:
+        self.scheduler.connector.connector_scheduler.client.close()
         self._server.running = False
         for rank_worker in self.workers:
             rank_worker.close()
@@ -468,7 +469,7 @@ def test_falls_back_to_per_key_lookup(start, store_cls):
 
 
 @pytest.mark.parametrize(
-    "answer", [{"return_value": -900}, {"side_effect": RuntimeError("no master")}]
+    "answer", [{"return_value": -902}, {"side_effect": RuntimeError("broken")}]
 )
 def test_failed_match_asks_per_key(start, monkeypatch, answer):
     store = SnapshotStore()
@@ -478,6 +479,22 @@ def test_failed_match_asks_per_key(start, monkeypatch, answer):
     assert instance.run(_tokens(90)) == (0, 44)
     stats = instance.workers[0].get_kv_connector_stats()
     assert stats is not None and stats.reduce()["lookup_match_error_count"] > 0
+
+
+@pytest.mark.parametrize("code", [-900, -901])
+def test_unreachable_master_is_asked_once(start, monkeypatch, code):
+    """Asking again per key would only wait for a second timeout."""
+    store = SnapshotStore()
+    instance = start(store)
+    instance.run(_tokens(45))
+    monkeypatch.setattr(store, "match_prefix_snapshot", lambda *_, **__: code)
+    instance.workers[0].get_kv_connector_stats()
+    assert instance.run(_tokens(90)) == (0, 0)
+    stats = instance.workers[0].get_kv_connector_stats()
+    assert stats is not None
+    reduced = stats.reduce()
+    assert reduced["lookup_match_error_count"] > 0
+    assert not [name for name in reduced if name.startswith("lookup_exists")]
 
 
 def test_master_that_refuses_at_start_is_used_later(start):

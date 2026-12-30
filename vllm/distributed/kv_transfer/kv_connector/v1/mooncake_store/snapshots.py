@@ -27,7 +27,9 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 OBJECT_NOT_FOUND = -704
-RPC_FAILED = -900
+RPC_FAIL = -900
+RPC_TIMEOUT = -901
+UNAVAILABLE_IN_CURRENT_STATUS = -1010
 
 
 class PrefixSnapshots:
@@ -56,11 +58,13 @@ class PrefixSnapshots:
 
     @staticmethod
     def supported(store: Any) -> bool:
-        """Whether the installed client and the master have the calls: the
-        request fails on an older master. One that refuses it for now may take
-        it after a restart."""
+        """Whether the installed client and the master have the calls. A master
+        that took over from another has them, but refuses them for now."""
         match = getattr(store, "match_prefix_snapshot", None)
-        return match is not None and match("-", 1, lease=False) != RPC_FAILED
+        return match is not None and match("-", 1, lease=False) in (
+            0,
+            UNAVAILABLE_IN_CURRENT_STATUS,
+        )
 
     def _ids(self, keys: KVKeys, lengths: Sequence[int]) -> str:
         """The snapshot ids of `lengths`, back to back.
@@ -76,7 +80,8 @@ class PrefixSnapshots:
 
     def match(self, keys: KVKeys, lease: bool) -> int:
         """The longest of `keys.hit_lengths` past the local hit that the store
-        can resume from, or 0. Raises if the master did not answer."""
+        can resume from, or 0. Raises ConnectionError if the master did not
+        answer, another error if it has no answer."""
         lengths = keys.hit_lengths
         held = bisect_right(lengths, keys.num_local_tokens)
         if held == len(lengths):
@@ -85,6 +90,8 @@ class PrefixSnapshots:
         count = self._store.match_prefix_snapshot(
             ids, len(ids) // len(lengths), held, lease
         )
+        if count in (RPC_FAIL, RPC_TIMEOUT):
+            raise ConnectionError(f"no answer from the Mooncake master: {count}")
         if count < 0:
             raise RuntimeError(f"Mooncake snapshot match failed: {count}")
         return lengths[count - 1] if count > held else 0

@@ -2832,28 +2832,23 @@ class MooncakeStoreWorker:
             begin = stop
         return full, partial
 
-    def _match_snapshot(self, keys: KVKeys) -> list[bool] | None:
+    def _match_snapshot(self, keys: KVKeys) -> list[bool]:
         """`key_presence` from the deepest snapshot past the local hit: core
         then finds a hit of its length. Leases what that hit loads; shorter
-        hits may lack keys this reports. None without an answer."""
+        hits may lack keys this reports."""
         assert self.snapshots is not None
         start_time = time.perf_counter()
         hit = None
         try:
             hit = self.snapshots.match(keys, lease=True)
-        except Exception as e:
-            logger.error_once(
-                "Mooncake lookups fall back to per-key checks: %s", repr(e)
+        finally:
+            self._record_kv_connector_operation(
+                "lookup_match",
+                time.perf_counter() - start_time,
+                len(keys.hit_lengths),
+                status="error" if hit is None else "ok",
+                num_failed_keys=len(keys.hit_lengths) if hit is None else 0,
             )
-        self._record_kv_connector_operation(
-            "lookup_match",
-            time.perf_counter() - start_time,
-            len(keys.hit_lengths),
-            status="error" if hit is None else "ok",
-            num_failed_keys=len(keys.hit_lengths) if hit is None else 0,
-        )
-        if hit is None:
-            return None
         return [end <= hit for ends in keys.ends for end in ends]
 
     def key_presence(self, keys: KVKeys, mode: bytes) -> list[bool] | None:
@@ -2866,9 +2861,15 @@ class MooncakeStoreWorker:
         if self._capacity_only:
             return [False] * len(keys)
         if self.snapshots is not None:
-            present = self._match_snapshot(keys)
-            if present is not None:
-                return present
+            try:
+                return self._match_snapshot(keys)
+            except ConnectionError as e:
+                logger.error("Remote connection failed in lookup: %s", e)
+                return None
+            except Exception as e:
+                logger.error_once(
+                    "Mooncake lookups fall back to per-key checks: %s", repr(e)
+                )
         names, walks = self._key_objects(keys)
 
         store = self.store
