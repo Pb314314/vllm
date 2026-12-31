@@ -104,6 +104,8 @@ class KVCacheCoordinator(ABC):
     block_pool_cls: type[BlockPool] = BlockPool
     enable_partial_hash_hits = False
     snapshot_cache: "SnapshotCache | None" = None
+    # The connector can supply the recurrent state again on the next turn.
+    cache_kv_only_after_remote_prefill = False
 
     def __init__(
         self,
