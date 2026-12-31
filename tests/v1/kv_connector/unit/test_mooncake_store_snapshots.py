@@ -92,9 +92,9 @@ class SnapshotStore(PerKeyStore):
         self.commit_codes: list[int] = []
         self.match_leases: list[bool] = []
 
-    def _readable(self, snapshot_id: str, held: set[str]) -> bool:
-        """Whether the KV of the snapshot's chain past `held` is here."""
-        while snapshot_id and snapshot_id not in held:
+    def _readable(self, snapshot_id: str) -> bool:
+        """Whether the KV of the snapshot's chain is here."""
+        while snapshot_id:
             if snapshot_id not in self.snapshots:
                 return False
             parent, keys, _, _ = self.snapshots[snapshot_id]
@@ -106,7 +106,7 @@ class SnapshotStore(PerKeyStore):
     def commit_prefix_snapshot(self, snapshot_id, parent, keys, state_keys, tip):
         code = -704
         stored = self.objects >= {*keys, *state_keys}
-        if stored and self._readable(parent, set()):
+        if stored and self._readable(parent):
             # A known id keeps its place in the tree.
             place = self.snapshots.get(snapshot_id, (parent, keys))[:2]
             self.snapshots[snapshot_id] = (*place, state_keys, tip)
@@ -114,23 +114,23 @@ class SnapshotStore(PerKeyStore):
         self.commit_codes.append(code)
         return code
 
-    def match_prefix_snapshot(self, ids, id_size, held=0, lease=True):
+    def match_prefix_snapshot(self, ids, id_size, lease=True):
         self.match_leases.append(lease)
         candidates = [ids[i : i + id_size] for i in range(0, len(ids), id_size)]
-        for i in range(len(candidates) - 1, held - 1, -1):
+        for i in range(len(candidates) - 1, -1, -1):
             if (
                 (snapshot := self.snapshots.get(candidates[i])) is not None
                 and self.objects >= set(snapshot[2])
-                and self._readable(candidates[i], set(candidates[:held]))
+                and self._readable(candidates[i])
             ):
                 return i + 1
-        return held
+        return 0
 
 
 class OldMasterStore(SnapshotStore):
     """A client with the snapshot calls, on a master without them."""
 
-    def match_prefix_snapshot(self, ids, id_size, held=0, lease=True):
+    def match_prefix_snapshot(self, ids, id_size, lease=True):
         return -902  # RPC_NOT_SUPPORTED
 
 
@@ -417,9 +417,9 @@ def test_commit_waits_for_every_rank(start):
     assert store.commit_codes == [0, 0]
 
 
-def test_resume_past_a_gap_the_gpu_covers_repairs_it(start):
-    """A request resumes past blocks only the GPU still has. Its save stores
-    them again, so its snapshot has a whole chain."""
+def test_a_gap_the_gpu_covers_costs_one_hit(start):
+    """The Store lost blocks that the GPU still has, so nothing past them is
+    found. The save of that request stores them again."""
     store = SnapshotStore()
     instance = start(store)
     instance.run(_tokens(45))
@@ -430,7 +430,7 @@ def test_resume_past_a_gap_the_gpu_covers_repairs_it(start):
     gap = root[1][0]
     store.objects.remove(gap)
 
-    assert instance.run(_tokens(150), reset=False) == (32, 56)
+    assert instance.run(_tokens(150), reset=False) == (44, 0)
     assert gap in store.objects
     assert not any(store.commit_codes)
     assert instance.run(_tokens(200)) == (0, 148)
