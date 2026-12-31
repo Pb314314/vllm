@@ -67,7 +67,8 @@ class StoredPrefixClient:
 
     async def num_blocks(self, block_hashes: Sequence[bytes]) -> int | None:
         """How many of a prompt's `block_hashes`, from the first one on, the
-        store can resume from, or None if that is not known now."""
+        store can resume from, or None if that is not known now. Takes up to
+        `lookup_timeout_s` behind other queries, and as long again to ask."""
         hash_len = len(block_hashes[0]) if block_hashes else 0
         frames = (
             STORED_PREFIX_MSG,

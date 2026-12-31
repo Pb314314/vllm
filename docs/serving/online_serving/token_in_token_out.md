@@ -286,7 +286,7 @@ curl -X POST http://localhost:8000/inference/v1/stored_prefix \
   -d '{"block_hashes": ["9f86d081...", "60303ae2..."]}'
 ```
 
-`block_hashes` are the engine's own chained block hashes in hex, of the prompt without its last token, which is always computed. Each covers one hash block of the engine, which is smaller than `--block-size` with `--prefix-match-unit`. The answer `{"num_blocks": 1}` is how many of them, from the first one on, a request could resume from. Hashes that differ from the engine's (another block size, `--prefix-caching-hash-algo`, `PYTHONHASHSEED`, cache salt, LoRA adapter or multimodal input) match nothing, which looks the same as a prompt that is not stored.
+`block_hashes` are the engine's own chained block hashes in hex, of the prompt without its last token, which is always computed. Each covers one hash block of the engine. Its size is not always `--block-size`: it also depends on `--prefix-match-unit`, the model's KV cache groups and decode context parallelism. The answer `{"num_blocks": 1}` is how many of them, from the first one on, a request could resume from. Hashes that differ from the engine's (another block size, `--prefix-caching-hash-algo`, `PYTHONHASHSEED`, cache salt, LoRA adapter or multimodal input) match nothing, which looks the same as a prompt that is not stored.
 
 | Status | Meaning |
 | --- | --- |
@@ -294,7 +294,7 @@ curl -X POST http://localhost:8000/inference/v1/stored_prefix \
 | 501 | No store with `prefix_snapshots` is configured (or this is the Rust frontend, which does not serve the endpoint yet) |
 | 503 | Not known now: the store did not answer, or has no snapshots. Do not take it for 0: route without it, or ask another instance |
 
-The answer is a hint. Asking keeps nothing from being evicted, and the engine looks the prompt up again when the request arrives.
+The answer is a hint. Asking keeps nothing from being evicted, and the engine looks the prompt up again when the request arrives. An answer can take up to twice the connector's `lookup_timeout_s`, so set your own deadline.
 
 ## Rust frontend with a remote generation worker
 

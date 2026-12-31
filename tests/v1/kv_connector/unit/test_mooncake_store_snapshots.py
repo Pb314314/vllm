@@ -634,6 +634,7 @@ def test_router_queries_do_not_pile_up(router_client, reply):
 
 def test_busy_router_client_keeps_asking(router_client):
     """Queries that expire behind others do not count against rank 0."""
+    router_client._timeout_s = 0.3
 
     async def ask() -> list[int | None]:
         rank0 = zmq.asyncio.Context.instance().socket(zmq.REP)
@@ -642,14 +643,14 @@ def test_busy_router_client_keeps_asking(router_client):
         async def answer_slowly() -> None:
             while True:
                 await rank0.recv_multipart()
-                await asyncio.sleep(0.06)
+                await asyncio.sleep(0.15)
                 await rank0.send(encode_stored_prefix(1))
 
         server = asyncio.create_task(answer_slowly())
         queries = []
         for _ in range(12):
             queries.append(asyncio.create_task(router_client.num_blocks([b"h"])))
-            await asyncio.sleep(0.03)
+            await asyncio.sleep(0.08)
         answers = await asyncio.gather(*queries)
         answers.append(await router_client.num_blocks([b"h"]))
         server.cancel()

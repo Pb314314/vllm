@@ -24,7 +24,8 @@ class StoredPrefixRequest(BaseModel):
     @field_validator("block_hashes")
     @classmethod
     def validate_block_hashes(cls, v: list[str]) -> list[str]:
-        if len({len(bytes.fromhex(h)) for h in v}) > 1 or "" in v:
+        sizes = {len(bytes.fromhex(h)) for h in v}
+        if len(sizes) > 1 or 0 in sizes:
             raise ValueError("block_hashes must be hashes of one length")
         return v
 
