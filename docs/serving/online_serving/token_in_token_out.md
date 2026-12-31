@@ -306,7 +306,7 @@ The answer is a hint. Asking keeps nothing from being evicted, and the engine lo
 
 `none_hash`, the parent of the first block, is `null` if it is not vLLM's public default, as with `PYTHONHASHSEED` set: a seed could be found from it. Then run the router with the same `PYTHONHASHSEED`; another seed gives hashes that match nothing. With `xxhash` algorithms and no seed, only the engine can compute its hashes.
 
-A Python router can hash a text prompt with the engine's own code, where `config` is that answer:
+A Python router can hash a text prompt with the engine's own code, where `config` is that answer, `token_ids` the prompt and `cache_salt` that of the request, or `None`:
 
 ```python
 import os
