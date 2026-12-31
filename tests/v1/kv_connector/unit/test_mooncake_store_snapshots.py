@@ -185,15 +185,18 @@ class Instance:
         partial_hits: bool = True,
         prefix_snapshots: bool = True,
         store_chunk_size: int | None = None,
+        kv_role: str = "kv_both",
+        save_decode_cache: bool = False,
     ):
         monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
         kv_cache_config = _kv_cache_config(window, partial_hits)
         vllm_config = create_vllm_config(
             kv_connector="MooncakeStoreConnector",
-            kv_role="kv_both",
+            kv_role=kv_role,
             max_num_batched_tokens=256,
             kv_connector_extra_config={
                 "prefix_snapshots": prefix_snapshots,
+                "save_decode_cache": save_decode_cache,
                 "lookup_timeout_s": 10.0,
             },
         )
@@ -265,12 +268,14 @@ class Instance:
         ]
         self.scheduler.update_from_output(output, model_output)
 
-    def run(self, prompt: list[int], *, reset: bool = True) -> tuple[int, int]:
+    def run(
+        self, prompt: list[int], *, reset: bool = True, max_tokens: int = 2
+    ) -> tuple[int, int]:
         """Run a request until its saves are done, by default from an empty GPU
         prefix cache. Returns its tokens hit there and in the store."""
         if reset:
             assert self.scheduler.reset_prefix_cache()
-        request = self.add(prompt)
+        request = self.add(prompt, max_tokens)
         # The request drops its reference once it reports them.
         stats = request.prefill_stats
         assert stats is not None
@@ -279,11 +284,11 @@ class Instance:
         self.settle()
         return stats.num_local_cached_tokens, stats.num_external_cached_tokens
 
-    def add(self, prompt: list[int]) -> Request:
+    def add(self, prompt: list[int], max_tokens: int = 2) -> Request:
         request = Request(
             f"r{next(_request_ids)}",
             prompt,
-            SamplingParams(max_tokens=2, ignore_eos=True),
+            SamplingParams(max_tokens=max_tokens, ignore_eos=True),
             None,
             block_hasher=get_request_block_hasher(self.hash_block_size, sha256),
         )
@@ -366,6 +371,31 @@ def test_snapshot_hits_equal_per_key_hits(start, tp_size, window, partial_hits):
     assert store.commit_codes and not any(store.commit_codes)
     named = {k for _, kv, own, _ in store.snapshots.values() for k in (*kv, *own)}
     assert store.loaded and store.loaded <= named
+
+
+@pytest.mark.parametrize("save_decode_cache", [False, True])
+def test_prefiller_and_decoder_share_snapshots(start, save_decode_cache):
+    """The prefiller commits the prompt. The decoder commits the answer if it
+    saves it, and the prefiller's next turn resumes there."""
+    prompt = _tokens(45)
+
+    def run(store: PerKeyStore) -> tuple[int, int]:
+        prefiller = start(store, kv_role="kv_producer")
+        prefiller.run(prompt)
+        decoder = start(
+            store, kv_role="kv_consumer", save_decode_cache=save_decode_cache
+        )
+        decoder.run(prompt, max_tokens=60)
+        assert bool(decoder.commits_sent) == (
+            save_decode_cache and isinstance(store, SnapshotStore)
+        )
+        return prefiller.run(prompt + [7] * 60 + _tokens(20, seed=1))
+
+    store = SnapshotStore()
+    hit = run(store)
+    assert hit == run(PerKeyStore())
+    assert (hit[1] > len(prompt)) == save_decode_cache
+    assert not any(store.commit_codes)
 
 
 def test_commit_waits_for_every_rank(start):
