@@ -292,7 +292,7 @@ curl -X POST http://localhost:8000/inference/v1/stored_prefix \
 | --- | --- |
 | 200 | `num_blocks` is known; 0 means nothing usable is stored |
 | 501 | No store with `prefix_snapshots` is configured (or this is the Rust frontend, which does not serve the endpoint yet) |
-| 503 | Not known now: the store did not answer, or has no snapshots. Do not take it for 0: route without it, or ask another instance |
+| 503 | Not known now: the store did not answer, or has no snapshots. Do not take it for 0: route without it, or ask another instance. If it never changes, look for a warning in the log that `prefix_snapshots` turned itself off |
 
 The answer is a hint. Asking keeps nothing from being evicted, and the engine looks the prompt up again when the request arrives. An answer can take up to twice the connector's `lookup_timeout_s`, so set your own deadline.
 
