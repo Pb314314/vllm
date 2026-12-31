@@ -235,6 +235,7 @@ When `--api-key` is configured, the following endpoints require Bearer token aut
 - `/v1/unload_lora_adapter` - Unload a LoRA adapter (can alter model behavior; only available when `--enable-lora` is set and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`)
 - `/inference/v1/generate` - Generate completions (available when `--enable-scale-out` is set, or with `--tokens-only`; otherwise returns HTTP 403 with instructions to enable it)
 - `/inference/v1/stored_prefix` - Tell how much of a prompt a shared KV store holds (available wherever `/inference/v1/generate` is)
+- `/inference/v1/prefix_hash_config` - Tell how the engine hashes prompt blocks, without anything derived from `PYTHONHASHSEED` (available wherever `/inference/v1/generate` is)
 - `/cohere/v2/chat/render` - Render Cohere Chat v2 requests (requires `VLLM_ENABLE_COHERE_API=1` and either `--enable-scale-out` or `--tokens-only`)
 - `/v2/embed` - Cohere Embed API
 - `/v2/rerank` - Cohere Rerank API

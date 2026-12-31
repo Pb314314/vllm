@@ -53,6 +53,7 @@ from vllm.v1.engine import (
     EngineHealthState,
     KVCacheGroupMetadata,
     PauseMode,
+    PrefixHashConfig,
     ReconfigureDistributedRequest,
     ReconfigureRankType,
     UtilityOutput,
@@ -198,6 +199,9 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
     def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
+        raise NotImplementedError
+
+    def get_prefix_hash_config(self) -> PrefixHashConfig | None:
         raise NotImplementedError
 
     def add_request(self, request: EngineCoreRequest) -> None:
@@ -693,6 +697,7 @@ class MPClient(EngineCoreClient):
         self.vllm_config = vllm_config
         self._renderer: BaseRenderer | None = renderer
         self._effective_attention_block_sizes: set[int | None] = set()
+        self._prefix_hash_config: PrefixHashConfig | None = None
         self._kv_event_sources: dict[int, KVEventsConfig] = {}
         self._kv_cache_groups: list[KVCacheGroupMetadata] = []
 
@@ -932,6 +937,9 @@ class MPClient(EngineCoreClient):
     def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         return self._kv_cache_groups
 
+    def get_prefix_hash_config(self) -> PrefixHashConfig | None:
+        return self._prefix_hash_config
+
     def _apply_ready_response(self, payload: bytes) -> None:
         """Decode an EngineCoreReadyResponse and sync any post-initialization
         config changes (e.g. auto-fitted max_model_len) back to the frontend."""
@@ -950,6 +958,7 @@ class MPClient(EngineCoreClient):
         )
         if response is None:
             return
+        self._prefix_hash_config = response.prefix_hash_config
         if groups := response.kv_cache_groups:
             if not self._kv_cache_groups:
                 self._kv_cache_groups = groups

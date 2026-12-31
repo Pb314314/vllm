@@ -24,6 +24,7 @@ from vllm.v1.engine import (
     CheckpointState,
     EngineCoreRequest,
     KVCacheGroupMetadata,
+    PrefixHashConfig,
 )
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest, FaultToleranceResult
@@ -337,6 +338,10 @@ class EngineClient(ABC):
 
     def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         """Get the engine's KV cache group layout."""
+        raise NotImplementedError
+
+    def get_prefix_hash_config(self) -> PrefixHashConfig | None:
+        """How the engine hashes prompt blocks, or None if it does not."""
         raise NotImplementedError
 
     async def init_weight_transfer_engine(

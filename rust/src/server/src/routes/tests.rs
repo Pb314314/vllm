@@ -2055,10 +2055,11 @@ async fn scale_out_abort_requests_finishes_generate_stream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn unimplemented_scale_out_routes_follow_scale_out_gate() {
-    const ROUTES: [&str; 3] = [
+    const ROUTES: [&str; 4] = [
         "/v1/chat/completions/derender",
         "/v1/completions/derender",
         "/inference/v1/stored_prefix",
+        "/inference/v1/prefix_hash_config",
     ];
     let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
         b"engine-scale-out-unimplemented",
@@ -2078,6 +2079,8 @@ async fn unimplemented_scale_out_routes_follow_scale_out_gate() {
     for uri in ROUTES {
         assert_route_not_supported(&enabled, "POST", uri, uri).await;
     }
+    let uri = "/inference/v1/prefix_hash_config";
+    assert_route_not_supported(&enabled, "GET", uri, uri).await;
 
     let disabled = build_router_with_gates(state, RouteGates::default());
     for uri in ROUTES {

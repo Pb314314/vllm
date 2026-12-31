@@ -3,6 +3,7 @@
 
 
 import asyncio
+import dataclasses
 import json
 from collections.abc import AsyncGenerator
 from http import HTTPStatus
@@ -19,6 +20,9 @@ from vllm.entrypoints.serve.utils.api_utils import (
     validate_json_request,
     with_cancellation,
 )
+from vllm.exceptions import VLLMNotFoundError
+from vllm.utils.hashing import get_hash_fn_by_name
+from vllm.v1.core.kv_cache_utils import DEFAULT_NONE_HASH_SEED
 
 from ...serve.engine.protocol import ErrorResponse
 from .protocol import (
@@ -87,6 +91,20 @@ async def generate(request: GenerateRequest, raw_request: Request):
         return JSONResponse(content=generator.model_dump())
 
     return StreamingResponse(content=generator, media_type="text/event-stream")
+
+
+@router.get("/inference/v1/prefix_hash_config")
+async def prefix_hash_config(raw_request: Request):
+    """What a router needs to compute the engine's prompt block hashes."""
+    config = engine_client(raw_request).get_prefix_hash_config()
+    if config is None:
+        raise VLLMNotFoundError(
+            "Prompt blocks are hashed only with prefix caching or a KV connector."
+        )
+    # Any other hash comes from a private seed, which could be found from it.
+    public = get_hash_fn_by_name(config.hash_algo)(DEFAULT_NONE_HASH_SEED)
+    none_hash = public.hex() if config.none_hash == public else None
+    return {**dataclasses.asdict(config), "none_hash": none_hash}
 
 
 abort_router = APIRouter()
