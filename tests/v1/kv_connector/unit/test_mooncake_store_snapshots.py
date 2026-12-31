@@ -107,7 +107,7 @@ class SnapshotStore(PerKeyStore):
         code = -704
         stored = self.objects >= {*keys, *state_keys}
         if stored and self._readable(parent, set()):
-            self.snapshots[snapshot_id] = (parent, keys, state_keys, tip)
+            self.snapshots.setdefault(snapshot_id, (parent, keys, state_keys, tip))
             code = 0
         self.commit_codes.append(code)
         return code
