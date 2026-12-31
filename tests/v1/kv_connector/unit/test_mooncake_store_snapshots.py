@@ -625,7 +625,8 @@ def router_clients(monkeypatch) -> Iterator[list[StoredPrefixClient]]:
     with tempfile.TemporaryDirectory(prefix="mc-", dir="/tmp") as rpc_dir:
         monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
         clients = [StoredPrefixClient.from_config(vllm_config) for _ in range(8)]
-        yield [client for client in clients if client is not None]
+        assert None not in clients
+        yield clients
 
 
 def _endpoint(client: StoredPrefixClient) -> str:
@@ -691,6 +692,29 @@ def test_busy_router_client_keeps_asking(router_clients):
     *burst, last = asyncio.run(ask())
     assert None in burst
     assert last == (1, 16)
+
+
+def test_late_reply_is_not_the_answer_to_the_next_query(router_clients):
+    client = router_clients[0]
+    client._timeout_s = 0.3
+
+    async def ask() -> list[tuple[int, int] | None]:
+        rank0 = zmq.asyncio.Context.instance().socket(zmq.REP)
+        rank0.bind(_endpoint(client))
+
+        async def answer() -> None:
+            for delay in (0, 0.4, 0):
+                *_, hashes = await rank0.recv_multipart()
+                await asyncio.sleep(delay)
+                await rank0.send(encode_stored_prefix(len(hashes), 16))
+
+        server = asyncio.create_task(answer())
+        answers = [await client.ask([b"h"] * n) for n in (1, 2, 3)]
+        await server
+        rank0.close(linger=0)
+        return answers
+
+    assert asyncio.run(ask()) == [(1, 16), None, (3, 16)]
 
 
 def test_router_queries_do_not_starve_the_engine(router_clients):
