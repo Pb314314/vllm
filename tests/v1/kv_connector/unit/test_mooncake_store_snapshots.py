@@ -109,17 +109,14 @@ class SnapshotStore(PerKeyStore):
             snapshot_id = parent
         return True
 
-    def batch_commit_prefix_snapshot(self, snapshots):
-        codes = []
-        for snapshot_id, parent, keys, state_keys, tip in snapshots:
-            stored = self.objects >= {*keys, *state_keys}
-            if stored and self._readable(parent, set()):
-                self.snapshots[snapshot_id] = (parent, keys, state_keys, tip)
-                codes.append(0)
-            else:
-                codes.append(-704)
-        self.commit_codes += codes
-        return codes
+    def commit_prefix_snapshot(self, snapshot_id, parent, keys, state_keys, tip):
+        code = -704
+        stored = self.objects >= {*keys, *state_keys}
+        if stored and self._readable(parent, set()):
+            self.snapshots[snapshot_id] = (parent, keys, state_keys, tip)
+            code = 0
+        self.commit_codes.append(code)
+        return code
 
     def match_prefix_snapshot(self, ids, id_size, held=0, lease=True):
         self.match_leases.append(lease)
@@ -439,7 +436,7 @@ def test_failed_commits_are_counted(start, monkeypatch):
     master rejects must show up in the metrics."""
     store = SnapshotStore()
     instance = start(store)
-    monkeypatch.setattr(store, "batch_commit_prefix_snapshot", lambda _: [-704])
+    monkeypatch.setattr(store, "commit_prefix_snapshot", lambda *_: -704)
     instance.run(_tokens(45))
     stats = instance.workers[0].get_kv_connector_stats()
     assert stats is not None
