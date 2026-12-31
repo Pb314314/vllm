@@ -24,7 +24,7 @@ class StoredPrefixRequest(BaseModel):
     @field_validator("block_hashes")
     @classmethod
     def validate_block_hashes(cls, v: list[str]) -> list[str]:
-        if len({len(h) for h in v}) > 1 or "" in v:
+        if len({len(bytes.fromhex(h)) for h in v}) > 1 or "" in v:
             raise ValueError("block_hashes must be hashes of one length")
         return v
 
@@ -53,7 +53,7 @@ async def stored_prefix(request: StoredPrefixRequest, raw_request: Request):
     num_blocks = await client.num_blocks(list(map(bytes.fromhex, request.block_hashes)))
     if num_blocks is None:
         error = create_error_response(
-            "The KV store did not answer",
+            "What the KV store holds is not known now",
             "ServiceUnavailableError",
             HTTPStatus.SERVICE_UNAVAILABLE,
         )

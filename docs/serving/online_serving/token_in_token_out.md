@@ -277,7 +277,7 @@ With `--tokens-only`, the same handler is also served at `POST /abort_requests` 
 
 ## Asking how much of a prompt the KV store holds
 
-`POST /inference/v1/stored_prefix` tells a router how much of a prompt can be loaded from a KV store that several instances share, so it can weigh that against what each instance holds on the GPU. Any instance on the store gives the same answer: ask one per request, in turn. It needs a [Mooncake store connector](../../features/mooncake_store_connector_usage.md) with `prefix_snapshots`, and is registered wherever `/inference/v1/generate` is.
+`POST /inference/v1/stored_prefix` tells a router how much of a prompt can be loaded from a KV store that several instances share, so it can weigh that against what each instance holds on the GPU. Instances with the same model and store settings give the same answer: ask one per request, in turn. It needs a [Mooncake store connector](../../features/mooncake_store_connector_usage.md) with `prefix_snapshots`, and is registered wherever `/inference/v1/generate` is.
 
 ```bash
 curl -X POST http://localhost:8000/inference/v1/stored_prefix \
@@ -286,13 +286,13 @@ curl -X POST http://localhost:8000/inference/v1/stored_prefix \
   -d '{"block_hashes": ["9f86d081...", "60303ae2..."]}'
 ```
 
-`block_hashes` are the engine's own chained block hashes in hex, of the prompt without its last token, which is always computed. The answer `{"num_blocks": 1}` is how many of them, from the first one on, a request could resume from. Hashes made with other settings than the engine's match nothing and cannot be told from a prompt that is not stored.
+`block_hashes` are the engine's own chained block hashes in hex, of the prompt without its last token, which is always computed. Each covers one hash block of the engine, which is smaller than `--block-size` with `--prefix-match-unit`. The answer `{"num_blocks": 1}` is how many of them, from the first one on, a request could resume from. Hashes that differ from the engine's (another block size, `--prefix-caching-hash-algo`, `PYTHONHASHSEED`, cache salt, LoRA adapter or multimodal input) match nothing, which looks the same as a prompt that is not stored.
 
 | Status | Meaning |
 | --- | --- |
 | 200 | `num_blocks` is known; 0 means nothing usable is stored |
 | 501 | No store with `prefix_snapshots` is configured (or this is the Rust frontend, which does not serve the endpoint yet) |
-| 503 | Not known now: the store did not answer, or has no snapshots. Route without it; do not take it for 0 |
+| 503 | Not known now: the store did not answer, or has no snapshots. Do not take it for 0: route without it, or ask another instance |
 
 The answer is a hint. Asking keeps nothing from being evicted, and the engine looks the prompt up again when the request arrives.
 

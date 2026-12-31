@@ -3,6 +3,7 @@
 """API-server side of the stored-prefix query, for routers."""
 
 import asyncio
+import contextlib
 from collections.abc import Sequence
 
 import zmq
@@ -27,8 +28,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 class StoredPrefixClient:
     """Asks worker rank 0, past the engine core: a query neither waits for a
     step nor holds one up. Rank 0 answers the engine's own lookups on the same
-    thread, so this sends one query at a time and stops for a while after
-    several in a row time out."""
+    thread, so each API server sends one query at a time and stops for a while
+    after several in a row fail."""
 
     def __init__(self, vllm_config: VllmConfig):
         assert vllm_config.kv_transfer_config is not None
@@ -74,23 +75,28 @@ class StoredPrefixClient:
             b"".join(block_hashes),
         )
         try:
-            async with asyncio.timeout(self._timeout_s), self._one_at_a_time:
-                return await self._request(frames)
+            # Waiting behind other queries says nothing about rank 0.
+            async with asyncio.timeout(self._timeout_s):
+                await self._one_at_a_time.acquire()
         except TimeoutError:
             return None
+        try:
+            return await self._request(frames) if self._breaker.allow() else None
+        finally:
+            self._one_at_a_time.release()
 
     async def _request(self, frames: tuple[bytes, ...]) -> int | None:
-        if not self._breaker.allow():
-            return None
+        num_blocks = None
         # A socket per query: a REQ socket is of no use after a timeout.
         with self._ctx.socket(zmq.REQ) as socket:
             socket.setsockopt(zmq.LINGER, 0)
             socket.connect(self._path)
-            try:
-                await socket.send_multipart(frames)
-                response = await socket.recv()
-            except asyncio.CancelledError:
-                self._breaker.record_failure()
-                raise
-        self._breaker.record_success()
-        return decode_stored_prefix(response)
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(self._timeout_s):
+                    await socket.send_multipart(frames)
+                    num_blocks = decode_stored_prefix(await socket.recv())
+        if num_blocks is None:
+            self._breaker.record_failure()
+        else:
+            self._breaker.record_success()
+        return num_blocks

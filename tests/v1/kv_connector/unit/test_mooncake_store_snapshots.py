@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 import zmq
+import zmq.asyncio
 
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import worker
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
@@ -21,6 +22,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (
     LOOKUP_MODE,
+    RESP_ERR,
+    encode_stored_prefix,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.stored_prefix import (
     StoredPrefixClient,
@@ -575,9 +578,8 @@ def test_router_is_not_told_zero_without_snapshots(start):
     assert instance.stored_blocks(_tokens(90)) is None
 
 
-def test_router_queries_do_not_pile_up(monkeypatch):
-    """While rank 0 does not answer, at most a few queries reach it: the
-    engine's own lookups wait behind them."""
+@pytest.fixture
+def router_client(monkeypatch) -> Iterator[StoredPrefixClient]:
     store_config = {
         "kv_connector": "MooncakeStoreConnector",
         "kv_role": "kv_both",
@@ -592,25 +594,68 @@ def test_router_queries_do_not_pile_up(monkeypatch):
         kv_role="kv_both",
         kv_connector_extra_config={"connectors": [store_config]},
     )
-
-    async def ask(client: StoredPrefixClient) -> list[int | None]:
-        answers = []
-        for _ in range(5):
-            answers += await asyncio.gather(*(client.num_blocks([b"h"]) for _ in "ab"))
-        return answers
-
-    with (
-        tempfile.TemporaryDirectory(prefix="mc-", dir="/tmp") as rpc_dir,
-        zmq.Context() as ctx,
-        ctx.socket(zmq.ROUTER) as rank0,
-    ):
+    with tempfile.TemporaryDirectory(prefix="mc-", dir="/tmp") as rpc_dir:
         monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
         client = StoredPrefixClient.from_config(vllm_config)
         assert client is not None
-        rank0.bind(client._path)
-        assert asyncio.run(ask(client)) == [None] * 10
-        received = 0
-        while rank0.poll(100):
-            rank0.recv_multipart()
-            received += 1
-    assert received == worker.LOOKUP_BREAKER_FAILURE_THRESHOLD
+        yield client
+
+
+@pytest.mark.parametrize("reply", [None, RESP_ERR])
+def test_router_queries_do_not_pile_up(router_client, reply):
+    """While rank 0 is silent or the store fails, few queries reach rank 0: the
+    engine's own lookups wait behind them."""
+    received = []
+
+    async def ask() -> list[int | None]:
+        rank0 = zmq.asyncio.Context.instance().socket(zmq.ROUTER)
+        rank0.bind(router_client._path)
+
+        async def answer() -> None:
+            while True:
+                peer, *frames = await rank0.recv_multipart()
+                received.append(frames)
+                if reply is not None:
+                    await rank0.send_multipart([peer, b"", reply])
+
+        server = asyncio.create_task(answer())
+        answers = []
+        for _ in range(5):
+            answers += await asyncio.gather(
+                *(router_client.num_blocks([b"h"]) for _ in "ab")
+            )
+        server.cancel()
+        rank0.close(linger=0)
+        return answers
+
+    assert asyncio.run(ask()) == [None] * 10
+    assert len(received) == worker.LOOKUP_BREAKER_FAILURE_THRESHOLD
+
+
+def test_busy_router_client_keeps_asking(router_client):
+    """Queries that expire behind others do not count against rank 0."""
+
+    async def ask() -> list[int | None]:
+        rank0 = zmq.asyncio.Context.instance().socket(zmq.REP)
+        rank0.bind(router_client._path)
+
+        async def answer_slowly() -> None:
+            while True:
+                await rank0.recv_multipart()
+                await asyncio.sleep(0.06)
+                await rank0.send(encode_stored_prefix(1))
+
+        server = asyncio.create_task(answer_slowly())
+        queries = []
+        for _ in range(12):
+            queries.append(asyncio.create_task(router_client.num_blocks([b"h"])))
+            await asyncio.sleep(0.03)
+        answers = await asyncio.gather(*queries)
+        answers.append(await router_client.num_blocks([b"h"]))
+        server.cancel()
+        rank0.close(linger=0)
+        return answers
+
+    *burst, last = asyncio.run(ask())
+    assert None in burst
+    assert last == 1

@@ -35,7 +35,9 @@ def test_unknown_is_not_zero(answer, status):
     client.num_blocks.assert_awaited_once_with([b"\x00\xff", b"\x12\x34"])
 
 
-@pytest.mark.parametrize("block_hashes", [["00ff", "12"], ["zz"], [""]])
+@pytest.mark.parametrize(
+    "block_hashes", [["00ff", "12"], ["00ff", "00  "], ["zz"], [""]]
+)
 def test_malformed_hashes(block_hashes):
     client = MagicMock(num_blocks=AsyncMock(return_value=0))
     assert _ask(client, block_hashes).status_code == 400
