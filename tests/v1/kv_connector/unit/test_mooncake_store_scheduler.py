@@ -99,6 +99,9 @@ def _make_bare_scheduler(
     scheduler._num_workers = 1
     scheduler._next_store_job_id = 0
     scheduler._pinned_saves = {}
+    scheduler.prefix_snapshots = False
+    scheduler._saving_snapshots = {}
+    scheduler._saved_snapshots = []
     scheduler._boundary_state_group_ids = frozenset({1})
     scheduler._store_coord = MooncakeStoreCoordinator(
         [

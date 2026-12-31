@@ -45,6 +45,7 @@ from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     LookupResult,
     StoreLoadJob,
 )
+from vllm.distributed.kv_transfer.kv_connector.store.loads import PrefixHitRules
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     CircuitBreaker,
     draft_layer_names,
@@ -88,10 +89,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import
     RESET_MSG,
     RESP_ERR,
     RESP_OK,
+    SNAPSHOTS_MSG,
     decode_keys,
     decode_presence,
     encode_keys,
     encode_presence,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.snapshots import (
+    PrefixSnapshots,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service import (
     MooncakeStoreService,
@@ -108,6 +113,7 @@ from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
     resolve_kv_cache_block_sizes,
 )
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -1694,6 +1700,8 @@ class MooncakeStoreWorker:
 
     # Bare workers built with __new__ in tests read this default.
     _reuse_pd_transfer_engine: bool = False
+    # Worker rank 0 with `prefix_snapshots`, if the store has them.
+    snapshots: PrefixSnapshots | None = None
 
     @staticmethod
     def _create_mem_pool(
@@ -1950,6 +1958,8 @@ class MooncakeStoreWorker:
                 extra_config.get("store_pp_size"),
             )
         self._init_lookup_key_prefixes()
+        if extra_config.get("prefix_snapshots", False) and parallel_config.rank == 0:
+            self._init_snapshots(vllm_config)
         if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE and not callable(
             getattr(self.store, "batch_probe_key", None)
         ):
@@ -1958,6 +1968,39 @@ class MooncakeStoreWorker:
                 "MooncakeDistributedStore.batch_probe_key, which the installed "
                 "Mooncake version does not provide."
             )
+
+    def _init_snapshots(self, vllm_config: VllmConfig) -> None:
+        reason = None
+        if not self.coord.mamba_group_ids:
+            reason = "the model has no recurrent states"
+        elif self.enable_group_semantics:
+            reason = "enable_group_semantics is set"
+        elif not PrefixSnapshots.supported(self.store):
+            reason = "the installed Mooncake client or its master lacks them"
+        if reason is not None:
+            logger.warning("Mooncake prefix snapshots are off: %s", reason)
+            return
+        # TP sizes that share objects may differ in block size, which only counts
+        # where it changes the chunks a hit loads.
+        identity: list[tuple[list[int], list[str]]] = []
+        for g_idx, (group, db, prefixes) in enumerate(
+            zip(self._kv_cache_groups, self.token_dbs, self._lookup_key_prefixes)
+        ):
+            if g_idx in self.coord.mamba_group_ids:
+                sizes = []  # one state
+            elif issubclass(group.manager_cls, FullAttentionManager):
+                sizes = [db.chunk_size]
+            else:
+                sizes = [db.chunk_size, group.block_size]
+            # PP sizes that share objects list them in different orders.
+            identity.append((sizes, sorted(prefixes)))
+        self.snapshots = PrefixSnapshots(
+            self.store,
+            PrefixHitRules(self._kv_cache_config, vllm_config),
+            self._chunk_objects,
+            identity=identity,
+            record_operation=self._record_kv_connector_operation,
+        )
 
     def _setup_store(self, config: MooncakeStoreConfig) -> None:
         """Initialize this worker's Store transport."""
@@ -2619,6 +2662,8 @@ class MooncakeStoreWorker:
 
         # A request may be re-admitted in the step reporting its preemption.
         assert self.kv_send_thread is not None
+        if self.snapshots is not None and metadata.snapshot_commits:
+            self.snapshots.submit(metadata.snapshot_commits)
         for req_id in metadata.preempted_req_ids:
             self.kv_send_thread.delete_finished_stored_request(req_id)
 
@@ -2752,17 +2797,12 @@ class MooncakeStoreWorker:
             return None
         return MooncakeStoreWorkerMetadata(completed_saves=completed_saves)
 
-    def key_presence(self, keys: KVKeys, mode: bytes) -> list[bool] | None:
-        """Whether every rank namespace that loads each of `keys` holds all of
-        its Store chunks; None if the store could not answer.
-
-        LOOKUP_MODE and LEASE_MODE lease what they find, PROBE_MODE leases
-        nothing.
-        """
-        if self._capacity_only:
-            return [False] * len(keys)
+    def _key_objects(
+        self, keys: KVKeys
+    ) -> tuple[list[str], list[tuple[_GroupChunks, int]]]:
+        """The Store objects of `keys` in every rank namespace that loads them,
+        and per group its chunks and the number of objects of each."""
         names: list[str] = []
-        # Per group, its chunks and the objects of each chunk.
         walks: list[tuple[_GroupChunks, int]] = []
         for group_id, block_size, ends in zip(
             keys.group_ids, keys.block_sizes, keys.ends
@@ -2777,6 +2817,61 @@ class MooncakeStoreWorker:
                 for key_prefix in prefixes:
                     names.append(PoolKey.build_key_string(key_prefix, hash_hex))
             walks.append((chunks, len(prefixes)))
+        return names, walks
+
+    def _chunk_objects(self, keys: KVKeys) -> tuple[list[str], list[str]]:
+        """`_key_objects` of the full chunks and of the partial last chunks."""
+        names, walks = self._key_objects(keys)
+        full: list[str] = []
+        partial: list[str] = []
+        begin = 0
+        for chunks, num_objects in walks:
+            split = begin + num_objects * len(chunks.full_ends)
+            stop = split + num_objects * len(chunks.tail_ends)
+            full += names[begin:split]
+            partial += names[split:stop]
+            begin = stop
+        return full, partial
+
+    def _match_snapshot(self, keys: KVKeys) -> list[bool]:
+        """`key_presence` from the deepest snapshot past the local hit: core
+        then finds a hit of its length. Leases what that hit loads; shorter
+        hits may lack keys this reports."""
+        assert self.snapshots is not None
+        start_time = time.perf_counter()
+        hit = None
+        try:
+            hit = self.snapshots.match(keys, lease=True)
+        finally:
+            self._record_kv_connector_operation(
+                "lookup_match",
+                time.perf_counter() - start_time,
+                len(keys.hit_lengths),
+                status="error" if hit is None else "ok",
+                num_failed_keys=len(keys.hit_lengths) if hit is None else 0,
+            )
+        return [end <= hit for ends in keys.ends for end in ends]
+
+    def key_presence(self, keys: KVKeys, mode: bytes) -> list[bool] | None:
+        """Whether every rank namespace that loads each of `keys` holds all of
+        its Store chunks; None if the store could not answer.
+
+        LOOKUP_MODE and LEASE_MODE lease what they find, PROBE_MODE leases
+        nothing. A snapshot match leases what its hit loads in any mode.
+        """
+        if self._capacity_only:
+            return [False] * len(keys)
+        if self.snapshots is not None:
+            try:
+                return self._match_snapshot(keys)
+            except ConnectionError as e:
+                logger.error("Remote connection failed in lookup: %s", e)
+                return None
+            except Exception as e:
+                logger.error_once(
+                    "Mooncake lookups fall back to per-key checks: %s", repr(e)
+                )
+        names, walks = self._key_objects(keys)
 
         store = self.store
         assert store is not None
@@ -2867,6 +2962,8 @@ class MooncakeStoreWorker:
                     thread.name,
                     thread.request_queue.unfinished_tasks,
                 )
+        if self.snapshots is not None:
+            self.snapshots.close()
         try:
             store.close()
         except Exception as e:
@@ -2881,11 +2978,12 @@ class MooncakeStoreWorker:
 class LookupKeyServer:
     """ZMQ server on worker rank 0 for the LookupKey admin channel.
 
-    Handles two request types, tagged at frame 0:
+    Handles three request types, tagged at frame 0:
     - `PRESENCE_MSG`: which store keys exist, one answer per key.
     - `RESET_MSG`: drains the send thread queue, then runs
       `store.remove_all(force=True)`. Caller must have paused the
       scheduler first.
+    - `SNAPSHOTS_MSG`: whether the worker uses prefix snapshots.
     """
 
     def __init__(
@@ -2946,6 +3044,10 @@ class LookupKeyServer:
                     except Exception as e:
                         logger.error("Mooncake remove_all failed: %s", e)
                         self.socket.send(RESP_ERR)
+
+                elif msg_type == SNAPSHOTS_MSG:
+                    on = self.store_worker.snapshots is not None
+                    self.socket.send(RESP_OK if on else RESP_ERR)
 
                 else:
                     logger.warning(
@@ -3264,6 +3366,13 @@ class LookupKeyClient:
             for req_id in list(self._lookups) + list(self._leases):
                 self.discard(req_id)
         return success
+
+    def has_snapshots(self) -> bool:
+        """Whether worker rank 0 uses prefix snapshots. Raises `TimeoutError` if
+        it does not answer."""
+        deadline = time.monotonic() + RESET_TIMEOUT_S
+        resp = self.executor.submit(self._request, (SNAPSHOTS_MSG,), deadline)
+        return resp.result() == RESP_OK
 
     def close(self):
         for req_id in list(self._lookups) + list(self._leases):

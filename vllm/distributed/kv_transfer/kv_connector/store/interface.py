@@ -50,6 +50,10 @@ class KVKeys(Sequence[KVKey]):
     ends: tuple[list[int], ...]
     block_hashes: Sequence[BlockHash]
     hash_block_size: int
+    # The hit lengths core's rules allow, and the local hit the request has.
+    # Set on lookups, for a store that finds the longest usable prefix itself.
+    hit_lengths: range = range(0)
+    num_local_tokens: int = 0
 
     def __len__(self) -> int:
         return sum(map(len, self.ends))

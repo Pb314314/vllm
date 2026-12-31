@@ -16,13 +16,18 @@ Wire format (REQ/REP over IPC):
           frame 4: the keys, msgpack: per KV cache group, its id, block
                    size and the tokens its keys end at, in increasing order
                    (`KVKeys`); a key holds its block up to its end and its
-                   hash is the one ending there
+                   hash is the one ending there. Then the start, stop and
+                   step of the possible hit lengths, and the local hit
         Response: [RESP_OK] followed by one byte per key (1 present, 0 not),
                   or [RESP_ERR]
 
       msg_type == RESET_MSG:
           (no payload frames)
         Response: [RESP_OK] or [RESP_ERR]
+
+      msg_type == SNAPSHOTS_MSG: whether worker rank 0 uses prefix snapshots.
+          (no payload frames)
+        Response: [RESP_OK] if it does, else [RESP_ERR]
 
 The first frame of every request is a named bytes tag (not a numeric
 sentinel that aliases the data field) so the protocol stays
@@ -46,6 +51,7 @@ from vllm.v1.core.kv_cache_utils import BlockHash
 # Request message-type tags. Frame 0 of every request.
 PRESENCE_MSG: bytes = b"presence"
 RESET_MSG: bytes = b"reset"
+SNAPSHOTS_MSG: bytes = b"snapshots"
 
 # Presence modes: a lookup that leases what it finds, a probe that leases
 # nothing, and a lease of keys about to be loaded.
@@ -58,8 +64,11 @@ PRESENCE_MODES = (LOOKUP_MODE, PROBE_MODE, LEASE_MODE)
 RESP_OK: bytes = b"\x01"
 RESP_ERR: bytes = b"\x00"
 
-# Per KV cache group: its id, block size and the tokens its keys end at.
-_KEYS_DECODER = msgspec.msgpack.Decoder(list[tuple[int, int, list[int]]])
+# Per KV cache group: its id, block size and the tokens its keys end at. Then the
+# start, stop and step of the hit lengths, and the local hit.
+_KEYS_DECODER = msgspec.msgpack.Decoder(
+    tuple[list[tuple[int, int, list[int]]], tuple[int, int, int], int]
+)
 
 # Per key, the answer for a key the store lacks and for one it holds.
 _PRESENCE = (LookupResult.MISS, LookupResult.HIT)
@@ -67,8 +76,13 @@ _PRESENCE = (LookupResult.MISS, LookupResult.HIT)
 
 def encode_keys(keys: KVKeys) -> bytes:
     """`keys` without their hashes, which travel in their own frame."""
+    lengths = keys.hit_lengths
     return msgspec.msgpack.encode(
-        list(zip(keys.group_ids, keys.block_sizes, keys.ends))
+        (
+            list(zip(keys.group_ids, keys.block_sizes, keys.ends)),
+            (lengths.start, lengths.stop, lengths.step),
+            keys.num_local_tokens,
+        )
     )
 
 
@@ -78,13 +92,15 @@ def decode_keys(
     hash_block_size: int,
 ) -> KVKeys:
     """The keys `encode_keys` encoded, over the request's `block_hashes`."""
-    groups = _KEYS_DECODER.decode(payload)
+    groups, hit_lengths, num_local_tokens = _KEYS_DECODER.decode(payload)
     return KVKeys(
         tuple(group_id for group_id, _, _ in groups),
         tuple(block_size for _, block_size, _ in groups),
         tuple(ends for _, _, ends in groups),
         block_hashes,
         hash_block_size,
+        range(*hit_lengths),
+        num_local_tokens,
     )
 
 
