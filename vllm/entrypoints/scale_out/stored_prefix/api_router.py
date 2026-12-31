@@ -33,6 +33,8 @@ class StoredPrefixRequest(BaseModel):
 class StoredPrefixResponse(BaseModel):
     num_blocks: int
     """How many of the hashed blocks the KV store can resume from."""
+    hash_block_size: int
+    """The tokens per hash of the engine. Hashes of another size match nothing."""
 
 
 @router.post(
@@ -51,12 +53,13 @@ async def stored_prefix(request: StoredPrefixRequest, raw_request: Request):
     client = raw_request.app.state.stored_prefix_client
     if client is None:
         raise NotImplementedError("No KV store with prefix snapshots is configured")
-    num_blocks = await client.num_blocks(list(map(bytes.fromhex, request.block_hashes)))
-    if num_blocks is None:
+    answer = await client.ask(list(map(bytes.fromhex, request.block_hashes)))
+    if answer is None:
         error = create_error_response(
             "What the KV store holds is not known now",
             "ServiceUnavailableError",
             HTTPStatus.SERVICE_UNAVAILABLE,
         )
         return JSONResponse(error.model_dump(), status_code=error.error.code)
-    return StoredPrefixResponse(num_blocks=num_blocks)
+    num_blocks, hash_block_size = answer
+    return StoredPrefixResponse(num_blocks=num_blocks, hash_block_size=hash_block_size)

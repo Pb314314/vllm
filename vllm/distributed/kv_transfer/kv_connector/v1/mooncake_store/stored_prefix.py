@@ -65,9 +65,10 @@ class StoredPrefixClient:
                 return cls(child)
         return None
 
-    async def num_blocks(self, block_hashes: Sequence[bytes]) -> int | None:
+    async def ask(self, block_hashes: Sequence[bytes]) -> tuple[int, int] | None:
         """How many of a prompt's `block_hashes`, from the first one on, the
-        store can resume from, or None if that is not known now. Takes up to
+        store can resume from, and the engine's hash block size, which they must
+        have been computed with. None if that is not known now. Takes up to
         `lookup_timeout_s` behind other queries, and as long again to ask."""
         hash_len = len(block_hashes[0]) if block_hashes else 0
         frames = (
@@ -86,8 +87,8 @@ class StoredPrefixClient:
         finally:
             self._one_at_a_time.release()
 
-    async def _request(self, frames: tuple[bytes, ...]) -> int | None:
-        num_blocks = None
+    async def _request(self, frames: tuple[bytes, ...]) -> tuple[int, int] | None:
+        answer = None
         # A socket per query: a REQ socket is of no use after a timeout.
         with self._ctx.socket(zmq.REQ) as socket:
             socket.setsockopt(zmq.LINGER, 0)
@@ -95,9 +96,9 @@ class StoredPrefixClient:
             with contextlib.suppress(TimeoutError):
                 async with asyncio.timeout(self._timeout_s):
                     await socket.send_multipart(frames)
-                    num_blocks = decode_stored_prefix(await socket.recv())
-        if num_blocks is None:
+                    answer = decode_stored_prefix(await socket.recv())
+        if answer is None:
             self._breaker.record_failure()
         else:
             self._breaker.record_success()
-        return num_blocks
+        return answer

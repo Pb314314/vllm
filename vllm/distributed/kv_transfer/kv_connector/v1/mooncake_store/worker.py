@@ -3037,11 +3037,11 @@ class LookupKeyServer:
                         if snapshots is None:
                             raise RuntimeError("prefix snapshots are off")
                         hash_len = int.from_bytes(all_frames[1], byteorder="big")
+                        unit = self.store_worker.hash_block_size
                         num_blocks = snapshots.stored_blocks(
-                            BlobBlockHashes(all_frames[2].buffer, hash_len),
-                            self.store_worker.hash_block_size,
+                            BlobBlockHashes(all_frames[2].buffer, hash_len), unit
                         )
-                        self.socket.send(encode_stored_prefix(num_blocks))
+                        self.socket.send(encode_stored_prefix(num_blocks, unit))
                     except Exception as e:
                         logger.error_once("Stored-prefix queries fail: %s", repr(e))
                         self.socket.send(RESP_ERR)

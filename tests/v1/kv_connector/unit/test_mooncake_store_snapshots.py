@@ -298,13 +298,18 @@ class Instance:
         self.scheduler.add_request(request)
         return request
 
-    def stored_blocks(self, prompt: list[int]) -> int | None:
-        """What a router is told about `prompt`."""
+    def ask(self, prompt: list[int], unit: int) -> tuple[int, int] | None:
+        """What a router that hashes `unit` tokens at a time is told: how many
+        blocks of `prompt` are stored, and the engine's hash block size."""
         client = StoredPrefixClient.from_config(self.vllm_config)
         assert client is not None
-        hasher = get_request_block_hasher(self.hash_block_size, sha256)
+        hasher = get_request_block_hasher(unit, sha256)
         request = Request("q", prompt[:-1], SamplingParams(), None, block_hasher=hasher)
-        return asyncio.run(client.num_blocks(request.block_hashes))
+        return asyncio.run(client.ask(request.block_hashes))
+
+    def stored_blocks(self, prompt: list[int]) -> int | None:
+        answer = self.ask(prompt, self.hash_block_size)
+        return answer and answer[0]
 
     def settle(self) -> None:
         while self.scheduler.connector.has_pending_push_work():
@@ -572,6 +577,20 @@ def test_router_is_not_told_zero_on_failure(start, monkeypatch, code):
     assert instance.stored_blocks(_tokens(90)) is None
 
 
+@pytest.mark.parametrize("partial_hits", [False, True])
+def test_router_learns_the_hash_block_size(start, partial_hits):
+    """Hashes of another block size match nothing, so the answer names the
+    engine's: a router can tell that from a prompt that is not stored."""
+    instance = start(SnapshotStore(), partial_hits=partial_hits)
+    prompt = _tokens(90)
+    instance.run(prompt)
+    unit = instance.hash_block_size
+    num_blocks, told = instance.ask(prompt, unit)
+    assert num_blocks > 0 and told == unit
+    assert instance.ask(prompt, unit // 2) == (0, unit)
+    assert instance.ask([1], unit) == (0, unit)  # no hash at all
+
+
 def test_router_is_not_told_zero_without_snapshots(start):
     instance = start(OldMasterStore())
     instance.run(_tokens(45))
@@ -607,7 +626,7 @@ def test_router_queries_do_not_pile_up(router_client, reply):
     engine's own lookups wait behind them."""
     received = []
 
-    async def ask() -> list[int | None]:
+    async def ask() -> list[tuple[int, int] | None]:
         rank0 = zmq.asyncio.Context.instance().socket(zmq.ROUTER)
         rank0.bind(router_client._path)
 
@@ -621,9 +640,7 @@ def test_router_queries_do_not_pile_up(router_client, reply):
         server = asyncio.create_task(answer())
         answers = []
         for _ in range(5):
-            answers += await asyncio.gather(
-                *(router_client.num_blocks([b"h"]) for _ in "ab")
-            )
+            answers += await asyncio.gather(*(router_client.ask([b"h"]) for _ in "ab"))
         server.cancel()
         rank0.close(linger=0)
         return answers
@@ -636,7 +653,7 @@ def test_busy_router_client_keeps_asking(router_client):
     """Queries that expire behind others do not count against rank 0."""
     router_client._timeout_s = 0.3
 
-    async def ask() -> list[int | None]:
+    async def ask() -> list[tuple[int, int] | None]:
         rank0 = zmq.asyncio.Context.instance().socket(zmq.REP)
         rank0.bind(router_client._path)
 
@@ -644,19 +661,19 @@ def test_busy_router_client_keeps_asking(router_client):
             while True:
                 await rank0.recv_multipart()
                 await asyncio.sleep(0.15)
-                await rank0.send(encode_stored_prefix(1))
+                await rank0.send(encode_stored_prefix(1, 16))
 
         server = asyncio.create_task(answer_slowly())
         queries = []
         for _ in range(12):
-            queries.append(asyncio.create_task(router_client.num_blocks([b"h"])))
+            queries.append(asyncio.create_task(router_client.ask([b"h"])))
             await asyncio.sleep(0.08)
         answers = await asyncio.gather(*queries)
-        answers.append(await router_client.num_blocks([b"h"]))
+        answers.append(await router_client.ask([b"h"]))
         server.cancel()
         rank0.close(linger=0)
         return answers
 
     *burst, last = asyncio.run(ask())
     assert None in burst
-    assert last == 1
+    assert last == (1, 16)

@@ -26,22 +26,25 @@ def _ask(client, block_hashes: list[str]):
     return http.post(PATH, json={"block_hashes": block_hashes})
 
 
-@pytest.mark.parametrize("answer,status", [(3, 200), (0, 200), (None, 503)])
+@pytest.mark.parametrize("answer,status", [((3, 16), 200), ((0, 16), 200), (None, 503)])
 def test_unknown_is_not_zero(answer, status):
-    client = MagicMock(num_blocks=AsyncMock(return_value=answer))
+    client = MagicMock(ask=AsyncMock(return_value=answer))
     response = _ask(client, ["00ff", "1234"])
     assert response.status_code == status
-    assert response.json().get("num_blocks") == answer
-    client.num_blocks.assert_awaited_once_with([b"\x00\xff", b"\x12\x34"])
+    if answer is None:
+        assert "num_blocks" not in response.json()
+    else:
+        assert response.json() == {"num_blocks": answer[0], "hash_block_size": 16}
+    client.ask.assert_awaited_once_with([b"\x00\xff", b"\x12\x34"])
 
 
 @pytest.mark.parametrize(
     "block_hashes", [["00ff", "12"], ["00ff", "00  "], ["zz"], [""], [" "]]
 )
 def test_malformed_hashes(block_hashes):
-    client = MagicMock(num_blocks=AsyncMock(return_value=0))
+    client = MagicMock(ask=AsyncMock(return_value=(0, 16)))
     assert _ask(client, block_hashes).status_code == 400
-    client.num_blocks.assert_not_awaited()
+    client.ask.assert_not_awaited()
 
 
 def test_no_store():

@@ -286,7 +286,7 @@ curl -X POST http://localhost:8000/inference/v1/stored_prefix \
   -d '{"block_hashes": ["9f86d081...", "60303ae2..."]}'
 ```
 
-`block_hashes` are the engine's own chained block hashes in hex, of the prompt without its last token, which is always computed. Each covers one hash block of the engine. Its size is not always `--block-size`: it also depends on `--prefix-match-unit`, the model's KV cache groups and decode context parallelism. The answer `{"num_blocks": 1}` is how many of them, from the first one on, a request could resume from. Hashes that differ from the engine's (another block size, `--prefix-caching-hash-algo`, `PYTHONHASHSEED`, cache salt, LoRA adapter or multimodal input) match nothing, which looks the same as a prompt that is not stored.
+`block_hashes` are the engine's own chained block hashes in hex, of the prompt without its last token, which is always computed. Each covers one hash block of the engine. The answer `{"num_blocks": 1, "hash_block_size": 64}` is how many of them, from the first one on, a request could resume from, and the tokens in each hash block. That size is not always `--block-size`, so compare it with yours: hashes of another size match nothing. Empty `block_hashes` just return the size. Hashes that differ from the engine's (another block size, `--prefix-caching-hash-algo`, `PYTHONHASHSEED`, cache salt, LoRA adapter or multimodal input) match nothing, which looks the same as a prompt that is not stored.
 
 | Status | Meaning |
 | --- | --- |
