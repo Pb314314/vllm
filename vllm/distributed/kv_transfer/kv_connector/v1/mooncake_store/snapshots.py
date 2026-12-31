@@ -84,18 +84,18 @@ class PrefixSnapshots:
         can resume from, or 0. Raises ConnectionError if the master did not
         answer, another error if it has no answer."""
         lengths = keys.hit_lengths
-        held = bisect_right(lengths, keys.num_local_tokens)
-        if held == len(lengths):
+        lengths = lengths[bisect_right(lengths, keys.num_local_tokens) :]
+        if not lengths:
             return 0
         ids = self._ids(keys, lengths)
         count = self._store.match_prefix_snapshot(
-            ids, len(ids) // len(lengths), held, lease
+            ids, len(ids) // len(lengths), lease=lease
         )
         if count in (RPC_FAIL, RPC_TIMEOUT):
             raise ConnectionError(f"no answer from the Mooncake master: {count}")
         if count < 0:
             raise RuntimeError(f"Mooncake snapshot match failed: {count}")
-        return lengths[count - 1] if count > held else 0
+        return lengths[count - 1] if count else 0
 
     def stored_blocks(
         self, block_hashes: Sequence[BlockHash], hash_block_size: int

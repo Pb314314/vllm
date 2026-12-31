@@ -99,10 +99,11 @@ class SnapshotStore(PerKeyStore):
         self.snapshots: dict[str, tuple[str, list[str], list[str], bool]] = {}
         self.commit_codes: list[int] = []
         self.match_leases: list[bool] = []
+        self.looked_up: set[str] = set()
 
-    def _readable(self, snapshot_id: str, held: set[str]) -> bool:
-        """Whether the KV of the snapshot's chain past `held` is here."""
-        while snapshot_id and snapshot_id not in held:
+    def _readable(self, snapshot_id: str) -> bool:
+        """Whether the KV of the snapshot's chain is here."""
+        while snapshot_id:
             if snapshot_id not in self.snapshots:
                 return False
             parent, keys, _, _ = self.snapshots[snapshot_id]
@@ -114,29 +115,33 @@ class SnapshotStore(PerKeyStore):
     def commit_prefix_snapshot(self, snapshot_id, parent, keys, state_keys, tip):
         code = -704
         stored = self.objects >= {*keys, *state_keys}
-        if stored and self._readable(parent, set()):
-            self.snapshots[snapshot_id] = (parent, keys, state_keys, tip)
+        if stored and self._readable(parent):
+            # A known id keeps its place in the tree.
+            place = self.snapshots.get(snapshot_id, (parent, keys))[:2]
+            self.snapshots[snapshot_id] = (*place, state_keys, tip)
             code = 0
         self.commit_codes.append(code)
         return code
 
-    def match_prefix_snapshot(self, ids, id_size, held=0, lease=True):
+    def match_prefix_snapshot(self, ids, id_size, lease=True):
         self.match_leases.append(lease)
         candidates = [ids[i : i + id_size] for i in range(0, len(ids), id_size)]
-        for i in range(len(candidates) - 1, held - 1, -1):
+        if lease:
+            self.looked_up.update(candidates)
+        for i in range(len(candidates) - 1, -1, -1):
             if (
                 (snapshot := self.snapshots.get(candidates[i])) is not None
                 and self.objects >= set(snapshot[2])
-                and self._readable(candidates[i], set(candidates[:held]))
+                and self._readable(candidates[i])
             ):
                 return i + 1
-        return held
+        return 0
 
 
 class OldMasterStore(SnapshotStore):
     """A client with the snapshot calls, on a master without them."""
 
-    def match_prefix_snapshot(self, ids, id_size, held=0, lease=True):
+    def match_prefix_snapshot(self, ids, id_size, lease=True):
         return -902  # RPC_NOT_SUPPORTED
 
 
@@ -193,15 +198,18 @@ class Instance:
         partial_hits: bool = True,
         prefix_snapshots: bool = True,
         store_chunk_size: int | None = None,
+        kv_role: str = "kv_both",
+        save_decode_cache: bool = False,
     ):
         monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
         kv_cache_config = _kv_cache_config(window, partial_hits)
         vllm_config = create_vllm_config(
             kv_connector="MooncakeStoreConnector",
-            kv_role="kv_both",
+            kv_role=kv_role,
             max_num_batched_tokens=256,
             kv_connector_extra_config={
                 "prefix_snapshots": prefix_snapshots,
+                "save_decode_cache": save_decode_cache,
                 "lookup_timeout_s": 10.0,
             },
         )
@@ -274,12 +282,14 @@ class Instance:
         ]
         self.scheduler.update_from_output(output, model_output)
 
-    def run(self, prompt: list[int], *, reset: bool = True) -> tuple[int, int]:
+    def run(
+        self, prompt: list[int], *, reset: bool = True, max_tokens: int = 2
+    ) -> tuple[int, int]:
         """Run a request until its saves are done, by default from an empty GPU
         prefix cache. Returns its tokens hit there and in the store."""
         if reset:
             assert self.scheduler.reset_prefix_cache()
-        request = self.add(prompt)
+        request = self.add(prompt, max_tokens)
         # The request drops its reference once it reports them.
         stats = request.prefill_stats
         assert stats is not None
@@ -288,11 +298,11 @@ class Instance:
         self.settle()
         return stats.num_local_cached_tokens, stats.num_external_cached_tokens
 
-    def add(self, prompt: list[int]) -> Request:
+    def add(self, prompt: list[int], max_tokens: int = 2) -> Request:
         request = Request(
             f"r{next(_request_ids)}",
             prompt,
-            SamplingParams(max_tokens=2, ignore_eos=True),
+            SamplingParams(max_tokens=max_tokens, ignore_eos=True),
             None,
             block_hasher=get_request_block_hasher(self.hash_block_size, sha256),
         )
@@ -390,6 +400,33 @@ def test_snapshot_hits_equal_per_key_hits(start, tp_size, window, partial_hits):
     assert store.loaded and store.loaded <= named
 
 
+@pytest.mark.parametrize("save_decode_cache", [False, True])
+def test_prefiller_and_decoder_share_snapshots(start, save_decode_cache):
+    """The prefiller commits the prompt. The decoder commits the answer if it
+    saves it, and the prefiller's next turn resumes there, else at the end of
+    the prompt."""
+    prompt = _tokens(45)
+
+    def run(store: PerKeyStore) -> tuple[int, int]:
+        prefiller = start(store, kv_role="kv_producer")
+        prefiller.run(prompt)
+        decoder = start(
+            store, kv_role="kv_consumer", save_decode_cache=save_decode_cache
+        )
+        decoder.run(prompt, max_tokens=60)
+        assert bool(decoder.commits_sent) == (
+            save_decode_cache and isinstance(store, SnapshotStore)
+        )
+        # The model of these tests always answers 7.
+        return prefiller.run(prompt + [7] * 60 + _tokens(20, seed=1))
+
+    store = SnapshotStore()
+    hit = run(store)
+    assert hit == run(PerKeyStore())
+    assert (hit[1] > len(prompt)) == save_decode_cache
+    assert not any(store.commit_codes)
+
+
 def test_commit_waits_for_every_rank(start):
     store = SnapshotStore()
     instance = start(store, tp_size=2)
@@ -405,20 +442,24 @@ def test_commit_waits_for_every_rank(start):
     assert store.commit_codes == [0, 0]
 
 
-def test_resume_past_a_gap_the_gpu_covers_repairs_it(start):
-    """A request resumes past blocks only the GPU still has. Its save stores
-    them again, so its snapshot has a whole chain."""
+def test_a_gap_the_gpu_covers_costs_one_hit(start):
+    """The Store lost blocks that the GPU still has, so nothing past them is
+    found. The save of that request stores them again. The lookup leaves out
+    what the GPU has, or the master would lease it for nothing."""
     store = SnapshotStore()
     instance = start(store)
     instance.run(_tokens(45))
     instance.run(_tokens(90))
     # The GPU cache holds only the start of the prefix.
     instance.run(_tokens(45))
-    (root,) = (s for s in store.snapshots.values() if not s[0])
-    gap = root[1][0]
+    (root,) = (i for i, s in store.snapshots.items() if not s[0])
+    gap = store.snapshots[root][1][0]
     store.objects.remove(gap)
+    assert root in store.looked_up
+    store.looked_up.clear()
 
-    assert instance.run(_tokens(150), reset=False) == (32, 56)
+    assert instance.run(_tokens(150), reset=False) == (44, 0)
+    assert store.looked_up and root not in store.looked_up
     assert gap in store.objects
     assert not any(store.commit_codes)
     assert instance.run(_tokens(200)) == (0, 148)
