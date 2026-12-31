@@ -137,18 +137,13 @@ class PrefixSnapshots:
         states = itertools.chain(tails, *self._object_names(rest))
         # Empty, or the shared prefix core keeps a state for: others branch there.
         junction = self._rules.hit_lengths(commit.shared_prefix_boundary)[-1:]
-        (code,) = self._store.batch_commit_prefix_snapshot(
-            [
-                (
-                    self._ids(full, [commit.num_tokens]),
-                    self._ids(full, [parent]) if parent else "",
-                    kv,
-                    list(states),
-                    commit.num_tokens not in junction,
-                )
-            ]
+        return self._store.commit_prefix_snapshot(
+            self._ids(full, [commit.num_tokens]),
+            self._ids(full, [parent]) if parent else "",
+            kv,
+            list(states),
+            commit.num_tokens not in junction,
         )
-        return code
 
     def close(self) -> None:
         self._committer.shutdown(cancel_futures=True)
