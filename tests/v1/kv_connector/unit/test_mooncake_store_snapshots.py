@@ -376,7 +376,8 @@ def test_snapshot_hits_equal_per_key_hits(start, tp_size, window, partial_hits):
 @pytest.mark.parametrize("save_decode_cache", [False, True])
 def test_prefiller_and_decoder_share_snapshots(start, save_decode_cache):
     """The prefiller commits the prompt. The decoder commits the answer if it
-    saves it, and the prefiller's next turn resumes there."""
+    saves it, and the prefiller's next turn resumes there, else at the end of
+    the prompt."""
     prompt = _tokens(45)
 
     def run(store: PerKeyStore) -> tuple[int, int]:
@@ -389,6 +390,7 @@ def test_prefiller_and_decoder_share_snapshots(start, save_decode_cache):
         assert bool(decoder.commits_sent) == (
             save_decode_cache and isinstance(store, SnapshotStore)
         )
+        # The model of these tests always answers 7.
         return prefiller.run(prompt + [7] * 60 + _tokens(20, seed=1))
 
     store = SnapshotStore()
