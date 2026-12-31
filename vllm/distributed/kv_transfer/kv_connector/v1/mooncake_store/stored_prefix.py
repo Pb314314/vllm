@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""API-server side of the stored-prefix query, for routers."""
+
+import asyncio
+from collections.abc import Sequence
+
+import zmq
+import zmq.asyncio
+
+from vllm.config import VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.utils import CircuitBreaker
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
+    STORED_PREFIX_MSG,
+    decode_stored_prefix,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
+    LOOKUP_BREAKER_COOLDOWN_S,
+    LOOKUP_BREAKER_FAILURE_THRESHOLD,
+    get_zmq_rpc_path_lookup,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+    MultiConnector,
+)
+
+
+class StoredPrefixClient:
+    """Asks worker rank 0, past the engine core: a query neither waits for a
+    step nor holds one up. Rank 0 answers the engine's own lookups on the same
+    thread, so this sends one query at a time and stops for a while after
+    several in a row time out."""
+
+    def __init__(self, vllm_config: VllmConfig):
+        assert vllm_config.kv_transfer_config is not None
+        self._path = get_zmq_rpc_path_lookup(vllm_config)
+        self._timeout_s = vllm_config.kv_transfer_config.get_from_extra_config(
+            "lookup_timeout_s", 1.0
+        )
+        self._ctx = zmq.asyncio.Context()
+        self._one_at_a_time = asyncio.Lock()
+        self._breaker = CircuitBreaker(
+            "Mooncake stored-prefix query",
+            LOOKUP_BREAKER_COOLDOWN_S,
+            LOOKUP_BREAKER_FAILURE_THRESHOLD,
+            probe_window_s=self._timeout_s,
+        )
+
+    @classmethod
+    def from_config(cls, vllm_config: VllmConfig) -> "StoredPrefixClient | None":
+        """A client if a Mooncake store connector, alone or in MultiConnector,
+        has `prefix_snapshots` on."""
+        configs = [vllm_config]
+        config = vllm_config.kv_transfer_config
+        if config is not None and config.kv_connector == "MultiConnector":
+            children = MultiConnector._get_connector_classes_and_configs(vllm_config)
+            configs = [child for _, child in children]
+        for child in configs:
+            config = child.kv_transfer_config
+            if (
+                config is not None
+                and config.kv_connector == "MooncakeStoreConnector"
+                and config.get_from_extra_config("prefix_snapshots", False)
+            ):
+                return cls(child)
+        return None
+
+    async def num_blocks(self, block_hashes: Sequence[bytes]) -> int | None:
+        """How many of a prompt's `block_hashes`, from the first one on, the
+        store can resume from, or None if that is not known now."""
+        hash_len = len(block_hashes[0]) if block_hashes else 0
+        frames = (
+            STORED_PREFIX_MSG,
+            hash_len.to_bytes(2, byteorder="big"),
+            b"".join(block_hashes),
+        )
+        try:
+            async with asyncio.timeout(self._timeout_s), self._one_at_a_time:
+                return await self._request(frames)
+        except TimeoutError:
+            return None
+
+    async def _request(self, frames: tuple[bytes, ...]) -> int | None:
+        if not self._breaker.allow():
+            return None
+        # A socket per query: a REQ socket is of no use after a timeout.
+        with self._ctx.socket(zmq.REQ) as socket:
+            socket.setsockopt(zmq.LINGER, 0)
+            socket.connect(self._path)
+            try:
+                await socket.send_multipart(frames)
+                response = await socket.recv()
+            except asyncio.CancelledError:
+                self._breaker.record_failure()
+                raise
+        self._breaker.record_success()
+        return decode_stored_prefix(response)

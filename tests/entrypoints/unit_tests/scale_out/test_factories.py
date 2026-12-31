@@ -30,8 +30,9 @@ RENDER_PATHS = {
 }
 GENERATE_PATH = "/inference/v1/generate"
 ABORT_PATH = "/inference/v1/abort_requests"
+STORED_PREFIX_PATH = "/inference/v1/stored_prefix"
 UNAUTHENTICATED_ABORT_PATH = "/abort_requests"
-SCALE_OUT_PATHS = RENDER_PATHS | {GENERATE_PATH, ABORT_PATH}
+SCALE_OUT_PATHS = RENDER_PATHS | {GENERATE_PATH, ABORT_PATH, STORED_PREFIX_PATH}
 
 
 def registered_paths(

@@ -3,6 +3,7 @@
 """Prefix snapshots of MooncakeStoreConnector: core's scheduler, the connector
 and its workers on CPU blocks, over a store in this process."""
 
+import asyncio
 import copy
 import tempfile
 from collections.abc import Callable, Iterator
@@ -11,6 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+import zmq
 
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import worker
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
@@ -19,6 +21,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (
     LOOKUP_MODE,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.stored_prefix import (
+    StoredPrefixClient,
 )
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
@@ -204,6 +209,7 @@ class Instance:
             vllm_config.cache_config.prefix_match_unit = HASH_BLOCK_SIZE
         vllm_config.parallel_config.tensor_parallel_size = tp_size
         vllm_config.parallel_config.world_size = tp_size
+        self.vllm_config = vllm_config
         self.workers = []
         self._kv_caches = []
         for rank in range(tp_size):
@@ -288,6 +294,14 @@ class Instance:
         )
         self.scheduler.add_request(request)
         return request
+
+    def stored_blocks(self, prompt: list[int]) -> int | None:
+        """What a router is told about `prompt`."""
+        client = StoredPrefixClient.from_config(self.vllm_config)
+        assert client is not None
+        hasher = get_request_block_hasher(self.hash_block_size, sha256)
+        request = Request("q", prompt[:-1], SamplingParams(), None, block_hasher=hasher)
+        return asyncio.run(client.num_blocks(request.block_hashes))
 
     def settle(self) -> None:
         while self.scheduler.connector.has_pending_push_work():
@@ -527,3 +541,76 @@ def test_selective_lease_takes_one_call(start, monkeypatch, store_cls):
     assert [call.args[1] for call in key_presence.call_args_list] == [LOOKUP_MODE]
     assert store.match_leases == ([True] if store_cls is SnapshotStore else [])
     assert store.loaded
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
+@pytest.mark.parametrize("window,partial_hits", [(False, True), (True, False)])
+def test_router_is_told_the_hit(start, tp_size, window, partial_hits):
+    """The answer is the hit the engine then finds, and asking leases nothing."""
+    store = SnapshotStore()
+    instance = start(store, tp_size=tp_size, window=window, partial_hits=partial_hits)
+    prompts = [_tokens(n) for n in (45, 90, 90, 150)] + [_tokens(60, seed=1)]
+    for prompt in prompts:
+        store.match_leases.clear()
+        told = instance.stored_blocks(prompt)
+        assert not any(store.match_leases)
+        assert told is not None
+        assert instance.run(prompt) == (0, told * instance.hash_block_size)
+    assert instance.stored_blocks(prompts[-2]) > 0
+    assert instance.stored_blocks([1, 2]) == 0
+
+
+@pytest.mark.parametrize("code", [-900, -902, -1010])
+def test_router_is_not_told_zero_on_failure(start, monkeypatch, code):
+    store = SnapshotStore()
+    instance = start(store)
+    instance.run(_tokens(45))
+    monkeypatch.setattr(store, "match_prefix_snapshot", lambda *_, **__: code)
+    assert instance.stored_blocks(_tokens(90)) is None
+
+
+def test_router_is_not_told_zero_without_snapshots(start):
+    instance = start(OldMasterStore())
+    instance.run(_tokens(45))
+    assert instance.stored_blocks(_tokens(90)) is None
+
+
+def test_router_queries_do_not_pile_up(monkeypatch):
+    """While rank 0 does not answer, at most a few queries reach it: the
+    engine's own lookups wait behind them."""
+    store_config = {
+        "kv_connector": "MooncakeStoreConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "prefix_snapshots": True,
+            "lookup_timeout_s": 0.1,
+            "lookup_rpc_port": 7,
+        },
+    }
+    vllm_config = create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"connectors": [store_config]},
+    )
+
+    async def ask(client: StoredPrefixClient) -> list[int | None]:
+        answers = []
+        for _ in range(5):
+            answers += await asyncio.gather(*(client.num_blocks([b"h"]) for _ in "ab"))
+        return answers
+
+    with (
+        tempfile.TemporaryDirectory(prefix="mc-", dir="/tmp") as rpc_dir,
+        zmq.Context() as ctx,
+        ctx.socket(zmq.ROUTER) as rank0,
+    ):
+        monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
+        client = StoredPrefixClient.from_config(vllm_config)
+        assert client is not None
+        rank0.bind(client._path)
+        assert asyncio.run(ask(client)) == [None] * 10
+        received = 0
+        while rank0.poll(100):
+            rank0.recv_multipart()
+            received += 1
+    assert received == worker.LOOKUP_BREAKER_FAILURE_THRESHOLD

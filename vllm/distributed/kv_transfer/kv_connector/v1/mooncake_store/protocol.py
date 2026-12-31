@@ -21,6 +21,13 @@ Wire format (REQ/REP over IPC):
         Response: [RESP_OK] followed by one byte per key (1 present, 0 not),
                   or [RESP_ERR]
 
+      msg_type == STORED_PREFIX_MSG: how much of a prompt the store can resume
+      from, for a router. Leases nothing
+          frame 1: hash_len, as above
+          frame 2: the prompt's block hashes, concatenated
+        Response: [RESP_OK] followed by the number of leading hashes covered
+                  (u32 big-endian), or [RESP_ERR]
+
       msg_type == RESET_MSG:
           (no payload frames)
         Response: [RESP_OK] or [RESP_ERR]
@@ -46,6 +53,7 @@ from vllm.v1.core.kv_cache_utils import BlockHash
 
 # Request message-type tags. Frame 0 of every request.
 PRESENCE_MSG: bytes = b"presence"
+STORED_PREFIX_MSG: bytes = b"stored_prefix"
 RESET_MSG: bytes = b"reset"
 
 # Presence modes: a lookup that leases what it finds, a probe that leases
@@ -108,3 +116,11 @@ def decode_presence(payload: bytes, num_keys: int) -> list[LookupResult]:
     if len(payload) != 1 + num_keys or payload[:1] != RESP_OK:
         raise ValueError("Invalid Mooncake presence response")
     return list(map(_PRESENCE.__getitem__, payload[1:]))
+
+
+def encode_stored_prefix(num_blocks: int) -> bytes:
+    return RESP_OK + num_blocks.to_bytes(4, byteorder="big")
+
+
+def decode_stored_prefix(payload: bytes) -> int | None:
+    return int.from_bytes(payload[1:], byteorder="big") if payload != RESP_ERR else None

@@ -72,6 +72,19 @@ def init_scale_out_state(
 
     from vllm.entrypoints.scale_out.token_in_token_out.serving import ServingTokens
 
+    state.stored_prefix_client = None
+    kv_transfer_config = engine_client.vllm_config.kv_transfer_config
+    if kv_transfer_config is not None and kv_transfer_config.has_connector(
+        "MooncakeStoreConnector"
+    ):
+        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.stored_prefix import (  # noqa: E501
+            StoredPrefixClient,
+        )
+
+        state.stored_prefix_client = StoredPrefixClient.from_config(
+            engine_client.vllm_config
+        )
+
     state.serving_tokens = ServingTokens(
         engine_client,
         state.openai_serving_models,
@@ -114,12 +127,14 @@ def register_scale_out_api_routers(
             )
             return JSONResponse(error.model_dump(), status_code=HTTPStatus.FORBIDDEN)
 
+        from .stored_prefix.api_router import router as stored_prefix_router
         from .token_in_token_out.api_router import router as token_router
 
         for route in (
             *render_render.routes,
             *derender_render.routes,
             *token_router.routes,
+            *stored_prefix_router.routes,
         ):
             if isinstance(route, APIRoute):
                 app.add_api_route(
@@ -135,8 +150,10 @@ def register_scale_out_api_routers(
     app.include_router(derender_render)
 
     if "generate" in supported_tasks:
+        from .stored_prefix.api_router import router as stored_prefix_router
         from .token_in_token_out.api_router import (
             attach_router as attach_disagg_router,
         )
 
         attach_disagg_router(app)
+        app.include_router(stored_prefix_router)
