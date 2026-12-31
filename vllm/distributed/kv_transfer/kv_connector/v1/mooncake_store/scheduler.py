@@ -176,12 +176,17 @@ class MooncakeStoreScheduler:
         self._kv_cache_manager: KVCacheManager | None = None
         self._num_workers = vllm_config.parallel_config.world_size
         self._next_store_job_id = 0
-        # store_job_id -> (referenced block ids, ranks yet to report completion,
-        # snapshots its states complete)
-        self._pinned_saves: dict[int, tuple[list[int], int, list[SnapshotCommit]]] = {}
-        # Snapshots every rank has stored, for the next step's metadata.
+        # store_job_id -> (referenced block ids, ranks yet to report completion)
+        self._pinned_saves: dict[int, tuple[list[int], int]] = {}
+        # store_job_id -> the snapshots its states complete, and those every rank
+        # has stored, for the next step's metadata.
+        self._saving_snapshots: dict[int, list[SnapshotCommit]] = {}
         self._saved_snapshots: list[SnapshotCommit] = []
-        self._prefix_snapshots = kvc_extra_config.get("prefix_snapshots", False)
+        # The workers exist by now, and rank 0 may have turned the option off.
+        self.prefix_snapshots = (
+            kvc_extra_config.get("prefix_snapshots", False)
+            and self.client.has_snapshots()
+        )
 
         # Per-request state
         # Save progress starts when a request is scheduled for compute.
@@ -345,17 +350,18 @@ class MooncakeStoreScheduler:
         meta.snapshot_commits, self._saved_snapshots = self._saved_snapshots, []
         return meta
 
-    def _snapshots(self, request: Request, req_meta: ReqMeta) -> list[SnapshotCommit]:
-        """The prefixes that become resumable once every rank has finished
+    def _track_snapshots(self, request: Request, req_meta: ReqMeta) -> None:
+        """Note the prefixes that become resumable once every rank has finished
         `req_meta`: those whose Mamba states it stores."""
-        if not self._prefix_snapshots:
-            return []
+        if not self.prefix_snapshots:
+            return
+        assert req_meta.store_job_id is not None
         ends = {
             put.num_tokens
             for put in req_meta.boundary_puts or []
             if put.group_id in self._boundary_state_group_ids
         }
-        return [
+        self._saving_snapshots[req_meta.store_job_id] = [
             SnapshotCommit(
                 req_meta.block_hashes[: end // self._hash_block_size],
                 end,
@@ -447,13 +453,12 @@ class MooncakeStoreScheduler:
             assert NULL_BLOCK_ID not in block_ids
             if not block_ids:
                 continue
-            snapshots = (
-                self._snapshots(self._unfinished_requests[req_meta.req_id], req_meta)
-                if req_meta.boundary_puts
-                else []
-            )
-            self._pinned_saves[store_job_id] = (block_ids, self._num_workers, snapshots)
+            self._pinned_saves[store_job_id] = (block_ids, self._num_workers)
             kv_cache_manager.touch_block_ids(block_ids)
+            if req_meta.boundary_puts:
+                self._track_snapshots(
+                    self._unfinished_requests[req_meta.req_id], req_meta
+                )
 
     def register_finished_lookahead_save(
         self,
@@ -566,14 +571,11 @@ class MooncakeStoreScheduler:
         assert request.request_id not in self._finished_partial_tail_metas
         store_job_id = self._next_store_job_id
         self._next_store_job_id += 1
-        self._pinned_saves[store_job_id] = (
-            pinned_block_ids,
-            self._num_workers,
-            self._snapshots(request, req_meta),
-        )
+        self._pinned_saves[store_job_id] = (pinned_block_ids, self._num_workers)
         kv_cache_manager.touch_block_ids(pinned_block_ids)
 
         req_meta.store_job_id = store_job_id
+        self._track_snapshots(request, req_meta)
         self._finished_partial_tail_metas[request.request_id] = req_meta
         tracker.has_pending_offload = True
         # The store job owns exact block refs, so request cleanup need not wait.
@@ -652,16 +654,16 @@ class MooncakeStoreScheduler:
             if pinned is None:
                 # The job referenced no blocks, so nothing was recorded for it.
                 continue
-            block_ids, remaining, snapshots = pinned
+            block_ids, remaining = pinned
             remaining -= count
             if remaining > 0:
-                self._pinned_saves[store_job_id] = (block_ids, remaining, snapshots)
+                self._pinned_saves[store_job_id] = (block_ids, remaining)
                 continue
             assert remaining == 0, (
                 f"store job {store_job_id} reported by too many ranks"
             )
             del self._pinned_saves[store_job_id]
-            self._saved_snapshots += snapshots
+            self._saved_snapshots += self._saving_snapshots.pop(store_job_id, ())
             # Tail-first, as elsewhere, so the shared prefix is evicted last.
             kv_cache_manager.free_block_ids(reversed(block_ids))
 

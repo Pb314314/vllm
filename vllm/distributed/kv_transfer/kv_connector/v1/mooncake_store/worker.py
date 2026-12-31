@@ -89,6 +89,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import
     RESET_MSG,
     RESP_ERR,
     RESP_OK,
+    SNAPSHOTS_MSG,
     STORED_PREFIX_MSG,
     decode_keys,
     decode_presence,
@@ -2979,12 +2980,13 @@ class MooncakeStoreWorker:
 class LookupKeyServer:
     """ZMQ server on worker rank 0 for the LookupKey admin channel.
 
-    Handles three request types, tagged at frame 0:
+    Handles four request types, tagged at frame 0:
     - `PRESENCE_MSG`: which store keys exist, one answer per key.
     - `STORED_PREFIX_MSG`: how much of a prompt a router may expect here.
     - `RESET_MSG`: drains the send thread queue, then runs
       `store.remove_all(force=True)`. Caller must have paused the
       scheduler first.
+    - `SNAPSHOTS_MSG`: whether the worker uses prefix snapshots.
     """
 
     def __init__(
@@ -3060,6 +3062,10 @@ class LookupKeyServer:
                     except Exception as e:
                         logger.error("Mooncake remove_all failed: %s", e)
                         self.socket.send(RESP_ERR)
+
+                elif msg_type == SNAPSHOTS_MSG:
+                    on = self.store_worker.snapshots is not None
+                    self.socket.send(RESP_OK if on else RESP_ERR)
 
                 else:
                     logger.warning(
@@ -3378,6 +3384,13 @@ class LookupKeyClient:
             for req_id in list(self._lookups) + list(self._leases):
                 self.discard(req_id)
         return success
+
+    def has_snapshots(self) -> bool:
+        """Whether worker rank 0 uses prefix snapshots. Raises `TimeoutError` if
+        it does not answer."""
+        deadline = time.monotonic() + RESET_TIMEOUT_S
+        resp = self.executor.submit(self._request, (SNAPSHOTS_MSG,), deadline)
+        return resp.result() == RESP_OK
 
     def close(self):
         for req_id in list(self._lookups) + list(self._leases):

@@ -21,7 +21,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
     MooncakeStoreWorkerMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (
+    LEASE_MODE,
     LOOKUP_MODE,
+    PROBE_MODE,
     RESP_ERR,
     encode_stored_prefix,
 )
@@ -239,6 +241,7 @@ class Instance:
             kv_cache_config=kv_cache_config,
             hash_block_size=self.hash_block_size,
         )
+        self.commits_sent = 0
 
     def step(self, ranks_saving: int | None = None) -> None:
         """One engine step. Only the first `ranks_saving` ranks report the saves
@@ -246,6 +249,7 @@ class Instance:
         output = self.scheduler.schedule()
         meta = output.kv_connector_metadata
         assert isinstance(meta, MooncakeStoreConnectorMetadata)
+        self.commits_sent += len(meta.snapshot_commits)
         saved: MooncakeStoreWorkerMetadata | None = None
         received: set[str] = set()
         for rank_worker in self.workers:
@@ -311,6 +315,7 @@ class Instance:
     def settle(self) -> None:
         while self.scheduler.connector.has_pending_push_work():
             self.step()
+        assert not self.scheduler.connector.connector_scheduler._saving_snapshots
 
     def close(self) -> None:
         self.scheduler.connector.connector_scheduler.client.close()
@@ -484,7 +489,7 @@ def test_falls_back_to_per_key_lookup(start, store_cls):
     assert instance.workers[0].snapshots is None
     instance.run(_tokens(45))
     assert instance.run(_tokens(90)) == (0, 44)
-    assert not getattr(store, "commit_codes", [])
+    assert not instance.commits_sent
 
 
 @pytest.mark.parametrize(
@@ -529,13 +534,20 @@ def test_master_that_refuses_at_start_is_used_later(start):
     assert instance.run(_tokens(90)) == (0, 44)
 
 
-@pytest.mark.parametrize("store_cls", [SnapshotStore, OldMasterStore])
-def test_selective_lease_takes_one_call(start, monkeypatch, store_cls):
+@pytest.mark.parametrize(
+    "store_cls, prefix_snapshots, modes",
+    [
+        (SnapshotStore, True, [LOOKUP_MODE]),
+        (OldMasterStore, True, [PROBE_MODE, LEASE_MODE]),
+        (SnapshotStore, False, [PROBE_MODE, LEASE_MODE]),
+    ],
+)
+def test_selective_lease(start, monkeypatch, store_cls, prefix_snapshots, modes):
     """A match leases what the hit loads, so no lease call follows it. Where
-    snapshots turned themselves off, the lookup leases what it finds."""
+    snapshots turned themselves off, lookups act as without the option."""
     monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
     store = store_cls()
-    instance = start(store)
+    instance = start(store, prefix_snapshots=prefix_snapshots)
     instance.run(_tokens(45))
     store.match_leases.clear()
     key_presence = MagicMock(wraps=instance.workers[0].key_presence)
@@ -543,8 +555,8 @@ def test_selective_lease_takes_one_call(start, monkeypatch, store_cls):
     assert instance.scheduler.reset_prefix_cache()
     instance.add(_tokens(90))
     instance.step()
-    assert [call.args[1] for call in key_presence.call_args_list] == [LOOKUP_MODE]
-    assert store.match_leases == ([True] if store_cls is SnapshotStore else [])
+    assert [call.args[1] for call in key_presence.call_args_list] == modes
+    assert store.match_leases == ([True] if modes == [LOOKUP_MODE] else [])
     assert store.loaded
 
 
