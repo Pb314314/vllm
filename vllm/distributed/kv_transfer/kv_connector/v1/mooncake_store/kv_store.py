@@ -34,15 +34,19 @@ class MooncakeKVStore(StoreLoadBackend):
     together.
     """
 
-    def __init__(self, vllm_config: VllmConfig, client: LookupKeyClient):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        client: LookupKeyClient,
+        prefix_snapshots: bool = False,
+    ):
         assert vllm_config.kv_transfer_config is not None
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         self._client = client
         self._non_block = extra_config.get("lookup_async", False)
         self._lookup_mode = (
             PROBE_MODE
-            if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE
-            and not extra_config.get("prefix_snapshots", False)
+            if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE and not prefix_snapshots
             else LOOKUP_MODE
         )
         self._loads: list[StoreLoadJob] = []
