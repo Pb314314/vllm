@@ -91,6 +91,7 @@ class SnapshotStore(PerKeyStore):
         self.snapshots: dict[str, tuple[str, list[str], list[str], bool]] = {}
         self.commit_codes: list[int] = []
         self.match_leases: list[bool] = []
+        self.looked_up: set[str] = set()
 
     def _readable(self, snapshot_id: str) -> bool:
         """Whether the KV of the snapshot's chain is here."""
@@ -117,6 +118,8 @@ class SnapshotStore(PerKeyStore):
     def match_prefix_snapshot(self, ids, id_size, lease=True):
         self.match_leases.append(lease)
         candidates = [ids[i : i + id_size] for i in range(0, len(ids), id_size)]
+        if lease:
+            self.looked_up.update(candidates)
         for i in range(len(candidates) - 1, -1, -1):
             if (
                 (snapshot := self.snapshots.get(candidates[i])) is not None
@@ -419,18 +422,22 @@ def test_commit_waits_for_every_rank(start):
 
 def test_a_gap_the_gpu_covers_costs_one_hit(start):
     """The Store lost blocks that the GPU still has, so nothing past them is
-    found. The save of that request stores them again."""
+    found. The save of that request stores them again. The lookup leaves out
+    what the GPU has, or the master would lease it for nothing."""
     store = SnapshotStore()
     instance = start(store)
     instance.run(_tokens(45))
     instance.run(_tokens(90))
     # The GPU cache holds only the start of the prefix.
     instance.run(_tokens(45))
-    (root,) = (s for s in store.snapshots.values() if not s[0])
-    gap = root[1][0]
+    (root,) = (i for i, s in store.snapshots.items() if not s[0])
+    gap = store.snapshots[root][1][0]
     store.objects.remove(gap)
+    assert root in store.looked_up
+    store.looked_up.clear()
 
     assert instance.run(_tokens(150), reset=False) == (44, 0)
+    assert store.looked_up and root not in store.looked_up
     assert gap in store.objects
     assert not any(store.commit_codes)
     assert instance.run(_tokens(200)) == (0, 148)
