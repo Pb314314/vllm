@@ -807,6 +807,21 @@ def test_load_can_end_before_its_last_hash_is_known():
     assert not cache.tips
 
 
+@pytest.mark.parametrize("layout", ["mamba", "swa", "swa+dflash"])
+def test_cache_is_used_again_after_a_reset(layout: str):
+    """No KV is left, but where prompts part is still known. So the first request
+    saves the shared prefix again, and the second one hits it."""
+    scheduler = _scheduler(layout, 32)
+    for _ in range(2):
+        for i in range(6):
+            _run(scheduler, _request(SYSTEM + [i] * 40, 20))
+        assert scheduler.reset_prefix_cache()
+        check_cache(_cache(scheduler), quiescent=True)
+        assert not _hit(scheduler, SYSTEM + [0] * 40)
+    _run(scheduler, _request(SYSTEM + [0] * 40, 20))
+    assert _hit(scheduler, SYSTEM + [1] * 40) == len(SYSTEM)
+
+
 def test_reset_clears_both_pools_or_neither():
     scheduler, kv_pool, _ = _split_pools()
     node = _turn(scheduler, [1] * (BS + 1))

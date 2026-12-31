@@ -202,7 +202,7 @@ class SnapshotCache:
         # States that running requests keep allocated for others.
         self.held_states: dict[Request, list[KVCacheBlock]] = {}
         # Where prompts part, by the key of the shared prefix. The one used last is
-        # at the end. They outlive their snapshots.
+        # at the end. They hold no KV, so they outlive their snapshots and a reset.
         self.forks: OrderedDict[BlockHash, int] = OrderedDict()
 
     def connect(self, pools: Sequence[BlockPool]) -> None:

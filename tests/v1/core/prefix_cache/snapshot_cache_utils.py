@@ -61,12 +61,13 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         holds[id(block)] += 1
         assert block.block_hash
         assert block.ref_cnt or (pool, block_id) in cache.eviction
+    for node in (tree.root, *tree.nodes.values()):
+        assert all(tree.nodes[child].parent is node for child in node.children)
     for key, node in tree.nodes.items():
         parent = node.parent
         assert node.alive and node.key == key and node.pins == pins[node]
         assert parent is not None and parent.alive and key in parent.children
         assert parent.position < node.position and node.position % layout.alignment == 0
-        assert all(tree.nodes[child].parent is node for child in node.children)
         # One that is not queued frees nothing before a neighbor goes, which queues it:
         # its children, or forks above, need each of its states, too.
         users = [tree.nodes[child] for child in node.children]
