@@ -25,6 +25,10 @@ Wire format (REQ/REP over IPC):
           (no payload frames)
         Response: [RESP_OK] or [RESP_ERR]
 
+      msg_type == SNAPSHOTS_MSG: whether worker rank 0 uses prefix snapshots.
+          (no payload frames)
+        Response: [RESP_OK] if it does, else [RESP_ERR]
+
 The first frame of every request is a named bytes tag (not a numeric
 sentinel that aliases the data field) so the protocol stays
 self-describing and extensible: adding new admin commands requires
@@ -47,6 +51,7 @@ from vllm.v1.core.kv_cache_utils import BlockHash
 # Request message-type tags. Frame 0 of every request.
 PRESENCE_MSG: bytes = b"presence"
 RESET_MSG: bytes = b"reset"
+SNAPSHOTS_MSG: bytes = b"snapshots"
 
 # Presence modes: a lookup that leases what it finds, a probe that leases
 # nothing, and a lease of keys about to be loaded.
