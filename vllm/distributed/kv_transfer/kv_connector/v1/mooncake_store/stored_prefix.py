@@ -26,18 +26,25 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 
 
 class StoredPrefixClient:
-    """Asks worker rank 0, past the engine core: a query neither waits for a
-    step nor holds one up. Rank 0 answers the engine's own lookups on the same
-    thread, so each API server sends one query at a time and stops for a while
-    after several in a row fail."""
+    """Asks worker rank 0, past the engine core: a query does not wait for a
+    step. Rank 0 answers the engine's own lookups on the same thread, so each
+    API server sends one query at a time and stops for a while after several in
+    a row fail."""
 
     def __init__(self, vllm_config: VllmConfig):
         assert vllm_config.kv_transfer_config is not None
-        self._path = get_zmq_rpc_path_lookup(vllm_config)
         self._timeout_s = vllm_config.kv_transfer_config.get_from_extra_config(
             "lookup_timeout_s", 1.0
         )
         self._ctx = zmq.asyncio.Context()
+        # Kept for all queries: rank 0 would serve new connections before the
+        # engine's.
+        self._socket = self._ctx.socket(zmq.REQ)
+        self._socket.setsockopt(zmq.LINGER, 0)
+        # Allow a new request after a timeout and discard late replies to it.
+        self._socket.setsockopt(zmq.REQ_RELAXED, 1)
+        self._socket.setsockopt(zmq.REQ_CORRELATE, 1)
+        self._socket.connect(get_zmq_rpc_path_lookup(vllm_config))
         self._one_at_a_time = asyncio.Lock()
         self._breaker = CircuitBreaker(
             "Mooncake stored-prefix query",
@@ -89,16 +96,18 @@ class StoredPrefixClient:
 
     async def _request(self, frames: tuple[bytes, ...]) -> tuple[int, int] | None:
         answer = None
-        # A socket per query: a REQ socket is of no use after a timeout.
-        with self._ctx.socket(zmq.REQ) as socket:
-            socket.setsockopt(zmq.LINGER, 0)
-            socket.connect(self._path)
-            with contextlib.suppress(TimeoutError):
-                async with asyncio.timeout(self._timeout_s):
-                    await socket.send_multipart(frames)
-                    answer = decode_stored_prefix(await socket.recv())
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(self._timeout_s):
+                await self._socket.send_multipart(frames)
+                answer = decode_stored_prefix(await self._receive())
         if answer is None:
             self._breaker.record_failure()
         else:
             self._breaker.record_success()
         return answer
+
+    async def _receive(self) -> bytes:
+        while True:
+            # REQ_CORRELATE can discard a late reply after POLLIN.
+            with contextlib.suppress(zmq.Again):
+                return await self._socket.recv()
