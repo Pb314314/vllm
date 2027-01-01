@@ -90,10 +90,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import
     RESP_ERR,
     RESP_OK,
     SNAPSHOTS_MSG,
+    STORED_PREFIX_MSG,
     decode_keys,
     decode_presence,
     encode_keys,
     encode_presence,
+    encode_stored_prefix,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.snapshots import (
     PrefixSnapshots,
@@ -2978,8 +2980,9 @@ class MooncakeStoreWorker:
 class LookupKeyServer:
     """ZMQ server on worker rank 0 for the LookupKey admin channel.
 
-    Handles three request types, tagged at frame 0:
+    Handles four request types, tagged at frame 0:
     - `PRESENCE_MSG`: which store keys exist, one answer per key.
+    - `STORED_PREFIX_MSG`: how much of a prompt a router may expect here.
     - `RESET_MSG`: drains the send thread queue, then runs
       `store.remove_all(force=True)`. Caller must have paused the
       scheduler first.
@@ -3028,6 +3031,21 @@ class LookupKeyServer:
                         )
                     except Exception:
                         logger.exception("Mooncake prefix lookup failed")
+                        self.socket.send(RESP_ERR)
+
+                elif msg_type == STORED_PREFIX_MSG:
+                    try:
+                        snapshots = self.store_worker.snapshots
+                        if snapshots is None:
+                            raise RuntimeError("prefix snapshots are off")
+                        hash_len = int.from_bytes(all_frames[1], byteorder="big")
+                        unit = self.store_worker.hash_block_size
+                        num_blocks = snapshots.stored_blocks(
+                            BlobBlockHashes(all_frames[2].buffer, hash_len), unit
+                        )
+                        self.socket.send(encode_stored_prefix(num_blocks, unit))
+                    except Exception as e:
+                        logger.error_once("Stored-prefix queries fail: %s", repr(e))
                         self.socket.send(RESP_ERR)
 
                 elif msg_type == RESET_MSG:

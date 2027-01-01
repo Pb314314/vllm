@@ -3,14 +3,19 @@
 """Prefix snapshots of MooncakeStoreConnector: core's scheduler, the connector
 and its workers on CPU blocks, over a store in this process."""
 
+import asyncio
 import copy
+import gc
 import tempfile
+import threading
 from collections.abc import Callable, Iterator
 from itertools import count
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+import zmq
+import zmq.asyncio
 
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import worker
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
@@ -21,6 +26,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import
     LEASE_MODE,
     LOOKUP_MODE,
     PROBE_MODE,
+    RESP_ERR,
+    encode_stored_prefix,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.stored_prefix import (
+    StoredPrefixClient,
 )
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
@@ -211,6 +221,7 @@ class Instance:
             vllm_config.cache_config.prefix_match_unit = HASH_BLOCK_SIZE
         vllm_config.parallel_config.tensor_parallel_size = tp_size
         vllm_config.parallel_config.world_size = tp_size
+        self.vllm_config = vllm_config
         self.workers = []
         self._kv_caches = []
         for rank in range(tp_size):
@@ -299,6 +310,19 @@ class Instance:
         )
         self.scheduler.add_request(request)
         return request
+
+    def ask(self, prompt: list[int], unit: int) -> tuple[int, int] | None:
+        """What a router that hashes `unit` tokens at a time is told: how many
+        blocks of `prompt` are stored, and the engine's hash block size."""
+        client = StoredPrefixClient.from_config(self.vllm_config)
+        assert client is not None
+        hasher = get_request_block_hasher(unit, sha256)
+        request = Request("q", prompt[:-1], SamplingParams(), None, block_hasher=hasher)
+        return asyncio.run(client.ask(request.block_hashes))
+
+    def stored_blocks(self, prompt: list[int]) -> int | None:
+        answer = self.ask(prompt, self.hash_block_size)
+        return answer and answer[0]
 
     def settle(self) -> None:
         while self.scheduler.connector.has_pending_push_work():
@@ -577,3 +601,212 @@ def test_selective_lease(start, monkeypatch, store_cls, prefix_snapshots, modes)
     assert [call.args[1] for call in key_presence.call_args_list] == modes
     assert store.match_leases == ([True] if modes == [LOOKUP_MODE] else [])
     assert store.loaded
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
+@pytest.mark.parametrize("window,partial_hits", [(False, True), (True, False)])
+def test_router_is_told_the_hit(start, tp_size, window, partial_hits):
+    """The answer is the hit the engine then finds, and asking leases nothing."""
+    store = SnapshotStore()
+    instance = start(store, tp_size=tp_size, window=window, partial_hits=partial_hits)
+    prompts = [_tokens(n) for n in (45, 90, 90, 150)] + [_tokens(60, seed=1)]
+    for prompt in prompts:
+        store.match_leases.clear()
+        told = instance.stored_blocks(prompt)
+        assert not any(store.match_leases)
+        assert told is not None
+        assert instance.run(prompt) == (0, told * instance.hash_block_size)
+    assert instance.stored_blocks(prompts[-2]) > 0
+    assert instance.stored_blocks([1, 2]) == 0
+
+
+@pytest.mark.parametrize("code", [-900, -902, -1010])
+def test_router_is_not_told_zero_on_failure(start, monkeypatch, code):
+    store = SnapshotStore()
+    instance = start(store)
+    instance.run(_tokens(45))
+    monkeypatch.setattr(store, "match_prefix_snapshot", lambda *_, **__: code)
+    assert instance.stored_blocks(_tokens(90)) is None
+
+
+@pytest.mark.parametrize("partial_hits", [False, True])
+def test_router_learns_the_hash_block_size(start, partial_hits):
+    """Hashes of another block size match nothing, so the answer names the
+    engine's: a router can tell that from a prompt that is not stored."""
+    instance = start(SnapshotStore(), partial_hits=partial_hits)
+    prompt = _tokens(90)
+    instance.run(prompt)
+    unit = instance.hash_block_size
+    num_blocks, told = instance.ask(prompt, unit)
+    assert num_blocks > 0 and told == unit
+    assert instance.ask(prompt, unit // 2) == (0, unit)
+    assert instance.ask([1], unit) == (0, unit)  # no hash at all
+
+
+def test_router_is_not_told_zero_without_snapshots(start):
+    instance = start(OldMasterStore())
+    instance.run(_tokens(45))
+    assert instance.stored_blocks(_tokens(90)) is None
+
+
+@pytest.fixture
+def router_clients(monkeypatch) -> Iterator[list[StoredPrefixClient]]:
+    store_config = {
+        "kv_connector": "MooncakeStoreConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "prefix_snapshots": True,
+            "lookup_timeout_s": 0.1,
+            "lookup_rpc_port": 7,
+        },
+    }
+    vllm_config = create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"connectors": [store_config]},
+    )
+    with tempfile.TemporaryDirectory(prefix="mc-", dir="/tmp") as rpc_dir:
+        monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
+        clients = [StoredPrefixClient.from_config(vllm_config) for _ in range(8)]
+        assert None not in clients
+        yield clients
+
+
+def _endpoint(client: StoredPrefixClient) -> str:
+    return client._socket.getsockopt_string(zmq.LAST_ENDPOINT)
+
+
+@pytest.mark.parametrize("reply", [None, RESP_ERR])
+def test_router_queries_do_not_pile_up(router_clients, reply):
+    """While rank 0 is silent or the store fails, few queries reach rank 0: the
+    engine's own lookups wait behind them."""
+    client = router_clients[0]
+    received = []
+
+    async def ask() -> list[tuple[int, int] | None]:
+        rank0 = zmq.asyncio.Context.instance().socket(zmq.ROUTER)
+        rank0.bind(_endpoint(client))
+
+        async def answer() -> None:
+            while True:
+                peer, request_id, *frames = await rank0.recv_multipart()
+                received.append(frames)
+                if reply is not None:
+                    await rank0.send_multipart([peer, request_id, b"", reply])
+
+        server = asyncio.create_task(answer())
+        answers = []
+        for _ in range(5):
+            answers += await asyncio.gather(*(client.ask([b"h"]) for _ in "ab"))
+        server.cancel()
+        rank0.close(linger=0)
+        return answers
+
+    assert asyncio.run(ask()) == [None] * 10
+    assert len(received) == worker.LOOKUP_BREAKER_FAILURE_THRESHOLD
+
+
+def test_busy_router_client_keeps_asking(router_clients):
+    """Queries that expire behind others do not count against rank 0."""
+    client = router_clients[0]
+    client._timeout_s = 0.3
+
+    async def ask() -> list[tuple[int, int] | None]:
+        rank0 = zmq.asyncio.Context.instance().socket(zmq.REP)
+        rank0.bind(_endpoint(client))
+
+        async def answer_slowly() -> None:
+            while True:
+                await rank0.recv_multipart()
+                await asyncio.sleep(0.15)
+                await rank0.send(encode_stored_prefix(1, 16))
+
+        server = asyncio.create_task(answer_slowly())
+        queries = []
+        for _ in range(12):
+            queries.append(asyncio.create_task(client.ask([b"h"])))
+            await asyncio.sleep(0.08)
+        answers = await asyncio.gather(*queries)
+        answers.append(await client.ask([b"h"]))
+        server.cancel()
+        rank0.close(linger=0)
+        return answers
+
+    *burst, last = asyncio.run(ask())
+    assert None in burst
+    assert last == (1, 16)
+
+
+def test_late_reply_is_not_the_answer_to_the_next_query(router_clients):
+    client = router_clients[0]
+    client._timeout_s = 0.3
+
+    async def ask() -> list[tuple[int, int] | None]:
+        rank0 = zmq.asyncio.Context.instance().socket(zmq.REP)
+        rank0.bind(_endpoint(client))
+
+        async def answer() -> None:
+            for delay in (0, 0.4, 0):
+                *_, hashes = await rank0.recv_multipart()
+                await asyncio.sleep(delay)
+                await rank0.send(encode_stored_prefix(len(hashes), 16))
+
+        server = asyncio.create_task(answer())
+        answers = [await client.ask([b"h"] * n) for n in (1, 2, 3)]
+        await server
+        rank0.close(linger=0)
+        return answers
+
+    assert asyncio.run(ask()) == [(1, 16), None, (3, 16)]
+
+
+def test_collecting_a_client_does_not_hang(router_clients):
+    """The server's app, a reference cycle, is collected at shutdown."""
+    cycle = [router_clients.pop()]
+    cycle.append(cycle)
+    del cycle
+    collector = threading.Thread(target=gc.collect, daemon=True)
+    collector.start()
+    collector.join(timeout=10)
+    assert not collector.is_alive()
+
+
+def test_router_queries_do_not_starve_the_engine(router_clients):
+    """With several busy API servers, a lookup of the engine waits behind about
+    one query of each."""
+    served = 0
+
+    async def ask() -> list[int]:
+        rank0 = zmq.asyncio.Context.instance().socket(zmq.REP)
+        rank0.bind(_endpoint(router_clients[0]))
+        engine = zmq.asyncio.Context.instance().socket(zmq.REQ)
+        engine.connect(_endpoint(router_clients[0]))
+
+        async def answer() -> None:
+            nonlocal served
+            while True:
+                await rank0.recv_multipart()
+                await asyncio.sleep(0.001)
+                await rank0.send(encode_stored_prefix(1, 16))
+                served += 1
+
+        async def query(client: StoredPrefixClient) -> None:
+            while True:
+                await client.ask([b"h"])
+
+        tasks = [asyncio.create_task(answer())]
+        tasks += [asyncio.create_task(query(client)) for client in router_clients]
+        ahead = []
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+            before = served
+            await engine.send(b"lookup")
+            await asyncio.wait_for(engine.recv(), timeout=5)
+            ahead.append(served - before)
+        for task in tasks:
+            task.cancel()
+        rank0.close(linger=0)
+        engine.close(linger=0)
+        return ahead
+
+    assert max(asyncio.run(ask())) <= 3 * len(router_clients)

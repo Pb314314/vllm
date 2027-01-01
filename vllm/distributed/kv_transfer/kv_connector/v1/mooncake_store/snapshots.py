@@ -23,6 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     SnapshotCommit,
 )
 from vllm.logger import init_logger
+from vllm.v1.core.kv_cache_utils import BlockHash
 
 logger = init_logger(__name__)
 
@@ -95,6 +96,15 @@ class PrefixSnapshots:
         if count < 0:
             raise RuntimeError(f"Mooncake snapshot match failed: {count}")
         return lengths[count - 1] if count else 0
+
+    def stored_blocks(
+        self, block_hashes: Sequence[BlockHash], hash_block_size: int
+    ) -> int:
+        """How many of a prompt's `block_hashes` the store can resume from.
+        Leases nothing; raises as `match`."""
+        lengths = self._rules.hit_lengths(len(block_hashes) * hash_block_size)
+        keys = KVKeys((), (), (), block_hashes, hash_block_size, lengths)
+        return self.match(keys, lease=False) // hash_block_size
 
     def submit(self, commits: list[SnapshotCommit]) -> None:
         self._committer.submit(self._commit_all, commits)

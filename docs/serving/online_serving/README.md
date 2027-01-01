@@ -160,6 +160,8 @@ Scale-out APIs are disabled by default on `vllm serve`. Set `--enable-scale-out`
 - [Generate API](token_in_token_out.md) (`/inference/v1/generate`)
     - Generate completions from token IDs, optionally with detokenized text (`output_mode`)
 - `/inference/v1/abort_requests` - Abort in-flight requests (registered wherever `/inference/v1/generate` is)
+- [Stored prefix](token_in_token_out.md#asking-how-much-of-a-prompt-the-kv-store-holds) (`/inference/v1/stored_prefix`)
+    - Tell a router how much of a prompt a shared KV store holds
 - `/abort_requests` - Unauthenticated alias of `/inference/v1/abort_requests` (`--tokens-only` only)
 
 ### Renderer APIs

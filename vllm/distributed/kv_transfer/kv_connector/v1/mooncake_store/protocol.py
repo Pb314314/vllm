@@ -21,6 +21,14 @@ Wire format (REQ/REP over IPC):
         Response: [RESP_OK] followed by one byte per key (1 present, 0 not),
                   or [RESP_ERR]
 
+      msg_type == STORED_PREFIX_MSG: how much of a prompt the store can resume
+      from, for a router. Leases nothing
+          frame 1: hash_len, as above
+          frame 2: the prompt's block hashes, concatenated
+        Response: [RESP_OK] followed by the number of leading hashes covered
+                  and the engine's hash block size (u32 big-endian each), or
+                  [RESP_ERR]
+
       msg_type == RESET_MSG:
           (no payload frames)
         Response: [RESP_OK] or [RESP_ERR]
@@ -38,6 +46,7 @@ Mirrors the named-tag convention used by the NIXL connector (see
 `vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py`).
 """
 
+import struct
 from collections.abc import Sequence
 
 import msgspec
@@ -50,6 +59,7 @@ from vllm.v1.core.kv_cache_utils import BlockHash
 
 # Request message-type tags. Frame 0 of every request.
 PRESENCE_MSG: bytes = b"presence"
+STORED_PREFIX_MSG: bytes = b"stored_prefix"
 RESET_MSG: bytes = b"reset"
 SNAPSHOTS_MSG: bytes = b"snapshots"
 
@@ -113,3 +123,12 @@ def decode_presence(payload: bytes, num_keys: int) -> list[LookupResult]:
     if len(payload) != 1 + num_keys or payload[:1] != RESP_OK:
         raise ValueError("Invalid Mooncake presence response")
     return list(map(_PRESENCE.__getitem__, payload[1:]))
+
+
+def encode_stored_prefix(num_blocks: int, hash_block_size: int) -> bytes:
+    return RESP_OK + struct.pack(">II", num_blocks, hash_block_size)
+
+
+def decode_stored_prefix(payload: bytes) -> tuple[int, int] | None:
+    """The number of blocks and the hash block size."""
+    return struct.unpack(">II", payload[1:]) if payload != RESP_ERR else None

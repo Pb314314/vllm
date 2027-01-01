@@ -2055,7 +2055,11 @@ async fn scale_out_abort_requests_finishes_generate_stream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn unimplemented_scale_out_routes_follow_scale_out_gate() {
-    const ROUTES: [&str; 2] = ["/v1/chat/completions/derender", "/v1/completions/derender"];
+    const ROUTES: [&str; 3] = [
+        "/v1/chat/completions/derender",
+        "/v1/completions/derender",
+        "/inference/v1/stored_prefix",
+    ];
     let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
         b"engine-scale-out-unimplemented",
         default_stream_output_specs(),

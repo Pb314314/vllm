@@ -45,8 +45,11 @@ const SCALE_OUT_DISABLED_MESSAGE: &str =
 
 /// Scale-out routes that Python registers together with
 /// `/inference/v1/generate` but the Rust frontend does not implement yet.
-const UNIMPLEMENTED_SCALE_OUT_ROUTES: &[&str] =
-    &["/v1/chat/completions/derender", "/v1/completions/derender"];
+const UNIMPLEMENTED_SCALE_OUT_ROUTES: &[&str] = &[
+    "/v1/chat/completions/derender",
+    "/v1/completions/derender",
+    "/inference/v1/stored_prefix",
+];
 
 async fn disabled_scale_out() -> (StatusCode, Json<ErrorResponse>) {
     (
