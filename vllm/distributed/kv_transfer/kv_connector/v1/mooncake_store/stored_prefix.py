@@ -36,10 +36,10 @@ class StoredPrefixClient:
         self._timeout_s = vllm_config.kv_transfer_config.get_from_extra_config(
             "lookup_timeout_s", 1.0
         )
-        self._ctx = zmq.asyncio.Context()
         # Kept for all queries: rank 0 would serve new connections before the
-        # engine's.
-        self._socket = self._ctx.socket(zmq.REQ)
+        # engine's. In the shared context: the garbage collector can finalize a
+        # private one before its socket, and then waits for the socket forever.
+        self._socket = zmq.asyncio.Context.instance().socket(zmq.REQ)
         self._socket.setsockopt(zmq.LINGER, 0)
         # Allow a new request after a timeout and discard late replies to it.
         self._socket.setsockopt(zmq.REQ_RELAXED, 1)
