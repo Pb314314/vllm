@@ -5,7 +5,9 @@ and its workers on CPU blocks, over a store in this process."""
 
 import asyncio
 import copy
+import gc
 import tempfile
+import threading
 from collections.abc import Callable, Iterator
 from itertools import count
 from unittest.mock import MagicMock
@@ -687,10 +689,10 @@ def test_router_queries_do_not_pile_up(router_clients, reply):
 
         async def answer() -> None:
             while True:
-                peer, *frames = await rank0.recv_multipart()
+                peer, request_id, *frames = await rank0.recv_multipart()
                 received.append(frames)
                 if reply is not None:
-                    await rank0.send_multipart([peer, b"", reply])
+                    await rank0.send_multipart([peer, request_id, b"", reply])
 
         server = asyncio.create_task(answer())
         answers = []
@@ -756,6 +758,17 @@ def test_late_reply_is_not_the_answer_to_the_next_query(router_clients):
         return answers
 
     assert asyncio.run(ask()) == [(1, 16), None, (3, 16)]
+
+
+def test_collecting_a_client_does_not_hang(router_clients):
+    """The server's app, a reference cycle, is collected at shutdown."""
+    cycle = [router_clients.pop()]
+    cycle.append(cycle)
+    del cycle
+    collector = threading.Thread(target=gc.collect, daemon=True)
+    collector.start()
+    collector.join(timeout=10)
+    assert not collector.is_alive()
 
 
 def test_router_queries_do_not_starve_the_engine(router_clients):
