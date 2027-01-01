@@ -64,6 +64,7 @@ from vllm.v1.engine import (
     EngineHealthState,
     KVCacheGroupMetadata,
     PauseMode,
+    PrefixHashConfig,
 )
 from vllm.v1.engine.admission_control import SharedAdmissionStats
 from vllm.v1.engine.core_client import EngineCoreClient
@@ -443,6 +444,9 @@ class AsyncLLM(EngineClient):
 
     def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         return self.engine_core.get_kv_cache_group_metadata()
+
+    def get_prefix_hash_config(self) -> PrefixHashConfig | None:
+        return self.engine_core.get_prefix_hash_config()
 
     async def add_request(
         self,

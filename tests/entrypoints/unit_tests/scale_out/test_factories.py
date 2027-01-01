@@ -31,8 +31,14 @@ RENDER_PATHS = {
 GENERATE_PATH = "/inference/v1/generate"
 ABORT_PATH = "/inference/v1/abort_requests"
 STORED_PREFIX_PATH = "/inference/v1/stored_prefix"
+HASH_CONFIG_PATH = "/inference/v1/prefix_hash_config"
 UNAUTHENTICATED_ABORT_PATH = "/abort_requests"
-SCALE_OUT_PATHS = RENDER_PATHS | {GENERATE_PATH, ABORT_PATH, STORED_PREFIX_PATH}
+SCALE_OUT_PATHS = RENDER_PATHS | {
+    GENERATE_PATH,
+    ABORT_PATH,
+    STORED_PREFIX_PATH,
+    HASH_CONFIG_PATH,
+}
 
 
 def registered_paths(
@@ -60,7 +66,8 @@ def test_disabled_scale_out_routes_explain_opt_in_without_parsing(path, authoriz
     app.add_middleware(AuthenticationMiddleware, tokens=["secret"])
     headers = {"Authorization": "Bearer secret"} if authorized else {}
     client = TestClient(app)
-    response = client.post(path, content="not JSON", headers=headers)
+    method = "GET" if path == HASH_CONFIG_PATH else "POST"
+    response = client.request(method, path, content="not JSON", headers=headers)
 
     assert response.status_code == (403 if authorized else 401)
     if authorized:

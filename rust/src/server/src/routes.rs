@@ -29,7 +29,7 @@ use axum::Router;
 use axum::extract::{MatchedPath, Request};
 use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::{from_fn, from_fn_with_state};
-use axum::routing::{MethodRouter, get, post};
+use axum::routing::{MethodRouter, any, get, post};
 use tower::ServiceExt as _;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
@@ -49,6 +49,7 @@ const UNIMPLEMENTED_SCALE_OUT_ROUTES: &[&str] = &[
     "/v1/chat/completions/derender",
     "/v1/completions/derender",
     "/inference/v1/stored_prefix",
+    "/inference/v1/prefix_hash_config",
 ];
 
 async fn disabled_scale_out() -> (StatusCode, Json<ErrorResponse>) {
@@ -224,7 +225,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         }
         // TODO: implement the remaining scale-out routes.
         for path in UNIMPLEMENTED_SCALE_OUT_ROUTES {
-            router = router.route(path, post(not_supported));
+            router = router.route(path, any(not_supported));
         }
     } else {
         info!("{SCALE_OUT_DISABLED_MESSAGE}");
@@ -232,7 +233,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
             router = router.route(path, post(disabled_scale_out));
         }
         for path in UNIMPLEMENTED_SCALE_OUT_ROUTES {
-            router = router.route(path, post(disabled_scale_out));
+            router = router.route(path, any(disabled_scale_out));
         }
     }
 

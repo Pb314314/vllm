@@ -296,6 +296,44 @@ curl -X POST http://localhost:8000/inference/v1/stored_prefix \
 
 The answer is a hint. Asking keeps nothing from being evicted, and the engine looks the prompt up again when the request arrives. An answer can take up to twice the connector's `lookup_timeout_s`, so set your own deadline.
 
+### Computing the block hashes
+
+`GET /inference/v1/prefix_hash_config` returns what the engine hashes with, or a 404 if it hashes no blocks:
+
+```json
+{"hash_algo": "sha256", "hash_block_size": 64, "none_hash": "066b1e89...", "num_lookahead_tokens": 0}
+```
+
+`none_hash`, the parent of the first block, is `null` if it is not vLLM's public default, as with `PYTHONHASHSEED` set: a seed could be found from it. Then run the router with the same `PYTHONHASHSEED`; another seed gives hashes that match nothing. With `xxhash` algorithms and no seed, only the engine can compute its hashes.
+
+A Python router can hash a text prompt with the engine's own code, where `config` is that answer, `token_ids` the prompt and `cache_salt` that of the request, or `None`:
+
+```python
+import os
+
+from vllm import SamplingParams
+from vllm.utils.hashing import get_hash_fn_by_name
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.request import Request
+
+if (config["none_hash"] is None) != ("PYTHONHASHSEED" in os.environ):
+    raise RuntimeError("PYTHONHASHSEED must be as on the engine")
+hash_fn = get_hash_fn_by_name(config["hash_algo"])
+init_none_hash(hash_fn)
+hasher = get_request_block_hasher(
+    config["hash_block_size"], hash_fn, config["num_lookahead_tokens"]
+)
+
+request = Request(
+    "", token_ids, SamplingParams(), None, cache_salt=cache_salt, block_hasher=hasher
+)
+# The last token is always computed.
+num_blocks = (len(token_ids) - 1) // config["hash_block_size"]
+block_hashes = [h.hex() for h in request.block_hashes[:num_blocks]]
+```
+
+Routers in other languages can use `--prefix-caching-hash-algo sha256_cbor` and check themselves against `rust/src/engine-core-client/src/tests/prompt_block_hash_vectors.json`, which also has LoRA adapters. LoRA adapters and multimodal inputs change the hashes, which this example leaves out: do not use it for such requests.
+
 ## Rust frontend with a remote generation worker
 
 Set `--remote-generation-url` to the worker’s gRPC address. This requires `--max-model-len` to be the worker’s effective context limit in tokens. Use the same model on both sides. The frontend and worker can use different `--served-model-name` aliases for that model.
