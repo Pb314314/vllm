@@ -55,6 +55,7 @@ from vllm.benchmarks.lib.endpoint_request_func import (
     async_request_profile,
 )
 from vllm.benchmarks.lib.ready_checker import wait_for_endpoint
+from vllm.benchmarks.lib.skip_forward import SkipForward
 from vllm.benchmarks.lib.utils import (
     compute_tpot,
     convert_to_pytorch_benchmark_format,
@@ -917,6 +918,7 @@ async def benchmark(
     self_timed: bool = False,
     probe_request_rate: float = 0.0,
     cache_fill_requests: list[SampleRequest] | None = None,
+    skip_forward: SkipForward | None = None,
 ):
     try:
         request_func = ASYNC_REQUEST_FUNCS[endpoint_type]
@@ -1125,26 +1127,33 @@ async def benchmark(
     cache_fill_stats: dict[str, float] = {}
     if cache_fill_requests:
         print(f"Filling the prefix cache with {len(cache_fill_requests)} prompts...")
-        fill_start_time = time.perf_counter()
-        fill_outputs = await asyncio.gather(
-            *(
-                limited_request_func(
-                    make_request_input(request), session, None, fill_start_time
+        async with (
+            skip_forward.during_fill() if skip_forward else contextlib.nullcontext()
+        ):
+            fill_start_time = time.perf_counter()
+            fill_outputs = await asyncio.gather(
+                *(
+                    limited_request_func(
+                        make_request_input(request), session, None, fill_start_time
+                    )
+                    for request in cache_fill_requests
                 )
-                for request in cache_fill_requests
             )
-        )
-        cache_fill_stats["cache_fill_duration"] = time.perf_counter() - fill_start_time
-        fill_errors = [output.error for output in fill_outputs if not output.success]
-        if fill_errors:
-            raise ValueError(
-                f"{len(fill_errors)} of {len(fill_outputs)} cache fill requests "
-                f"failed. First error: {fill_errors[0]}"
-            )
-        if task_type == TaskType.GENERATION:
-            cache_fill_stats["cache_fill_mean_ttft_ms"] = 1000 * float(
-                np.mean([output.ttft for output in fill_outputs])
-            )
+            fill_duration = time.perf_counter() - fill_start_time
+            fill_errors = [
+                output.error for output in fill_outputs if not output.success
+            ]
+            if fill_errors:
+                raise ValueError(
+                    f"{len(fill_errors)} of {len(fill_outputs)} cache fill requests "
+                    f"failed. First error: {fill_errors[0]}"
+                )
+        if not skip_forward:
+            cache_fill_stats["cache_fill_duration"] = fill_duration
+            if task_type == TaskType.GENERATION:
+                cache_fill_stats["cache_fill_mean_ttft_ms"] = 1000 * float(
+                    np.mean([output.ttft for output in fill_outputs])
+                )
         print("Prefix cache fill completed.")
 
     print("Starting main benchmark run...")
@@ -1986,6 +1995,14 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "the cache fill duration and TTFT.",
     )
     parser.add_argument(
+        "--skip-forward-during-cache-fill",
+        action="store_true",
+        help="Skip the model's forward pass while --num-cache-fill-prompts runs, to "
+        "fill the cache faster. Generated texts become invalid, so use it only for "
+        "throughput. Requires --ignore-eos and a server with "
+        "VLLM_SERVER_DEV_MODE=1.",
+    )
+    parser.add_argument(
         "--profile",
         action="store_true",
         help="Use vLLM Profiling. --profiler-config must be provided on the server.",
@@ -2438,6 +2455,13 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         )
     if num_cache_fill_prompts and args.num_prompts <= 0:
         raise ValueError("--num-cache-fill-prompts needs a positive --num-prompts.")
+    if args.skip_forward_during_cache_fill and not (
+        num_cache_fill_prompts and args.ignore_eos
+    ):
+        raise ValueError(
+            "--skip-forward-during-cache-fill requires --num-cache-fill-prompts and "
+            "--ignore-eos."
+        )
 
     # Load the dataset. The fill and measured prompts come from one draw, so that
     # they share prefixes.
@@ -2512,39 +2536,45 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
     # Avoid GC processing "static" data - reduce pause times.
     freeze_gc_heap()
 
-    benchmark_result = await benchmark(
-        task_type=task_type,
-        endpoint_type=backend,
-        api_url=api_url,
-        base_url=base_url,
-        model_id=model_id,
-        model_name=model_name,
-        tokenizer=tokenizer,
-        input_requests=input_requests,
-        logprobs=args.logprobs,
-        request_rate=args.request_rate,
-        burstiness=args.burstiness,
-        disable_tqdm=args.disable_tqdm,
-        num_warmups=args.num_warmups,
-        profile=args.profile,
-        selected_percentile_metrics=percentile_metrics.split(","),
-        selected_percentiles=selected_percentiles,
-        ignore_eos=args.ignore_eos,
-        goodput_config_dict=goodput_config_dict,
-        max_concurrency=args.max_concurrency,
-        lora_modules=args.lora_modules,
-        lora_assignment=args.lora_assignment,
-        extra_headers=headers,
-        extra_body=extra_body,
-        ramp_up_strategy=args.ramp_up_strategy,
-        ramp_up_start_rps=args.ramp_up_start_rps,
-        ramp_up_end_rps=args.ramp_up_end_rps,
-        ready_check_timeout_sec=args.ready_check_timeout_sec,
-        ssl_context=ssl_context,
-        self_timed=args.self_timed,
-        probe_request_rate=args.probe_request_rate,
-        cache_fill_requests=cache_fill_requests,
-    )
+    async with (
+        SkipForward(base_url, headers, ssl_context)
+        if args.skip_forward_during_cache_fill
+        else contextlib.nullcontext()
+    ) as skip_forward:
+        benchmark_result = await benchmark(
+            task_type=task_type,
+            endpoint_type=backend,
+            api_url=api_url,
+            base_url=base_url,
+            model_id=model_id,
+            model_name=model_name,
+            tokenizer=tokenizer,
+            input_requests=input_requests,
+            logprobs=args.logprobs,
+            request_rate=args.request_rate,
+            burstiness=args.burstiness,
+            disable_tqdm=args.disable_tqdm,
+            num_warmups=args.num_warmups,
+            profile=args.profile,
+            selected_percentile_metrics=percentile_metrics.split(","),
+            selected_percentiles=selected_percentiles,
+            ignore_eos=args.ignore_eos,
+            goodput_config_dict=goodput_config_dict,
+            max_concurrency=args.max_concurrency,
+            lora_modules=args.lora_modules,
+            lora_assignment=args.lora_assignment,
+            extra_headers=headers,
+            extra_body=extra_body,
+            ramp_up_strategy=args.ramp_up_strategy,
+            ramp_up_start_rps=args.ramp_up_start_rps,
+            ramp_up_end_rps=args.ramp_up_end_rps,
+            ready_check_timeout_sec=args.ready_check_timeout_sec,
+            ssl_context=ssl_context,
+            self_timed=args.self_timed,
+            probe_request_rate=args.probe_request_rate,
+            cache_fill_requests=cache_fill_requests,
+            skip_forward=skip_forward,
+        )
 
     # Save config and results to json
     result_json: dict[str, Any] = {}
@@ -2560,6 +2590,8 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
     result_json["num_prompts"] = args.num_prompts
     if num_cache_fill_prompts:
         result_json["num_cache_fill_prompts"] = num_cache_fill_prompts
+    if args.skip_forward_during_cache_fill:
+        result_json["generated_texts_invalid"] = True
 
     # Metadata
     if args.metadata:

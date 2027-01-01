@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from vllm import EngineArgs, LLMEngine, SamplingParams
+import pytest
+
+from vllm import LLM, EngineArgs, LLMEngine, SamplingParams
 
 PROMPTS = [
     "A robot may not injure a human being ",
@@ -68,3 +70,41 @@ def test_reset_prefix_cache_e2e(monkeypatch):
             f"preempted_results['preempted_{i}'].outputs[0].text="
             f"{preempted_outputs[0].text}"
         )
+
+
+@pytest.mark.parametrize("enforce_eager", [True, False])
+def test_skip_forward_fills_prefix_cache(enforce_eager):
+    """Skipped forward passes still fill the prefix cache, and a reset brings the
+    correct outputs back."""
+    llm = LLM(
+        model="Qwen/Qwen3-0.6B",
+        gpu_memory_utilization=0.2,
+        max_model_len=512,
+        enforce_eager=enforce_eager,
+    )
+    prompts = [{"prompt_token_ids": [*range(1000 + i, 1200 + i)]} for i in range(4)]
+    params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
+
+    def generate():
+        outputs = llm.generate(prompts, params)
+        return [o.outputs[0].token_ids for o in outputs], [
+            o.num_cached_tokens for o in outputs
+        ]
+
+    expected, _ = generate()
+    assert llm.reset_prefix_cache()
+
+    llm.collective_rpc("set_skip_forward", args=(True,))
+    assert llm.collective_rpc("probe_forward") == [None]
+    # The health probe still runs the model, so it does not count as skipped.
+    assert llm.collective_rpc("set_skip_forward", args=(False,)) == [0]
+
+    llm.collective_rpc("set_skip_forward", args=(True,))
+    _, cached = generate()
+    assert cached == [0] * 4
+    _, cached = generate()
+    assert min(cached) > 0
+    assert llm.collective_rpc("set_skip_forward", args=(False,))[0] > 0
+
+    assert llm.reset_prefix_cache()
+    assert generate()[0] == expected

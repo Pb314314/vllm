@@ -187,6 +187,7 @@ from vllm.v1.worker.gpu.sample.topk_topp_sampler import (
     maybe_reserve_topk_topp_workspace,
 )
 from vllm.v1.worker.gpu.shutdown import free_before_shutdown
+from vllm.v1.worker.gpu.skip_forward import SkipForward
 from vllm.v1.worker.gpu.spec_decode import init_speculator
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     AdaptiveVerificationManager,
@@ -331,6 +332,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_prefill_lookahead=num_prefill_lookahead,
             use_dense_all_token_ids=use_dense_all_token_ids,
         )
+
+        self.skip_forward: SkipForward | None = None
 
         # Speculative decoding.
         self.speculator = None
@@ -2325,7 +2328,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.step_timing.forward_start()
 
         # Run model.
-        if batch_desc.cg_mode == CUDAGraphMode.FULL:
+        if self.skip_forward is not None and not dummy_run:
+            self.kv_connector.pre_forward(
+                scheduler_output, input_batch, attn_metadata=attn_metadata
+            )
+            model_output = self.skip_forward(input_batch)
+        elif batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Use explicit cudagraph replay for FULL mode.
             # NOTE(woosuk): Here, we don't need to pass the input tensors,
             # because they are already copied to the CUDA graph input buffers.

@@ -228,6 +228,40 @@ supports this option.
 The measured results do not show how fast uncached prompts are. Compare the reported
 cache fill duration and TTFT for that.
 
+#### Skipping the Forward Pass While Filling the Cache
+
+Filling the prefix cache before a throughput benchmark can take longer than the
+benchmark. On a server started with `VLLM_SERVER_DEV_MODE=1`, the fill can skip the
+model while scheduling, prefix caching, KV offloading and sampling run as usual:
+
+```bash
+vllm bench serve \
+  --model meta-llama/Llama-3.1-8B-Instruct \
+  --dataset-name prefix_repetition \
+  --num-prompts 500 \
+  --num-cache-fill-prompts 100 \
+  --skip-forward-during-cache-fill \
+  --ignore-eos
+```
+
+The KV in GPU memory is zeroed first, because values left by earlier runs can change the
+decoding speed. The model runs again before the first measured request, and the garbage KV
+is cleared when the run ends or fails. The run stops if the switch fails or if any worker skipped nothing. The
+result JSON has `generated_texts_invalid: true` and no cache fill duration or TTFT.
+Other clients can send `set_skip_forward` with `true` or `false` to `/collective_rpc`.
+
+!!! warning
+    The cached KV is garbage, so requests that hit it return wrong tokens. Use this
+    only for throughput with fixed output lengths (`--ignore-eos`), never to check
+    outputs. If the client is killed, send `set_skip_forward` with `false`, then
+    `POST /reset_prefix_cache?reset_external=true` until it returns
+    `{"success": true}`, or restart the server.
+
+Speculative decoding, pipeline parallelism, data parallelism of MoE models, EPLB, pooling
+models, auxiliary outputs and KV connectors other than `SimpleCPUOffloadConnector` are
+rejected. To benchmark decoding alone, use `DecodeBenchConnector` instead. It fakes cache
+hits for the whole run, so the scheduler does not see the prefills.
+
 #### Failed Requests
 
 When a measured request fails, the Python `vllm bench serve` client reports

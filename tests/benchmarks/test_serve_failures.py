@@ -6,11 +6,13 @@ import asyncio
 import json
 from pathlib import Path
 
+import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from vllm.benchmarks.datasets import SampleRequest
+from vllm.benchmarks.lib.skip_forward import SkipForward
 from vllm.benchmarks.serve import add_cli_args, main_async
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
@@ -230,3 +232,143 @@ async def test_cache_fill_rejects_requests_with_several_prompts(tmp_path: Path):
             "--num-cache-fill-prompts=1",
             "--random-batch-size=2",
         )
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "start_status,fill_status,skipped,error",
+    [
+        (200, 200, ["3", "3"], None),
+        (200, 200, ["3", "0"], "did not skip the forward pass on every worker"),
+        (200, 503, ["3", "3"], "cache fill requests failed"),
+        (200, 200, None, "disconnected"),
+        (500, 200, ["0", "0"], r"set_skip_forward\(True\) failed with HTTP 500"),
+    ],
+)
+async def test_forward_pass_is_skipped_only_during_cache_fill(
+    start_status, fill_status, skipped, error, tmp_path: Path
+):
+    """A measured request must never run with the forward pass skipped, and the
+    server must not be left in that state or with garbage KV."""
+    events = []
+    cleared = [False, "reset"] * 3
+
+    async def collective_rpc(request: web.Request) -> web.Response:
+        body = await request.json()
+        assert body["method"] == "set_skip_forward"
+        events.append(body["args"][0])
+        if body["args"][0]:
+            return web.json_response({"results": ["0", "0"]}, status=start_status)
+        if skipped is None and events.count(False) == 1:
+            request.transport.close()  # Lose the first switch-off.
+        return web.json_response({"results": skipped or ["3", "3"]})
+
+    async def reset_prefix_cache(request: web.Request) -> web.Response:
+        assert request.query["reset_external"] == "true"
+        events.append("reset")
+        if events.count("reset") == 1:
+            request.transport.close()
+        return web.json_response({"success": events.count("reset") == 3})
+
+    async def completions(request: web.Request) -> web.Response:
+        filling = events[-1] is True or events[-1] == "fill"
+        events.append("fill" if filling else "measure")
+        await asyncio.sleep(0.02)
+        return web.Response(
+            text='data: {"choices":[{"text":"hi"}]}\n\ndata: [DONE]\n\n',
+            status=fill_status if filling else 200,
+        )
+
+    app = web.Application()
+    app.router.add_post("/collective_rpc", collective_rpc)
+    app.router.add_post("/reset_prefix_cache", reset_prefix_cache)
+    app.router.add_post("/v1/completions", completions)
+    run = _run_benchmark(
+        app,
+        tmp_path,
+        ["a", "b", "c"],
+        "--num-cache-fill-prompts=2",
+        "--skip-forward-during-cache-fill",
+        "--ignore-eos",
+        num_prompts=1,
+    )
+    if error is None:
+        result = await run
+        assert events == [True, "fill", "fill", False, "measure", *cleared]
+        assert result["completed"] == 1
+        assert result["generated_texts_invalid"] is True
+        assert "cache_fill_duration" not in result  # It ran no model.
+    else:
+        with pytest.raises(
+            (RuntimeError, ValueError, aiohttp.ClientError), match=error
+        ):
+            await run
+        assert events[-6:] == cleared
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dev_mode", [True, False])
+async def test_failed_skip_forward_cleanup_is_reported(
+    dev_mode, tmp_path: Path, monkeypatch, capsys
+):
+    """Cleanup that gets HTTP 404 is reported, unless nothing was ever skipped."""
+    monkeypatch.setattr("vllm.benchmarks.lib.skip_forward.CLEAR_ATTEMPTS", 1)
+
+    async def collective_rpc(request: web.Request) -> web.Response:
+        enabled = (await request.json())["args"][0]
+        status = 200 if dev_mode and enabled else 404
+        return web.json_response({"results": ["0"]}, status=status)
+
+    app = web.Application()
+    app.router.add_post("/collective_rpc", collective_rpc)
+    app.router.add_post(
+        "/v1/completions",
+        lambda _: web.Response(
+            text='data: {"choices":[{"text":"hi"}]}\n\ndata: [DONE]\n\n'
+        ),
+    )
+    with pytest.raises(RuntimeError, match="failed with HTTP 404"):
+        await _run_benchmark(
+            app,
+            tmp_path,
+            ["a", "b"],
+            "--num-cache-fill-prompts=1",
+            "--skip-forward-during-cache-fill",
+            "--ignore-eos",
+            num_prompts=1,
+        )
+    warned = "could not clear the garbage KV" in capsys.readouterr().out
+    assert warned == dev_mode
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args", [["--ignore-eos"], ["--num-cache-fill-prompts=1"]])
+async def test_skip_forward_requires_cache_fill_and_fixed_lengths(args, tmp_path: Path):
+    with pytest.raises(ValueError, match="requires --num-cache-fill-prompts and"):
+        await _run_benchmark(
+            web.Application(),
+            tmp_path,
+            ["a", "b"],
+            "--skip-forward-during-cache-fill",
+            *args,
+        )
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.asyncio
+async def test_interrupted_skip_forward_cleanup_is_reported(unused_tcp_port, capsys):
+    """Interrupting the retries must still tell the user to restart the server."""
+
+    async def run():
+        async with SkipForward(f"http://127.0.0.1:{unused_tcp_port}", None, None) as s:
+            s.needs_clear = True
+
+    task = asyncio.create_task(run())
+    await asyncio.sleep(0.2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert "could not clear the garbage KV" in capsys.readouterr().out

@@ -1466,6 +1466,23 @@ class Worker(WorkerBase):
                 return nullcontext()
         return self.profiler.capture_cuda_graphs()
 
+    def set_skip_forward(self, enabled: bool) -> int:
+        """Start or stop skipping the forward pass, see `SkipForward`.
+
+        Returns:
+            The number of forward passes skipped since it was last started.
+
+        """
+        from vllm.v1.worker.gpu.skip_forward import SkipForward
+
+        runner = self.model_runner
+        skip_forward = runner.skip_forward
+        if enabled and skip_forward is None:
+            runner.skip_forward = SkipForward(runner)
+        elif not enabled:
+            runner.skip_forward = None
+        return 0 if skip_forward is None else skip_forward.num_skipped
+
     def reset_mm_cache(self) -> None:
         self.model_runner.reset_mm_cache()
 

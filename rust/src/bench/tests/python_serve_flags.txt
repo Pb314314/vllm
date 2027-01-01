@@ -87,6 +87,7 @@
 --served-model-name
 --sharegpt-output-len
 --skip-chat-template
+--skip-forward-during-cache-fill
 --skip-tokenizer-init
 --spec-bench-category
 --spec-bench-output-len

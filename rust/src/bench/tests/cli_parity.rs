@@ -51,6 +51,7 @@ const PYTHON_ONLY: &[&str] = &[
     "--no-stream",
     "--num-cache-fill-prompts",
     "--probe-request-rate",
+    "--skip-forward-during-cache-fill",
 ];
 
 fn rust_flags() -> HashSet<String> {
