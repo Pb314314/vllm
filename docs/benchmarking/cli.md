@@ -228,6 +228,13 @@ supports this option.
 The measured results do not show how fast uncached prompts are. Compare the reported
 cache fill duration and TTFT for that.
 
+A new server can still compile kernels on their first use, which stalls requests for
+seconds, and filling the cache does not always trigger this before the measurement. Start
+the server with `--jit-monitor-verbose`. If its log reports kernel compilation or
+autotuning during the measurement, clear the prefix cache and repeat the run. Without that
+flag, each compiled kernel is logged only once. The log does not cover every kernel
+library, so also repeat a run that is much slower than the others.
+
 #### Skipping the Forward Pass While Filling the Cache
 
 Filling the prefix cache before a throughput benchmark can take longer than the
