@@ -26,7 +26,7 @@ from vllm.distributed.device_communicators import pynccl_allocator
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import cudagraph_utils as gpu_cudagraph_utils
-from vllm.v1.worker.gpu import dp_utils
+from vllm.v1.worker.gpu import cudagraph_warmup, dp_utils
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.cudagraph_warmup import descs_to_warm
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
@@ -160,7 +160,7 @@ def test_descs_to_warm_preserves_each_regime(monkeypatch, once):
         ),
     ]
     smaller = [
-        replace(d, num_tokens=4, num_reqs=d.num_reqs // 2 if d.num_reqs else None)
+        replace(d, num_tokens=6, num_reqs=d.num_reqs * 3 // 4 if d.num_reqs else None)
         for d in largest
     ]
     descs = largest + smaller
@@ -180,10 +180,10 @@ def test_descs_to_warm_distinguishes_compiled_shapes_and_mixed_dummy_batches(
     )
     pw_descs = [
         BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, n, None)
-        for n in (16, 12, 10, 8, 4, 2)
+        for n in (16, 12, 10, 8, 4, 3)
     ]
     # 16 covers range [9, 16] (skipping 10); 12 is an exact compile size;
-    # 8 (> max_num_reqs) and 4 (one token per req) split range [1, 8] (skipping 2).
+    # 8 (> max_num_reqs) and 4 (one token per req) split range [1, 8] (skipping 3).
     assert descs_to_warm(pw_descs, config, max_num_reqs=4) == {
         pw_descs[0],
         pw_descs[1],
@@ -202,6 +202,30 @@ def test_descs_to_warm_distinguishes_compiled_shapes_and_mixed_dummy_batches(
     stock_config = CompilationConfig(mode=CompilationMode.STOCK_TORCH_COMPILE)
     stock_descs = [pw_descs[0], pw_descs[3]]
     assert descs_to_warm(stock_descs, stock_config, max_num_reqs=4) == set(stock_descs)
+
+
+@pytest.mark.parametrize("cg_mode", [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL])
+def test_descs_to_warm_covers_each_flashinfer_tuning_bucket(monkeypatch, cg_mode):
+    """A cuDNN tactic tuned for one bucket cannot build its plan during capture."""
+    monkeypatch.setenv("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", "1")
+    monkeypatch.setattr(cudagraph_warmup, "has_flashinfer", lambda: True)
+    monkeypatch.setattr(
+        cudagraph_warmup,
+        "flashinfer_map_to_hybrid_bucket",
+        lambda n: 1 << (n - 1).bit_length(),
+    )
+    full = cg_mode == CUDAGraphMode.FULL
+    descs = [
+        BatchExecutionDescriptor(
+            cg_mode, n, n if full else None, uniform_token_count=1 if full else None
+        )
+        for n in (128, 96, 64, 48, 32)
+    ]
+
+    selected = descs_to_warm(
+        descs, CompilationConfig(mode=CompilationMode.NONE), max_num_reqs=128
+    )
+    assert selected == {descs[0], descs[2], descs[4]}
 
 
 @pytest.mark.parametrize(
@@ -243,10 +267,10 @@ def test_capture_prepare_order_for_warmed_and_skipped_descs(
     monkeypatch.setenv("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", "1")
     if cg_mode == CUDAGraphMode.FULL:
         warmed = BatchExecutionDescriptor(cg_mode, 8, 8, uniform_token_count=1)
-        skipped = BatchExecutionDescriptor(cg_mode, 4, 4, uniform_token_count=1)
+        skipped = BatchExecutionDescriptor(cg_mode, 6, 6, uniform_token_count=1)
     else:
         warmed = BatchExecutionDescriptor(cg_mode, 8, None)
-        skipped = BatchExecutionDescriptor(cg_mode, 4, None)
+        skipped = BatchExecutionDescriptor(cg_mode, 6, None)
     calls = defaultdict(list)
 
     def prepare(desc):

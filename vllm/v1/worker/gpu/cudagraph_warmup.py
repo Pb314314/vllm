@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import vllm.envs as envs
 from vllm.config.compilation import CompilationConfig, CompilationMode, CUDAGraphMode
 from vllm.config.utils import Range
+from vllm.utils.flashinfer import flashinfer_map_to_hybrid_bucket, has_flashinfer
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -20,13 +21,16 @@ class WarmupRegime(NamedTuple):
     """Capture regime shared across batch sizes.
 
     Warm-up dedup assumes kernels outside `torch.compile` specialize only on
-    the fields held here.
+    the fields held here. `tuning_bucket` is there for FlashInfer, whose tuned
+    kernels can differ per token bucket. A cuDNN winner builds its execution
+    plan on first use, which FlashInfer refuses during capture.
     """
 
     desc_type: type[BatchExecutionDescriptor]
     attrs: tuple[tuple[str, Hashable], ...]
     one_token_per_req: bool
     compile_range: Range | None
+    tuning_bucket: int | None
 
 
 def _warmup_regime(
@@ -64,6 +68,11 @@ def _warmup_regime(
         ),
         one_token_per_req=desc.num_tokens == desc.dummy_num_reqs(max_num_reqs),
         compile_range=compile_range,
+        tuning_bucket=(
+            flashinfer_map_to_hybrid_bucket(desc.num_tokens)
+            if has_flashinfer()
+            else None
+        ),
     )
 
 
