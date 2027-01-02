@@ -45,7 +45,11 @@ import numpy as np
 from tqdm.asyncio import tqdm
 
 from vllm.benchmarks.datasets import SampleRequest, add_dataset_parser, get_samples
-from vllm.benchmarks.datasets.datasets import CHAT_TEMPLATE_BACKENDS
+from vllm.benchmarks.datasets.datasets import (
+    CHAT_TEMPLATE_BACKENDS,
+    gen_prompt_decode_to_target_len,
+    get_allowed_token_ids,
+)
 from vllm.benchmarks.lib.endpoint_request_func import (
     ASYNC_REQUEST_FUNCS,
     OPENAI_COMPATIBLE_BACKENDS,
@@ -136,6 +140,48 @@ def _rejects_cache_salt(output: RequestFuncOutput) -> bool:
 TERM_PLOTLIB_AVAILABLE = (importlib.util.find_spec("termplotlib") is not None) and (
     shutil.which("gnuplot") is not None
 )
+
+
+ANSWER_LENGTH_FIELDS = {"max_tokens", "min_tokens", "ignore_eos", "n"}
+
+
+def _move_answers_into_prompts(
+    requests: list[SampleRequest], tokenizer: TokenizerLike
+) -> list[SampleRequest]:
+    """Replace all but one answer token with random tokens at the end of the prompt.
+
+    Each request still takes the same cache space, but prefilling these tokens is much
+    faster than decoding them. Requests are returned unchanged if they are not plain
+    text or set their own number or length of answers.
+    """
+    rng = np.random.default_rng(0)
+    allowed_tokens = get_allowed_token_ids(
+        tokenizer.vocab_size, tokenizer.all_special_ids
+    )
+    moved = []
+    for request in requests:
+        num_tokens = request.expected_output_len - 1
+        if (
+            num_tokens > 0
+            and isinstance(request.prompt, str)
+            and not request.chat_messages
+            and not request.multi_modal_data
+            and not ANSWER_LENGTH_FIELDS & (request.request_overrides or {}).keys()
+        ):
+            text, tokens, _ = gen_prompt_decode_to_target_len(
+                tokenizer,
+                rng.choice(allowed_tokens, size=num_tokens).tolist(),
+                num_tokens,
+                rng=rng,
+            )
+            request = replace(
+                request,
+                prompt=request.prompt + text,
+                prompt_len=request.prompt_len + len(tokens),
+                expected_output_len=1,
+            )
+        moved.append(request)
+    return moved
 
 
 async def _align_prompts_to_server_tokenizer(
@@ -2460,6 +2506,13 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
 
     cache_fill_requests = input_requests[:num_cache_fill_prompts]
     input_requests = input_requests[num_cache_fill_prompts:]
+    if (
+        args.backend in ("vllm", "openai")  # A chat template would follow the tokens.
+        and args.ignore_eos  # Otherwise the length of the answers is not known.
+        and not ANSWER_LENGTH_FIELDS & (args.extra_body or {}).keys()
+        and tokenizer is not None
+    ):
+        cache_fill_requests = _move_answers_into_prompts(cache_fill_requests, tokenizer)
 
     goodput_config_dict = check_goodput_args(args)
 

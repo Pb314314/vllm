@@ -12,6 +12,7 @@ from aiohttp.test_utils import TestServer
 
 from vllm.benchmarks.datasets import SampleRequest
 from vllm.benchmarks.serve import add_cli_args, main_async
+from vllm.tokenizers import get_tokenizer
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 
@@ -21,6 +22,7 @@ async def _run_benchmark(
     prompts: list[str],
     *extra_args: str,
     num_prompts: int | None = None,
+    tokenizer: str | None = None,
 ):
     dataset = tmp_path / "requests.jsonl"
     dataset.write_text("".join(json.dumps({"prompt": p}) + "\n" for p in prompts))
@@ -33,7 +35,7 @@ async def _run_benchmark(
                 "--model=stub",
                 "--dataset-name=custom",
                 f"--dataset-path={dataset}",
-                "--skip-tokenizer-init",
+                f"--tokenizer={tokenizer}" if tokenizer else "--skip-tokenizer-init",
                 f"--num-prompts={num_prompts or len(prompts)}",
                 "--ready-check-timeout-sec=0",
                 *extra_args,
@@ -173,6 +175,68 @@ async def test_cache_fill_finishes_before_measured_run(
     # A server that is slow only while the cache is cold must not go unnoticed.
     assert result["cache_fill_duration"] >= 0.2
     assert result["cache_fill_mean_ttft_ms"] >= 200 > result["mean_ttft_ms"]
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "args,prefilled",
+    [
+        (["--ignore-eos"], True),
+        ([], False),
+        (["--ignore-eos", '--extra-body={"min_tokens": 9}'], False),
+        (["--ignore-eos", "--backend=openai-chat"], False),
+    ],
+)
+async def test_cache_fill_prefills_fixed_length_answers(
+    args, prefilled, tmp_path: Path
+):
+    """With fixed answer lengths, the fill decodes one token per request but takes as
+    much cache space as a full answer. Other requests are sent as they are."""
+    tokenizer = get_tokenizer("Qwen/Qwen3-0.6B")
+    prompts = [f"Shared start of every prompt. Question {i}" for i in range(6)]
+    requests = []
+
+    async def completions(request: web.Request) -> web.Response:
+        body = await request.json()
+        if "messages" in body:
+            prompt = body["messages"][0]["content"]
+            prompt = prompt if isinstance(prompt, str) else prompt[0]["text"]
+            requests.append((prompt, body["max_completion_tokens"]))
+        else:
+            requests.append((body["prompt"], body["max_tokens"]))
+        return web.Response(
+            text='data: {"choices":[{"text":"hi","delta":{"content":"hi"}}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+
+    app = web.Application()
+    app.router.add_post("/v1/completions", completions)
+    app.router.add_post("/v1/chat/completions", completions)
+    chat = "--backend=openai-chat" in args
+    await _run_benchmark(
+        app,
+        tmp_path,
+        prompts,
+        f"--endpoint=/v1/{'chat/' if chat else ''}completions",
+        "--skip-chat-template",
+        "--disable-shuffle",
+        "--custom-output-len=40",
+        "--num-cache-fill-prompts=3",
+        *args,
+        num_prompts=3,
+        tokenizer="Qwen/Qwen3-0.6B",
+    )
+
+    assert sorted(requests[3:]) == [(prompt, 40) for prompt in prompts[3:]]
+    for (sent, max_tokens), prompt in zip(
+        sorted(requests[:3]), prompts[:3], strict=True
+    ):
+        assert sent.startswith(prompt)
+        assert max_tokens == (1 if prefilled else 40)
+        # Joining two texts can merge a few tokens.
+        added = len(tokenizer.encode(sent)) - len(tokenizer.encode(prompt))
+        assert added + max_tokens == pytest.approx(40, abs=2)
 
 
 @pytest.mark.skip_global_cleanup

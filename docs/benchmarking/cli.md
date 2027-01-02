@@ -225,6 +225,11 @@ the measured run, and for `prefix_repetition` their sum must be a multiple of
 `--num-warmups` keeps its requests out of the prefix cache. Only the Python client
 supports this option.
 
+With `--ignore-eos` and the completions API, the fill does not decode full answers. It
+adds random tokens of the same length to the end of each text prompt and decodes one token,
+which takes the same cache space in less time. The cache fill TTFT then includes these
+tokens. Other requests, such as chat and multimodal ones, decode full answers.
+
 The measured results do not show how fast uncached prompts are. Compare the reported
 cache fill duration and TTFT for that.
 
