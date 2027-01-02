@@ -253,8 +253,11 @@ vllm bench serve \
 
 The KV in GPU memory is zeroed first, because values left by earlier runs can change the
 decoding speed. The model runs again before the first measured request, and the garbage KV
-is cleared when the run ends or fails. The run stops if the switch fails or if any worker skipped nothing. The
-result JSON has `generated_texts_invalid: true` and no cache fill duration or TTFT.
+is cleared when the run ends or fails. If clearing fails, the client prints a warning, and
+the server must be restarted. The run stops if the switch fails or if any worker skipped
+nothing. The result JSON has `generated_texts_invalid: true` and no cache fill duration or
+TTFT. Send no other requests to the server during the run, because their outputs would be
+wrong too.
 Other clients can send `set_skip_forward` with `true` or `false` to `/collective_rpc`.
 
 !!! warning
