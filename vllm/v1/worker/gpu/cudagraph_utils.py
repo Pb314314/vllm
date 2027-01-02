@@ -548,8 +548,16 @@ class CudaGraphManager:
                     # graphs; the total cost is extrapolated from their
                     # per-graph memory deltas.
                     descs = descs[: self._max_full_descs_to_capture]
+                parallel_config = self.vllm_config.parallel_config
                 to_warm = descs_to_warm(
-                    descs, self.compilation_config, self.max_num_reqs
+                    descs,
+                    self.compilation_config,
+                    self.max_num_reqs,
+                    sp_size=(
+                        parallel_config.tensor_parallel_size
+                        if parallel_config.use_sequence_parallel_moe
+                        else 1
+                    ),
                 )
                 if is_global_first_rank():
                     descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")

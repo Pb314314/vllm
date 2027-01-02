@@ -21,16 +21,17 @@ class WarmupRegime(NamedTuple):
     """Capture regime shared across batch sizes.
 
     Warm-up dedup assumes kernels outside `torch.compile` specialize only on
-    the fields held here. `tuning_bucket` is there for FlashInfer, whose tuned
+    the fields held here. `tuning_buckets` is there for FlashInfer, whose tuned
     kernels can differ per token bucket. A cuDNN winner builds its execution
-    plan on first use, which FlashInfer refuses during capture.
+    plan on first use, which FlashInfer refuses during capture. Sequence-parallel
+    MoE layers see a fraction of the tokens, so that count has its own bucket.
     """
 
     desc_type: type[BatchExecutionDescriptor]
     attrs: tuple[tuple[str, Hashable], ...]
     one_token_per_req: bool
     compile_range: Range | None
-    tuning_bucket: int | None
+    tuning_buckets: tuple[int, int] | None
 
 
 def _warmup_regime(
@@ -38,6 +39,7 @@ def _warmup_regime(
     compilation_config: CompilationConfig,
     max_num_reqs: int,
     compile_ranges: Sequence[Range],
+    sp_size: int,
 ) -> WarmupRegime | None:
     """Return a shared regime key, or None to warm `desc` individually."""
     if (
@@ -68,8 +70,11 @@ def _warmup_regime(
         ),
         one_token_per_req=desc.num_tokens == desc.dummy_num_reqs(max_num_reqs),
         compile_range=compile_range,
-        tuning_bucket=(
-            flashinfer_map_to_hybrid_bucket(desc.num_tokens)
+        tuning_buckets=(
+            (
+                flashinfer_map_to_hybrid_bucket(desc.num_tokens),
+                flashinfer_map_to_hybrid_bucket(-(-desc.num_tokens // sp_size)),
+            )
             if has_flashinfer()
             else None
         ),
@@ -80,11 +85,13 @@ def descs_to_warm(
     descs: Sequence[BatchExecutionDescriptor],
     compilation_config: CompilationConfig,
     max_num_reqs: int,
+    sp_size: int = 1,
 ) -> set[BatchExecutionDescriptor]:
     """Select the descriptors in `descs` that run an eager capture warm-up.
 
     Expects `descs` in capture order (widest first) so the first descriptor
-    seen in each regime is the largest one.
+    seen in each regime is the largest one. `sp_size` is the number of ranks
+    that split the tokens of a sequence-parallel MoE layer.
     """
     if not envs.VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME:
         return set(descs)
@@ -92,7 +99,9 @@ def descs_to_warm(
     seen: set[WarmupRegime] = set()
     to_warm: set[BatchExecutionDescriptor] = set()
     for desc in descs:
-        regime = _warmup_regime(desc, compilation_config, max_num_reqs, compile_ranges)
+        regime = _warmup_regime(
+            desc, compilation_config, max_num_reqs, compile_ranges, sp_size
+        )
         if regime is None or regime not in seen:
             if regime is not None:
                 seen.add(regime)

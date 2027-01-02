@@ -24,9 +24,10 @@ from vllm.config import (
 )
 from vllm.distributed.device_communicators import pynccl_allocator
 from vllm.sequence import IntermediateTensors
+from vllm.utils.flashinfer import has_flashinfer
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import cudagraph_utils as gpu_cudagraph_utils
-from vllm.v1.worker.gpu import cudagraph_warmup, dp_utils
+from vllm.v1.worker.gpu import dp_utils
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.cudagraph_warmup import descs_to_warm
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
@@ -204,28 +205,37 @@ def test_descs_to_warm_distinguishes_compiled_shapes_and_mixed_dummy_batches(
     assert descs_to_warm(stock_descs, stock_config, max_num_reqs=4) == set(stock_descs)
 
 
-@pytest.mark.parametrize("cg_mode", [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL])
-def test_descs_to_warm_covers_each_flashinfer_tuning_bucket(monkeypatch, cg_mode):
+@pytest.mark.skipif(not has_flashinfer(), reason="needs FlashInfer's bucket mapping")
+@pytest.mark.parametrize(
+    ("cg_mode", "sizes", "sp_size", "warmed"),
+    [
+        (CUDAGraphMode.PIECEWISE, (128, 96, 64, 48, 32), 1, {128, 64, 32}),
+        (CUDAGraphMode.FULL, (128, 96, 64, 48, 32), 1, {128, 64, 32}),
+        (CUDAGraphMode.PIECEWISE, (8192, 7680, 7168), 1, {8192}),
+        # Two ranks split 7168 tokens into 3584, which is not in 4096's bucket.
+        (CUDAGraphMode.PIECEWISE, (8192, 7680, 7168), 2, {8192, 7168}),
+    ],
+)
+def test_descs_to_warm_covers_each_flashinfer_tuning_bucket(
+    monkeypatch, cg_mode, sizes, sp_size, warmed
+):
     """A cuDNN tactic tuned for one bucket cannot build its plan during capture."""
     monkeypatch.setenv("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", "1")
-    monkeypatch.setattr(cudagraph_warmup, "has_flashinfer", lambda: True)
-    monkeypatch.setattr(
-        cudagraph_warmup,
-        "flashinfer_map_to_hybrid_bucket",
-        lambda n: 1 << (n - 1).bit_length(),
-    )
     full = cg_mode == CUDAGraphMode.FULL
     descs = [
         BatchExecutionDescriptor(
             cg_mode, n, n if full else None, uniform_token_count=1 if full else None
         )
-        for n in (128, 96, 64, 48, 32)
+        for n in sizes
     ]
 
     selected = descs_to_warm(
-        descs, CompilationConfig(mode=CompilationMode.NONE), max_num_reqs=128
+        descs,
+        CompilationConfig(mode=CompilationMode.NONE),
+        max_num_reqs=128,
+        sp_size=sp_size,
     )
-    assert selected == {descs[0], descs[2], descs[4]}
+    assert {d.num_tokens for d in selected} == warmed
 
 
 @pytest.mark.parametrize(
